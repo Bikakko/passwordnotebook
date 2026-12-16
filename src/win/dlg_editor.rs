@@ -543,7 +543,12 @@ fn on_command(hwnd: HWND, id: usize, code: u16) {
             ui::set_password_char(s.api_key, ch);
         }
         ID_GENERATE if code == BN_CLICKED => {
-            if let Some(password) = dlg_generator::show(hwnd, true) {
+            let generated = dlg_generator::show(hwnd, true);
+            // 生成器是嵌套模态:锁屏可能把本编辑器一起关掉。
+            if !dialog::still_open(hwnd) {
+                return;
+            }
+            if let Some(password) = generated {
                 ui::set_text(st(hwnd).password, &password);
                 update_strength(hwnd);
             }

@@ -346,7 +346,12 @@ fn edit_entry(hwnd: HWND) {
     };
     let categories = app::state().vault.known_categories();
     let tags = app::state().vault.known_tags();
-    let Some(updated) = dlg_editor::show(hwnd, Some(&entry), &categories, &tags) else {
+    let updated = dlg_editor::show(hwnd, Some(&entry), &categories, &tags);
+    // 编辑器是嵌套模态:锁屏可能把本弹窗和编辑器一起关掉。
+    if !dialog::still_open(hwnd) {
+        return;
+    }
+    let Some(updated) = updated else {
         return;
     };
 

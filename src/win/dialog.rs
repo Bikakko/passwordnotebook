@@ -49,6 +49,16 @@ pub fn close_all() -> bool {
     closed
 }
 
+/// 模态对话框在某次可能泵消息的调用(MessageBox / 文件对话框 / 嵌套模态)返回后
+/// 是否还应继续执行。
+///
+/// 锁屏会经 `close_all` 把模态窗口连同其状态一起销毁,而调用栈此时还卡在系统
+/// 模态循环里;返回后必须重新确认窗口仍存在、且密码本仍处于解锁状态,否则
+/// `st(hwnd)` 会取到已被销毁窗口的空状态指针。
+pub fn still_open(hwnd: HWND) -> bool {
+    ui::is_window_alive(hwnd) && super::app::state().vault.is_unlocked()
+}
+
 /// 解码 `WM_COMMAND` 的 wparam:(控件 id, 通知码)。
 ///
 /// 各对话框的窗口过程都按这个约定分派,统一在这里解开,免得每处都写

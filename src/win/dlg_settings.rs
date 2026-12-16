@@ -501,11 +501,15 @@ fn change_password(hwnd: HWND) {
 }
 
 fn regenerate_recovery(hwnd: HWND) {
-    if !ui::confirm(
+    let confirmed = ui::confirm(
         hwnd,
         "重新生成后，旧的恢复码将立即失效。确定继续吗？",
         "重新生成恢复码",
-    ) {
+    );
+    if !dialog::still_open(hwnd) {
+        return;
+    }
+    if !confirmed {
         return;
     }
 

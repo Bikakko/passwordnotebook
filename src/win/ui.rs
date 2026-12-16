@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFoc
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, EnumChildWindows,
     GetClassNameW, GetCursorPos, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDC_ARROW,
+    GetWindowTextW, IsWindow, HMENU, IDC_ARROW,
     HICON, KillTimer, LoadCursorW, LoadIconW, MESSAGEBOX_STYLE, MessageBoxW, MF_GRAYED,
     MF_POPUP,
     MF_SEPARATOR, MF_STRING,
@@ -213,6 +213,11 @@ pub unsafe fn user_data<T>(hwnd: HWND) -> *mut T {
     unsafe { GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(GWLP_USERDATA)) as *mut T }
 }
 
+/// 窗口句柄是否仍指向一个存在的窗口。
+pub fn is_window_alive(hwnd: HWND) -> bool {
+    !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
 /// 便捷封装:窗口状态引用。
 ///
 /// # Safety
@@ -223,7 +228,9 @@ pub unsafe fn user_data<T>(hwnd: HWND) -> *mut T {
 /// [`info`] / [`error`])都会在调用期间派发消息,可能再次 `state_ref` 出同一对象
 /// 的 `&mut`,那就是两个可变引用别名。跨过这类调用就"用时重新取"。
 pub unsafe fn state_ref<'a, T>(hwnd: HWND) -> &'a mut T {
-    unsafe { &mut *user_data::<T>(hwnd) }
+    let ptr = unsafe { user_data::<T>(hwnd) };
+    assert!(!ptr.is_null(), "窗口状态指针为空(窗口可能已销毁)");
+    unsafe { &mut *ptr }
 }
 
 // ---------- 消息与窗口操作(隐藏新类型) ----------

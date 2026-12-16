@@ -268,16 +268,21 @@ fn export_to_file(hwnd: HWND) {
         timefmt::local_date_string(timefmt::now()),
         format.extension()
     );
-    let Some(path) = ui::pick_file(
+    let path = ui::pick_file(
         hwnd,
         true,
         &[(label, pattern), ("所有文件 (*.*)", "*.*")],
         &default_name,
-    ) else {
+    );
+    // `pick_file` 会弹出系统模态对话框:锁屏可能趁这段嵌套消息循环销毁本窗口。
+    if !dialog::still_open(hwnd) {
+        return;
+    }
+    let Some(path) = path else {
         return;
     };
 
-    // `pick_file` 会弹出系统模态对话框:之后再取状态,不要跨过它复用旧引用。
+    // 之后再取状态,不要跨过它复用旧引用。
     let options = ExportOptions { include_secrets };
     let result = match app::state().vault.document() {
         Some(document) => export_import::export_to_path(document, Path::new(&path), format, options),
@@ -305,7 +310,7 @@ fn export_to_file(hwnd: HWND) {
 }
 
 fn import_from_file(hwnd: HWND) {
-    let Some(path) = ui::pick_file(
+    let path = ui::pick_file(
         hwnd,
         false,
         &[
@@ -313,7 +318,11 @@ fn import_from_file(hwnd: HWND) {
             ("所有文件 (*.*)", "*.*"),
         ],
         "",
-    ) else {
+    );
+    if !dialog::still_open(hwnd) {
+        return;
+    }
+    let Some(path) = path else {
         return;
     };
 
@@ -333,7 +342,11 @@ fn import_from_file(hwnd: HWND) {
         entries.len(),
         strategy.label()
     );
-    if !ui::confirm(hwnd, &question, "导入") {
+    let confirmed = ui::confirm(hwnd, &question, "导入");
+    if !dialog::still_open(hwnd) {
+        return;
+    }
+    if !confirmed {
         return;
     }
 

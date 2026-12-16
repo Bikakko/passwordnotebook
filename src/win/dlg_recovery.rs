@@ -129,8 +129,13 @@ fn st_code(hwnd: HWND) -> &'static mut CodeState {
 /// 直接关闭(点 X 或按 ESC)时的兜底提醒:恢复码没抄下来就关,风险很大。
 fn close_with_warning(hwnd: HWND) {
     let s = st_code(hwnd);
-    if !ui::is_checked(s.confirm) && !ui::confirm(hwnd, RECOVERY_UNSAVED_MESSAGE, "注意") {
-        return;
+    if !ui::is_checked(s.confirm) {
+        if !ui::confirm(hwnd, RECOVERY_UNSAVED_MESSAGE, "注意") {
+            return;
+        }
+        if !ui::is_window_alive(hwnd) {
+            return;
+        }
     }
     ui::destroy_window(hwnd);
 }
@@ -139,12 +144,16 @@ fn close_with_warning(hwnd: HWND) {
 const RECOVERY_UNSAVED_MESSAGE: &str = "恢复码还没保存，关闭后无法再查看。确定关闭吗？";
 
 fn save_code(hwnd: HWND, code: &str) {
-    let Some(path) = ui::pick_file(
+    let path = ui::pick_file(
         hwnd,
         true,
         &[("文本文件", "*.txt"), ("所有文件", "*.*")],
         "密码本恢复码.txt",
-    ) else {
+    );
+    if !ui::is_window_alive(hwnd) {
+        return;
+    }
+    let Some(path) = path else {
         return;
     };
 

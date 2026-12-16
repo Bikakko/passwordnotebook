@@ -306,6 +306,9 @@ fn on_command(hwnd: HWND, id: usize, code: u16) {
             if !ui::confirm(hwnd, &message, "删除分类") {
                 return;
             }
+            if !dialog::still_open(hwnd) {
+                return;
+            }
             app::state().vault.remove_category(&old)
         }
         (Action::Delete, Target::Tags) => {
@@ -314,6 +317,9 @@ fn on_command(hwnd: HWND, id: usize, code: u16) {
             };
             let message = format!("确定删除标签「{old}」吗？该标签会从所有条目上移除。");
             if !ui::confirm(hwnd, &message, "删除标签") {
+                return;
+            }
+            if !dialog::still_open(hwnd) {
                 return;
             }
             app::state().vault.remove_tag(&old)
