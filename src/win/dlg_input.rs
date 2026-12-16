@@ -8,10 +8,11 @@ use super::{dialog, sys::*, tokens::BUTTON_W, ui::{self, ctl}};
 
 const CLASS: &str = "PnbDlgInput";
 
-const ID_PROMPT: usize = 1;
-const ID_EDIT: usize = 2;
-const ID_OK: usize = 3;
-const ID_CANCEL: usize = 4;
+// 避开框架保留的 IDOK=1 / IDCANCEL=2。
+const ID_PROMPT: usize = 10;
+const ID_EDIT: usize = 11;
+const ID_OK: usize = 12;
+const ID_CANCEL: usize = 13;
 
 struct InputState {
     prompt: String,

@@ -998,11 +998,17 @@ fn refresh_filters(hwnd: HWND) {
 /// 筛选区与主列表总是一起重建:`refresh_filters` 必须在前,
 /// `refresh_list` 要读页签与标签列表的当前选中值。
 fn refresh_all(hwnd: HWND) {
+    if !app::state().vault.is_unlocked() {
+        return;
+    }
     refresh_filters(hwnd);
     refresh_list(hwnd);
 }
 
 fn refresh_list(hwnd: HWND) {
+    if !app::state().vault.is_unlocked() {
+        return;
+    }
     // 先问"当前选中是哪条":它内部也会 st(hwnd),放到前面,免得与下面的 s 同时活着。
     let selected = selected_entry_id(hwnd);
     let s = st(hwnd);
@@ -1098,6 +1104,9 @@ fn refresh_list(hwnd: HWND) {
 }
 
 fn refresh_bin(hwnd: HWND) {
+    if !app::state().vault.is_unlocked() {
+        return;
+    }
     // 同 refresh_list:先取当前选中(st 引用不能同时活着)。
     let selected = selected_bin_entry_id(hwnd);
     let s = st(hwnd);
@@ -1269,6 +1278,20 @@ pub(crate) fn with_entry<R>(hwnd: HWND, id: &str, f: impl FnOnce(&Entry) -> R) -
         .map(f)
 }
 
+/// 模态对话框返回后检查库是否仍处于可操作状态(对话框打开期间可能发生锁屏锁定)。
+fn is_unlocked_mode() -> bool {
+    let state = app::state();
+    state.mode == Mode::Unlocked && state.vault.is_unlocked()
+}
+
+/// 模态对话框关闭并重新启用主窗口后,若库已在对话框期间被锁,把焦点还给解锁密码框。
+pub(crate) fn restore_focus_after_modal(owner: HWND) {
+    let state = app::state();
+    if owner == state.main && state.mode == Mode::Unlock && !state.vault.is_unlocked() {
+        ui::set_focus(st(owner).unlock_pw);
+    }
+}
+
 // ---------- 命令处理 ----------
 
 pub fn on_command(hwnd: HWND, id: usize, code: u16) {
@@ -1333,18 +1356,31 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
         }
         ID_TAXONOMY_BTN if code == BN_CLICKED => {
             dlg_taxonomy::show(hwnd);
-            refresh_all(hwnd);
+            if is_unlocked_mode() {
+                refresh_all(hwnd);
+            } else {
+                apply_mode(hwnd);
+            }
         }
         ID_TRANSFER_BTN if code == BN_CLICKED => {
             // 只有真的改动过库(导入了东西)才刷新,避免一次纯导出也重排列表。
-            if dlg_transfer::show(hwnd) {
-                refresh_all(hwnd);
+            let changed = dlg_transfer::show(hwnd);
+            if is_unlocked_mode() {
+                if changed {
+                    refresh_all(hwnd);
+                }
+            } else {
+                apply_mode(hwnd);
             }
         }
         ID_SETTINGS_BTN if code == BN_CLICKED => {
             dlg_settings::show(hwnd);
-            refresh_all(hwnd);
-            layout(hwnd);
+            if is_unlocked_mode() {
+                refresh_all(hwnd);
+                layout(hwnd);
+            } else {
+                apply_mode(hwnd);
+            }
         }
         ID_LOCK_BTN if code == BN_CLICKED => lock_vault(hwnd, true),
 
@@ -1861,7 +1897,12 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         menu.add(CMD_CAT_NEW, "新建分类…");
         menu.add_item(CMD_CAT_RENAME, "重命名当前分类…", is_category);
         menu.add_item(CMD_CAT_DELETE, "删除当前分类", is_category);
-        match menu.track(hwnd) {
+        let choice = menu.track(hwnd);
+        if !is_unlocked_mode() {
+            apply_mode(hwnd);
+            return true;
+        }
+        match choice {
             Some(CMD_CAT_NEW) => category_add(hwnd),
             Some(CMD_CAT_RENAME) => category_rename(hwnd),
             Some(CMD_CAT_DELETE) => category_delete(hwnd),
@@ -1947,7 +1988,12 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         menu.add(CMD_NEW, "新建");
     }
 
-    match menu.track(hwnd) {
+    let choice = menu.track(hwnd);
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return true;
+    }
+    match choice {
         Some(CMD_COPY_PW) => copy_field(hwnd, &COPY_PASSWORD),
         Some(CMD_COPY_USER) => copy_field(hwnd, &COPY_USERNAME),
         Some(CMD_COPY_KEY) => copy_field(hwnd, &COPY_API_KEY),
@@ -1989,6 +2035,10 @@ fn category_add(hwnd: HWND) {
     let Some(name) = dlg_input::show(hwnd, "新建分类", "请输入分类名称：", "") else {
         return;
     };
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return;
+    }
     match app::state().vault.add_category(&name) {
         Ok(()) => {
             refresh_all(hwnd);
@@ -2018,6 +2068,10 @@ fn category_rename(hwnd: HWND) {
     let Some(new) = dlg_input::show(hwnd, "重命名分类", "新的分类名称：", &old) else {
         return;
     };
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return;
+    }
     match app::state().vault.rename_category(&old, &new) {
         Ok(()) => {
             refresh_all(hwnd);
@@ -2046,6 +2100,10 @@ fn category_delete(hwnd: HWND) {
     if !ui::confirm(hwnd, &message, "删除分类") {
         return;
     }
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return;
+    }
 
     match app::state().vault.remove_category(&name) {
         Ok(()) => {
@@ -2067,6 +2125,10 @@ fn move_selected_to_category(hwnd: HWND, category: String) {
         return;
     };
     if entry.category == category {
+        return;
+    }
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
         return;
     }
 
@@ -2335,6 +2397,13 @@ pub fn try_auto_unlock(hwnd: HWND) {
 }
 
 fn after_unlock(hwnd: HWND) {
+    // 解锁流程中途可能被锁屏打断(例如创建密码本后的恢复码弹窗),这时库已锁上,
+    // 不能把界面推进「已解锁」形态。
+    if !app::state().vault.is_unlocked() {
+        apply_mode(hwnd);
+        return;
+    }
+
     // 设置是加密存在库里的,解锁后同步到内存。
     // 先把值拷出来再写回:不能一边借着 document(它来自 app::state()),
     // 一边在同一句里再取一次 app::state() —— 那是两个可变引用别名。
@@ -2413,7 +2482,11 @@ fn create_vault(hwnd: HWND) {
     }
 
     dlg_recovery::show_code(hwnd, &recovery_code, true);
-    after_unlock(hwnd);
+    if app::state().vault.is_unlocked() {
+        after_unlock(hwnd);
+    } else {
+        apply_mode(hwnd);
+    }
 }
 
 /// 锁定密码本。
@@ -2425,6 +2498,9 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
     if may_prompt && !confirm_discard_unsaved(hwnd, "锁定密码本") {
         return;
     }
+    // 锁屏发生在模态对话框打开期间时,先关掉对话框:否则它仍握着明文快照,
+    // 回到桌面后还能查看/复制密码,锁定形同虚设。
+    dialog::close_all();
     app::state().vault.lock();
     // 要求 Hello 时保留缓存并打标记(下次用指纹进入);否则删掉缓存(下次输密码)。
     dpapi::invalidate_on_lock();
@@ -2533,6 +2609,10 @@ fn new_entry(hwnd: HWND) {
     let Some(entry) = dlg_editor::show(hwnd, None, &categories, &tags) else {
         return;
     };
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return;
+    }
     match app::state().vault.add_entry(entry) {
         Ok(()) => {
             refresh_all(hwnd);
@@ -2556,6 +2636,10 @@ fn edit_selected(hwnd: HWND) {
     let tags = app::state().vault.known_tags();
 
     if let Some(updated) = dlg_editor::show(hwnd, Some(&existing), &categories, &tags) {
+        if !is_unlocked_mode() {
+            apply_mode(hwnd);
+            return;
+        }
         match app::state().vault.update_entry(updated) {
             Ok(()) => {
                 refresh_all(hwnd);
@@ -2579,6 +2663,10 @@ fn delete_selected(hwnd: HWND) {
         &format!("确定要把「{title}」移到回收站吗？"),
         "删除",
     ) {
+        return;
+    }
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
         return;
     }
     if let Err(e) = app::state().vault.move_to_bin(&id) {
@@ -2624,8 +2712,13 @@ fn show_detail(hwnd: HWND) {
     let Some(entry) = with_entry(hwnd, &id, |e| e.clone()) else {
         return;
     };
-    if dlg_detail::show(hwnd, &entry) {
-        refresh_all(hwnd);
+    let changed = dlg_detail::show(hwnd, &entry);
+    if is_unlocked_mode() {
+        if changed {
+            refresh_all(hwnd);
+        }
+    } else {
+        apply_mode(hwnd);
     }
 }
 

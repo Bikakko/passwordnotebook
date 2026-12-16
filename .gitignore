@@ -6,4 +6,9 @@
 
 # 本地工具与配置
 .commandcode/
+.qoder/
+.qwen/
 AGENTS.md
+
+# 本地审核报告
+/docs/代码审核报告-0.3.4.md

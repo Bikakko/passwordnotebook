@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 const CLASS_CODE: &str = "PnbDlgRecoveryCode";
 
-const C_HINT: usize = 1;
+const C_HINT: usize = 7;
 const C_CODE: usize = 2;
 const C_COPY: usize = 3;
 const C_SAVE: usize = 4;
@@ -162,7 +162,7 @@ fn save_code(hwnd: HWND, code: &str) {
 
 const CLASS_RECOVER: &str = "PnbDlgRecover";
 
-const R_HINT: usize = 1;
+const R_HINT: usize = 11;
 const R_CODE_LABEL: usize = 2;
 const R_CODE: usize = 3;
 const R_PW1_LABEL: usize = 4;

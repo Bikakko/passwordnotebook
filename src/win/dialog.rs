@@ -1,15 +1,25 @@
 //! 模态对话框框架。
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HWND, WPARAM};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, IsDialogMessageW, IsWindow, MSG, TranslateMessage,
+    DispatchMessageW, EnumChildWindows, GetDlgCtrlID, GetMessageW, GetWindowLongPtrW,
+    IsDialogMessageW, IsWindow, IsWindowVisible, MSG, SendMessageW, TranslateMessage,
+    WINDOW_LONG_PTR_INDEX,
 };
 
 use super::sys::*;
 use super::ui::{self, WndProc};
+
+thread_local! {
+    /// 当前打开的模态对话框(可能嵌套,后进先出)。
+    static MODAL_WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
 
 /// 当前打开的模态对话框层数。对话框可以嵌套(如编辑条目里再开密码生成器),
 /// 所以用计数而非布尔。
@@ -23,6 +33,22 @@ pub fn is_modal_open() -> bool {
     MODAL_DEPTH.load(Ordering::Relaxed) > 0
 }
 
+/// 立即销毁所有打开的模态对话框(锁屏/会话锁定时用,防止锁定被对话框绕开)。
+///
+/// 返回是否确实有关闭过窗口。嵌套对话框按登记顺序销毁即可:销毁父窗口会
+/// 连带销毁其拥有的子窗口,各自的 `run_modal` 循环检测到窗口已不存在后退出。
+pub fn close_all() -> bool {
+    let windows: Vec<HWND> = MODAL_WINDOWS.with(|list| list.borrow_mut().drain(..).collect());
+    let mut closed = false;
+    for hwnd in windows {
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            ui::destroy_window(hwnd);
+            closed = true;
+        }
+    }
+    closed
+}
+
 /// 解码 `WM_COMMAND` 的 wparam:(控件 id, 通知码)。
 ///
 /// 各对话框的窗口过程都按这个约定分派,统一在这里解开,免得每处都写
@@ -32,8 +58,67 @@ pub fn command_params(wparam: WPARAM) -> (usize, u16) {
 }
 
 /// 运行对话框自己的消息循环,直到该窗口被销毁。
+///
+/// 自带回车处理:这些自定义窗口类不归对话框管理器管,`IsDialogMessageW`
+/// 找不到默认按钮;这里自己找到 `BS_DEFPUSHBUTTON` 并投递点击。
 pub fn run_modal(hwnd: HWND) {
-    run_modal_with(hwnd, |_| false);
+    run_modal_with(hwnd, |msg| default_enter(hwnd, msg));
+}
+
+/// 找到对话框里可见且启用的默认按钮并触发它。
+fn default_enter(hwnd: HWND, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || msg.wParam.0 as u32 != VK_RETURN {
+        return false;
+    }
+
+    // 多行编辑框(备注)里回车留给控件自行换行,不触发默认按钮。
+    let focus = unsafe { GetFocus() };
+    if !focus.is_invalid() {
+        let style = unsafe { GetWindowLongPtrW(focus, WINDOW_LONG_PTR_INDEX(GWL_STYLE)) } as u32;
+        if style & ES_MULTILINE != 0 && style & ES_WANTRETURN != 0 {
+            return false;
+        }
+    }
+
+    let mut target = HWND::default();
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(find_default_button),
+            LPARAM(&mut target as *mut HWND as isize),
+        );
+    }
+    if target.is_invalid() {
+        return false;
+    }
+    let id = unsafe { GetDlgCtrlID(target) };
+    if id <= 0 {
+        return false;
+    }
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COMMAND,
+            Some(WPARAM(id as usize)),
+            Some(LPARAM(target.0 as isize)),
+        );
+    }
+    true
+}
+
+unsafe extern "system" fn find_default_button(child: HWND, lparam: LPARAM) -> BOOL {
+    let target = unsafe { &mut *(lparam.0 as *mut HWND) };
+    if target.is_invalid()
+        && unsafe { IsWindowVisible(child).as_bool() }
+        && unsafe { IsWindowEnabled(child).as_bool() }
+    {
+        let style = unsafe { GetWindowLongPtrW(child, WINDOW_LONG_PTR_INDEX(GWL_STYLE)) } as u32;
+        if style & BS_TYPEMASK == BS_DEFPUSHBUTTON {
+            *target = child;
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
 }
 
 /// 同上,但每条消息先交给 `intercept` 看一眼;它返回 true 表示已处理、不再派发。
@@ -118,7 +203,10 @@ pub fn open<T>(
     }
 
     // 动作类控件(推送按钮、分类页签)统一加粗;WM_CREATE 里套的是正文字体,这里盖过。
-    ui::apply_bold_actions(hwnd, super::app::state().font_bold);
+    // 自检的模态探针会在 AppState 建立之前打开对话框,这时还没有字体可套。
+    if super::app::is_ready() {
+        ui::apply_bold_actions(hwnd, super::app::state().font_bold);
+    }
 
     if !owner.is_invalid() {
         ui::enable(owner, false);
@@ -127,13 +215,18 @@ pub fn open<T>(
     ui::show_window(hwnd, SW_SHOW);
     ui::update_window(hwnd);
 
+    MODAL_WINDOWS.with(|list| list.borrow_mut().push(hwnd));
     MODAL_DEPTH.fetch_add(1, Ordering::Relaxed);
     run_modal(hwnd);
+    MODAL_WINDOWS.with(|list| list.borrow_mut().retain(|w| *w != hwnd));
     MODAL_DEPTH.fetch_sub(1, Ordering::Relaxed);
 
-    if !owner.is_invalid() {
+    if !owner.is_invalid() && unsafe { IsWindow(Some(owner)).as_bool() } {
         ui::enable(owner, true);
         ui::set_foreground(owner);
+        if super::app::is_ready() {
+            super::main_ui::restore_focus_after_modal(owner);
+        }
     }
 
     unsafe { Box::from_raw(ptr) }

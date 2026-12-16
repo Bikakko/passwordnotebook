@@ -11,7 +11,7 @@ use super::{dialog, sys::*, ui::{self, ctl}};
 
 const CLASS: &str = "PnbDlgTaxonomy";
 
-const ID_HINT: usize = 1;
+const ID_HINT: usize = 16;
 const ID_CAT_LABEL: usize = 2;
 const ID_CAT_INPUT: usize = 3;
 const ID_CAT_LIST: usize = 4;

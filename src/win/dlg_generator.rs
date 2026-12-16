@@ -16,7 +16,7 @@ use super::ui::{self, ctl};
 
 const CLASS: &str = "PnbDlgGenerator";
 
-const ID_HINT: usize = 1;
+const ID_HINT: usize = 15;
 const ID_OUTPUT: usize = 2;
 const ID_LENGTH_LABEL: usize = 3;
 const ID_LENGTH: usize = 4;

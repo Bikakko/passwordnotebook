@@ -9,7 +9,8 @@ use super::{dialog, dlg_recovery, dpapi, hello, sys::*, ui::{self, ctl, label}};
 
 const CLASS: &str = "PnbDlgSettings";
 
-const ID_QUICK: usize = 1;
+// 避开框架保留的 IDOK=1 / IDCANCEL=2,否则回车发出的 IDOK 会误触勾选联动。
+const ID_QUICK: usize = 23;
 const ID_HELLO: usize = 3;
 const ID_IDLE_LABEL: usize = 5;
 const ID_IDLE: usize = 6;

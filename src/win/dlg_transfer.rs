@@ -18,7 +18,7 @@ use super::{dialog, sys::*, timefmt, tokens::BUTTON_W, ui::{self, ctl}};
 
 const CLASS: &str = "PnbDlgTransfer";
 
-const ID_HINT: usize = 1;
+const ID_HINT: usize = 40;
 
 const ID_EXPORT_GROUP: usize = 10;
 const ID_EXPORT_FORMAT_LABEL: usize = 11;
