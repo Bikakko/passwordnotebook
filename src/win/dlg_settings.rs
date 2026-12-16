@@ -8,6 +8,7 @@ use super::tokens::*;
 use super::{dialog, dlg_recovery, dpapi, hello, sys::*, ui::{self, ctl, label}};
 
 const CLASS: &str = "PnbDlgSettings";
+const CLASS_SECURITY: &str = "PnbDlgSecurity";
 
 // 避开框架保留的 IDOK=1 / IDCANCEL=2,否则回车发出的 IDOK 会误触勾选联动。
 const ID_QUICK: usize = 23;
@@ -18,23 +19,30 @@ const ID_CLIP_LABEL: usize = 7;
 const ID_CLIP: usize = 8;
 const ID_BIN_LABEL: usize = 9;
 const ID_BIN: usize = 10;
-const ID_CUR_PW_LABEL: usize = 11;
-const ID_CUR_PW: usize = 12;
-const ID_NEW_PW_LABEL: usize = 13;
-const ID_NEW_PW: usize = 14;
-const ID_CONFIRM_PW_LABEL: usize = 15;
-const ID_CONFIRM_PW: usize = 16;
-const ID_CHANGE_PW: usize = 17;
-const ID_REGEN: usize = 18;
 const ID_PATH: usize = 19;
 const ID_ERROR: usize = 20;
 const ID_SAVE: usize = 21;
 const ID_CANCEL: usize = 22;
+const ID_SECURITY: usize = 105;
 const ID_SECTION_1: usize = 100;
 const ID_SECTION_2: usize = 101;
 const ID_SECTION_3: usize = 102;
 const ID_SECTION_4: usize = 103;
-const ID_SECTION_5: usize = 104;
+
+// 二级对话框「登录密码与恢复码」的控件 id(同样避开 IDOK=1 / IDCANCEL=2)。
+const S_SECTION_PW: usize = 101;
+const S_CUR_PW_LABEL: usize = 102;
+const S_CUR_PW: usize = 103;
+const S_NEW_PW_LABEL: usize = 104;
+const S_NEW_PW: usize = 105;
+const S_CONFIRM_PW_LABEL: usize = 106;
+const S_CONFIRM_PW: usize = 107;
+const S_CHANGE_PW: usize = 108;
+const S_SECTION_RECOVERY: usize = 109;
+const S_RECOVERY_NOTE: usize = 110;
+const S_REGEN: usize = 111;
+const S_STATUS: usize = 112;
+const S_CLOSE: usize = 113;
 
 const IDLE_LABELS: [&str; 6] = [
     "跟随系统屏保",
@@ -58,10 +66,14 @@ struct SettingsState {
     idle: HWND,
     clipboard: HWND,
     bin: HWND,
+    error: HWND,
+}
+
+struct SecurityState {
     current_pw: HWND,
     new_pw: HWND,
     confirm_pw: HWND,
-    error: HWND,
+    status: HWND,
 }
 
 pub fn show(owner: HWND) {
@@ -71,9 +83,6 @@ pub fn show(owner: HWND) {
         idle: HWND::default(),
         clipboard: HWND::default(),
         bin: HWND::default(),
-        current_pw: HWND::default(),
-        new_pw: HWND::default(),
-        confirm_pw: HWND::default(),
         error: HWND::default(),
     });
     let _ = dialog::open(
@@ -83,8 +92,31 @@ pub fn show(owner: HWND) {
         wnd_proc,
         state,
         380,
-        730,
+        562,
     );
+}
+
+/// 打开二级对话框:登录密码与恢复码。
+fn show_security(owner: HWND) {
+    let state = Box::new(SecurityState {
+        current_pw: HWND::default(),
+        new_pw: HWND::default(),
+        confirm_pw: HWND::default(),
+        status: HWND::default(),
+    });
+    let _ = dialog::open(
+        CLASS_SECURITY,
+        "登录密码与恢复码",
+        owner,
+        security_proc,
+        state,
+        380,
+        512,
+    );
+}
+
+fn st_security(hwnd: HWND) -> &'static mut SecurityState {
+    unsafe { ui::state_ref::<SecurityState>(hwnd) }
 }
 
 fn st(hwnd: HWND) -> &'static mut SettingsState {
@@ -159,31 +191,26 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.bin = ctl("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, hwnd, ID_BIN, (MARGIN, 320, 340, COMBO_DROP_H));
     fill_combo(s.bin, &BIN_LABELS, &BIN_VALUES, settings.bin_retention_days, 2);
 
-    label(hwnd, "登录密码与恢复码", ID_SECTION_5, (MARGIN, 350, 200, SECTION_TITLE_H));
-    label(hwnd, "当前登录密码", ID_CUR_PW_LABEL, (MARGIN, 376, 200, LABEL_H));
-    s.current_pw = ctl("EDIT", "", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, hwnd, ID_CUR_PW, (MARGIN, 398, 340, FIELD_H));
-    label(hwnd, "新的登录密码", ID_NEW_PW_LABEL, (MARGIN, 432, 200, LABEL_H));
-    s.new_pw = ctl("EDIT", "", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, hwnd, ID_NEW_PW, (MARGIN, 454, 340, FIELD_H));
-    label(hwnd, "确认新的登录密码", ID_CONFIRM_PW_LABEL, (MARGIN, 488, 200, LABEL_H));
-    s.confirm_pw = ctl("EDIT", "", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, hwnd, ID_CONFIRM_PW, (MARGIN, 510, 340, FIELD_H));
-    for field in [s.current_pw, s.new_pw, s.confirm_pw] {
-        ui::set_password_char(field, Some(MASK_CHAR));
-        ui::block_sensitive_copy(field);
-    }
-
-    ctl("BUTTON", "修改登录密码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_CHANGE_PW, (MARGIN, 546, 140, BUTTON_H));
-    ctl("BUTTON", "重新生成恢复码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_REGEN, (168, 546, 160, BUTTON_H));
+    ctl(
+        "BUTTON",
+        "登录密码与恢复码…",
+        WS_TABSTOP | BS_PUSHBUTTON,
+        0,
+        hwnd,
+        ID_SECURITY,
+        (MARGIN, 360, 180, BUTTON_H),
+    );
 
     label(
         hwnd,
         &format!("密码本文件：{}", short_path(&crate::paths::vault_display_path())),
         ID_PATH,
-        (MARGIN, 586, 340, LABEL_H),
+        (MARGIN, 412, 340, LABEL_H),
     );
 
-    s.error = label(hwnd, "", ID_ERROR, (MARGIN, 612, 340, 36));
-    ui::accent_button(hwnd, "保存", BS_DEFPUSHBUTTON, ID_SAVE, (152, 654, BUTTON_W, BUTTON_H));
-    ctl("BUTTON", "取消", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_CANCEL, (260, 654, BUTTON_W, BUTTON_H));
+    s.error = label(hwnd, "", ID_ERROR, (MARGIN, 438, 340, 36));
+    ui::accent_button(hwnd, "保存", BS_DEFPUSHBUTTON, ID_SAVE, (152, 486, BUTTON_W, BUTTON_H));
+    ctl("BUTTON", "取消", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_CANCEL, (260, 486, BUTTON_W, BUTTON_H));
 
     ui::set_checked(s.quick, settings.quick_unlock_enabled);
     // 忠实显示库里的值:设备不支持 Hello 时只置灰、不改勾选状态 ——
@@ -195,11 +222,10 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         hwnd,
         &[
             ID_QUICK, ID_HELLO, ID_IDLE_LABEL, ID_IDLE, ID_CLIP_LABEL,
-            ID_CLIP, ID_BIN_LABEL, ID_BIN, ID_CUR_PW_LABEL, ID_CUR_PW, ID_NEW_PW_LABEL, ID_NEW_PW,
-            ID_CONFIRM_PW_LABEL, ID_CONFIRM_PW, ID_CHANGE_PW, ID_REGEN, ID_PATH, ID_ERROR, ID_SAVE,
+            ID_CLIP, ID_BIN_LABEL, ID_BIN, ID_SECURITY, ID_PATH, ID_ERROR, ID_SAVE,
             ID_CANCEL,
             // 分节标题(必须一起套用字体,否则会比正文小一号)
-            ID_SECTION_1, ID_SECTION_2, ID_SECTION_3, ID_SECTION_4, ID_SECTION_5,
+            ID_SECTION_1, ID_SECTION_2, ID_SECTION_3, ID_SECTION_4,
         ],
         font,
     );
@@ -207,7 +233,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     // 区块标题改用粗体,与正文拉开层级。
     ui::apply_font_to(
         hwnd,
-        &[ID_SECTION_1, ID_SECTION_2, ID_SECTION_3, ID_SECTION_4, ID_SECTION_5],
+        &[ID_SECTION_1, ID_SECTION_2, ID_SECTION_3, ID_SECTION_4],
         app::state().font_bold,
     );
 
@@ -242,8 +268,7 @@ fn on_command(hwnd: HWND, id: usize, code: u16) {
         ID_QUICK if code == BN_CLICKED => on_quick_changed(hwnd),
         ID_SAVE if code == BN_CLICKED => save(hwnd),
         ID_CANCEL if code == BN_CLICKED => ui::destroy_window(hwnd),
-        ID_CHANGE_PW if code == BN_CLICKED => change_password(hwnd),
-        ID_REGEN if code == BN_CLICKED => regenerate_recovery(hwnd),
+        ID_SECURITY if code == BN_CLICKED => show_security(hwnd),
         _ => {}
     }
 }
@@ -340,33 +365,130 @@ fn refresh_cache() -> Option<String> {
     dpapi::store(id, generation, &dek, require_hello).err()
 }
 
+// ============ 二级对话框:登录密码与恢复码 ============
+
+unsafe extern "system" fn security_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            on_security_create(hwnd, lparam);
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => LRESULT(ui::static_label_reply(wparam.0)),
+        WM_COMMAND => {
+            let (id, code) = dialog::command_params(wparam);
+            on_security_command(hwnd, id, code);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            ui::destroy_window(hwnd);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn on_security_create(hwnd: HWND, lparam: LPARAM) {
+    unsafe { ui::attach_state::<SecurityState>(hwnd, lparam) };
+    let s = st_security(hwnd);
+
+    label(hwnd, "修改登录密码", S_SECTION_PW, (MARGIN, 20, 200, SECTION_TITLE_H));
+    label(hwnd, "当前登录密码", S_CUR_PW_LABEL, (MARGIN, 50, 200, LABEL_H));
+    s.current_pw = ctl(
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        hwnd,
+        S_CUR_PW,
+        (MARGIN, 72, 340, FIELD_H),
+    );
+    label(hwnd, "新的登录密码", S_NEW_PW_LABEL, (MARGIN, 110, 200, LABEL_H));
+    s.new_pw = ctl(
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        hwnd,
+        S_NEW_PW,
+        (MARGIN, 132, 340, FIELD_H),
+    );
+    label(hwnd, "确认新的登录密码", S_CONFIRM_PW_LABEL, (MARGIN, 170, 200, LABEL_H));
+    s.confirm_pw = ctl(
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        hwnd,
+        S_CONFIRM_PW,
+        (MARGIN, 192, 340, FIELD_H),
+    );
+    for field in [s.current_pw, s.new_pw, s.confirm_pw] {
+        ui::set_password_char(field, Some(MASK_CHAR));
+        ui::block_sensitive_copy(field);
+        ui::disable_ime(field);
+    }
+    ctl("BUTTON", "修改登录密码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, S_CHANGE_PW, (MARGIN, 232, 140, BUTTON_H));
+
+    label(hwnd, "恢复码", S_SECTION_RECOVERY, (MARGIN, 288, 200, SECTION_TITLE_H));
+    label(hwnd, "重新生成后，旧的恢复码将立即失效。", S_RECOVERY_NOTE, (MARGIN, 314, 340, LABEL_H));
+    ctl("BUTTON", "重新生成恢复码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, S_REGEN, (MARGIN, 340, 160, BUTTON_H));
+
+    s.status = label(hwnd, "", S_STATUS, (MARGIN, 390, 340, 36));
+    ctl("BUTTON", "关闭", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, hwnd, S_CLOSE, (260, 436, BUTTON_W, BUTTON_H));
+
+    let font = app::state().font;
+    ui::apply_font_to(
+        hwnd,
+        &[
+            S_SECTION_PW, S_CUR_PW_LABEL, S_CUR_PW, S_NEW_PW_LABEL, S_NEW_PW, S_CONFIRM_PW_LABEL,
+            S_CONFIRM_PW, S_CHANGE_PW, S_SECTION_RECOVERY, S_RECOVERY_NOTE, S_REGEN, S_STATUS,
+            S_CLOSE,
+        ],
+        font,
+    );
+    ui::apply_font_to(hwnd, &[S_SECTION_PW, S_SECTION_RECOVERY], app::state().font_bold);
+    ui::set_focus(st_security(hwnd).current_pw);
+}
+
+fn on_security_command(hwnd: HWND, id: usize, code: u16) {
+    if code != BN_CLICKED {
+        return;
+    }
+    match id {
+        S_CHANGE_PW => change_password(hwnd),
+        S_REGEN => regenerate_recovery(hwnd),
+        S_CLOSE => ui::destroy_window(hwnd),
+        _ => {}
+    }
+}
+
 fn change_password(hwnd: HWND) {
-    let s = st(hwnd);
+    let s = st_security(hwnd);
     let current = ui::get_secret(s.current_pw);
     let new = ui::get_secret(s.new_pw);
     let confirm = ui::get_secret(s.confirm_pw);
 
     if current.is_empty() {
-        ui::set_text(s.error, "请输入当前登录密码。");
+        ui::set_text(s.status, "请输入当前登录密码。");
         return;
     }
     if let Err(message) = super::main_ui::validate_new_password("新的登录密码", &new, &confirm) {
-        ui::set_text(s.error, &message);
+        ui::set_text(s.status, &message);
         return;
     }
 
-    ui::set_text(s.error, "正在修改…");
+    ui::set_text(s.status, "正在修改…");
     ui::redraw_all(hwnd);
 
     match app::state().vault.change_master_password(&current, &new) {
         Ok(()) => {
             // 改密会让旧缓存作废,这里用新密钥重写一份;写失败也要说。
             let cache_warning = refresh_cache();
-            let s = st(hwnd);
+            let s = st_security(hwnd);
             ui::set_text(s.current_pw, "");
             ui::set_text(s.new_pw, "");
             ui::set_text(s.confirm_pw, "");
-            ui::set_text(s.error, "登录密码已修改。");
+            ui::set_text(s.status, "登录密码已修改。");
 
             let message = match cache_warning {
                 Some(e) => format!("登录密码已修改。\n\n但免密缓存写入失败，下次仍需输入登录密码：{e}"),
@@ -374,7 +496,7 @@ fn change_password(hwnd: HWND) {
             };
             ui::info(hwnd, &message, "修改登录密码完成");
         }
-        Err(e) => ui::set_text(st(hwnd).error, &e.to_string()),
+        Err(e) => ui::set_text(st_security(hwnd).status, &e.to_string()),
     }
 }
 
@@ -394,9 +516,9 @@ fn regenerate_recovery(hwnd: HWND) {
                 Some(e) => format!("恢复码已更新，但免密缓存写入失败：{e}"),
                 None => String::new(),
             };
-            ui::set_text(st(hwnd).error, &status);
+            ui::set_text(st_security(hwnd).status, &status);
             dlg_recovery::show_code(hwnd, &code, false);
         }
-        Err(e) => ui::set_text(st(hwnd).error, &format!("生成失败：{e}")),
+        Err(e) => ui::set_text(st_security(hwnd).status, &format!("生成失败：{e}")),
     }
 }

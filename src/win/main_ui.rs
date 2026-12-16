@@ -499,6 +499,7 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.unlock_pw_label = text(hwnd, "登录密码", ID_UNLOCK_PW_LABEL);
     s.unlock_pw = edit(hwnd, ES_PASSWORD, ID_UNLOCK_PW);
     ui::block_sensitive_copy(s.unlock_pw);
+    ui::disable_ime(s.unlock_pw);
     ui::set_password_char(s.unlock_pw, Some(MASK_CHAR));
     s.unlock_show = checkbox(hwnd, "显示密码", ID_UNLOCK_SHOW);
     s.unlock_btn = ui::accent_button(hwnd, "解锁", BS_DEFPUSHBUTTON, ID_UNLOCK_BTN, (0, 0, 10, 10));
@@ -518,11 +519,13 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.create_pw_label = text(hwnd, "登录密码", ID_CREATE_PW_LABEL);
     s.create_pw = edit(hwnd, ES_PASSWORD, ID_CREATE_PW);
     ui::block_sensitive_copy(s.create_pw);
+    ui::disable_ime(s.create_pw);
     ui::set_password_char(s.create_pw, Some(MASK_CHAR));
     s.create_show = checkbox(hwnd, "显示登录密码", ID_CREATE_SHOW);
     s.create_pw2_label = text(hwnd, "确认登录密码", ID_CREATE_PW2_LABEL);
     s.create_pw2 = edit(hwnd, ES_PASSWORD, ID_CREATE_PW2);
     ui::block_sensitive_copy(s.create_pw2);
+    ui::disable_ime(s.create_pw2);
     ui::set_password_char(s.create_pw2, Some(MASK_CHAR));
     s.create_strength = text(hwnd, "", ID_CREATE_STRENGTH);
     s.create_btn =

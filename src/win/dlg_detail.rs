@@ -195,6 +195,9 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         if click_copy {
             let _ = unsafe { SetWindowSubclass(value, Some(value_proc), index, hwnd.0 as usize) };
         }
+        if sensitive {
+            ui::disable_ime(value);
+        }
         let s = st(hwnd);
         s.values[index] = value;
     }

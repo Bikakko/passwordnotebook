@@ -229,6 +229,8 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     ui::set_password_char(s.api_key, Some(MASK_CHAR));
     ui::block_sensitive_copy(s.password);
     ui::block_sensitive_copy(s.api_key);
+    ui::disable_ime(s.password);
+    ui::disable_ime(s.api_key);
 
     // 右列:分类 / 标签(自动换行的复选框,可滚动)/ 备注;与左边标题同一行起排。
     label(hwnd, "分类", ID_CAT_LABEL, (COL_R_X, 14, 120, 22));

@@ -332,6 +332,15 @@ pub fn set_password_char(hwnd: HWND, ch: Option<char>) {
     }
 }
 
+/// 关闭控件上的输入法关联:密码、恢复码等输入框直接接受键盘字符,
+/// 不受系统当前中文输入法状态影响(否则中文输入法会截走按键做组合输入)。
+pub fn disable_ime(hwnd: HWND) {
+    use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
+    unsafe {
+        let _ = ImmAssociateContext(hwnd, HIMC::default());
+    }
+}
+
 /// 敏感输入框禁止 Ctrl+C / Ctrl+X 与右键「复制/剪切」:那条路径不经过
 /// `copy_text`,复制出去的内容不会按设置自动清空。显隐切换不卸掉这层子类化。
 pub fn block_sensitive_copy(hwnd: HWND) {

@@ -71,6 +71,7 @@ unsafe extern "system" fn code_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 (20, 70, 504, 60),
             );
             ui::block_sensitive_copy(code_edit);
+            ui::disable_ime(code_edit);
             ctl("BUTTON", "复制恢复码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, C_COPY, (20, 142, 150, 36));
             ctl("BUTTON", "另存为文本…", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, C_SAVE, (182, 142, 160, 36));
             // 必须显式确认已保存,否则「完成」按钮不可用 ——
@@ -256,9 +257,11 @@ unsafe extern "system" fn recover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 font,
             );
             ui::block_sensitive_copy(s.code);
+            ui::disable_ime(s.code);
             for field in [s.pw1, s.pw2] {
                 ui::set_password_char(field, Some(MASK_CHAR));
                 ui::block_sensitive_copy(field);
+                ui::disable_ime(field);
             }
             ui::set_focus(s.code);
             LRESULT(0)
