@@ -1739,8 +1739,8 @@ pub fn on_notify(hwnd: HWND, lparam: LPARAM) -> isize {
             // 2. 垂直列分隔线(画刷与列宽都在上面备好,这里只画)
             let separators = s.grid_columns.len().saturating_sub(1);
             let mut cur_x = rc.left;
-            for col in 0..separators {
-                cur_x += s.grid_columns[col];
+            for &width in s.grid_columns.iter().take(separators) {
+                cur_x += width;
                 let col_line = RECT {
                     left: cur_x - 1,
                     top: rc.top,
@@ -2370,6 +2370,7 @@ fn unlock_with_password(hwnd: HWND) {
     match app::state().vault.open(Path::new(&path), &password) {
         Ok(()) => after_unlock(hwnd),
         Err(e) => {
+            crate::logging::warn(format!("密码解锁失败：{e}"));
             let s = st(hwnd);
             ui::set_text(s.unlock_btn, "解锁");
             ui::set_text(s.unlock_error, &e.to_string());
@@ -2379,13 +2380,18 @@ fn unlock_with_password(hwnd: HWND) {
 
 fn unlock_with_hello(hwnd: HWND) {
     let path = vault_path();
-    let Ok(header) = VaultService::peek_header(Path::new(&path)) else {
-        set_unlock_error(hwnd, "无法读取密码本文件。");
-        return;
+    let header = match VaultService::peek_header(Path::new(&path)) {
+        Ok(header) => header,
+        Err(e) => {
+            crate::logging::warn(format!("读取密码本文件头失败：{e}"));
+            set_unlock_error(hwnd, "无法读取密码本文件。");
+            return;
+        }
     };
     let Some((dek, _, _)) = dpapi::load(header.vault_id, header.key_generation) else {
         // 缓存(此刻)不可用:直接作废,免得同一个坏缓存每次都被重新读到。
         dpapi::clear();
+        crate::logging::warn("Windows Hello 免密缓存不可用");
         set_unlock_error(hwnd, "免密缓存已失效，请输入登录密码。");
         apply_mode(hwnd);
         return;
@@ -2397,6 +2403,7 @@ fn unlock_with_hello(hwnd: HWND) {
 
     if !hello::request(app::state().main, "验证身份以解锁登录密码") {
         st(hwnd).pending_hello_dek = None;
+        crate::logging::warn("无法启动 Windows Hello 验证");
         set_unlock_error(hwnd, "无法启动 Windows Hello 验证，请输入登录密码。");
         return;
     }
@@ -2409,6 +2416,7 @@ fn finish_hello(hwnd: HWND, verified: bool) {
     let dek = st(hwnd).pending_hello_dek.take();
 
     if !verified {
+        crate::logging::warn("Windows Hello 验证未通过");
         set_unlock_error(hwnd, "验证未通过，请输入登录密码。");
         return;
     }
@@ -2424,6 +2432,7 @@ fn finish_hello(hwnd: HWND, verified: bool) {
         Ok(()) => after_unlock(hwnd),
         Err(e) => {
             dpapi::clear();
+            crate::logging::warn(format!("免密解锁失败：{e}"));
             set_unlock_error(hwnd, &e.to_string());
             apply_mode(hwnd);
         }
@@ -2440,8 +2449,12 @@ pub fn try_auto_unlock(hwnd: HWND) {
         return;
     }
 
-    let Ok(header) = VaultService::peek_header(Path::new(&path)) else {
-        return;
+    let header = match VaultService::peek_header(Path::new(&path)) {
+        Ok(header) => header,
+        Err(e) => {
+            crate::logging::warn(format!("启动时读取密码本文件头失败：{e}"));
+            return;
+        }
     };
     let Some((dek, require_hello, locked)) = dpapi::load(header.vault_id, header.key_generation)
     else {
@@ -2462,8 +2475,9 @@ pub fn try_auto_unlock(hwnd: HWND) {
 
     match app::state().vault.open_with_cached_key(Path::new(&path), dek) {
         Ok(()) => after_unlock(hwnd),
-        Err(_) => {
+        Err(e) => {
             dpapi::clear();
+            crate::logging::warn(format!("启动静默免密解锁失败：{e}"));
             apply_mode(hwnd);
         }
     }
@@ -2486,6 +2500,16 @@ fn after_unlock(hwnd: HWND) {
     }
 
     let settings = app::state().settings.clone();
+    super::diag::apply_enabled(settings.logging_enabled);
+    crate::logging::info(format!(
+        "已解锁：{} 条活跃条目{}",
+        app::state().vault.entry_count(),
+        if app::state().vault.unlocked_with_recovery() {
+            "（恢复码会话）"
+        } else {
+            ""
+        }
+    ));
 
     {
         let vault = &app::state().vault;
@@ -2534,6 +2558,7 @@ fn create_vault(hwnd: HWND) {
 
     let target = crate::paths::vault_path();
     if target.exists() {
+        crate::logging::warn("创建密码本失败：目标文件已存在");
         fail("密码本文件已存在，请重启程序后解锁。");
         return;
     }
@@ -2544,12 +2569,15 @@ fn create_vault(hwnd: HWND) {
     let recovery_code = match VaultService::create_new(&target, &password) {
         Ok(code) => code,
         Err(e) => {
+            crate::logging::error(format!("创建密码本失败：{e}"));
             fail(&format!("创建失败（{e}）"));
             return;
         }
     };
+    crate::logging::info("新密码本创建成功");
 
     if let Err(e) = app::state().vault.open(&target, &password) {
+        crate::logging::error(format!("创建后打开密码本失败：{e}"));
         fail(&format!("创建后打开失败（{e}）"));
         return;
     }
@@ -2580,6 +2608,7 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
     if may_prompt && !confirm_discard_unsaved(hwnd, "锁定密码本") {
         return;
     }
+    crate::logging::info("锁定密码本");
     // 锁屏发生在模态对话框打开期间时,先关掉对话框:否则它仍握着明文快照,
     // 回到桌面后还能查看/复制密码,锁定形同虚设。
     dialog::close_all();
@@ -2624,6 +2653,7 @@ fn report_save_failed(hwnd: HWND, e: &crate::error::VaultError) {
 /// 这些操作同样走「先改内存再落盘」,失败时要给出一致的说明;标题只影响弹窗抬头,
 /// 「改动还在内存里」那一段必须每条路径都带上 —— 否则用户会以为这次改动白做了。
 fn report_op_failed(hwnd: HWND, e: &crate::error::VaultError, title: &str) {
+    crate::logging::error(format!("{title}：{e}"));
     ui::error(hwnd, &save_failure_text(e), title);
 }
 
@@ -2960,6 +2990,7 @@ pub fn confirm_exit(hwnd: HWND) -> bool {
 /// **不要**清 DPAPI 缓存 —— 那样下次启动就需要重新输入登录密码,
 /// 而设计目标是「屏保前保持免密」。
 pub fn on_destroy(hwnd: HWND) {
+    crate::logging::info("程序退出");
     // 退出前把没到期的自动清空补上:进程一走 TIMER_CLIPBOARD 就没了,
     // 密码会一直留在剪贴板里。只在内容仍是我们放进的那份时才清,
     // 免得误清用户后来自己复制的东西。

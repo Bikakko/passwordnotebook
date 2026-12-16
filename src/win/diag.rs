@@ -1,0 +1,293 @@
+//! 运行日志开关的启动期持久化与崩溃捕获。
+//!
+//! 日志开关存在加密库里,但程序在解锁前就需要知道上次是否开启了日志(这样才能
+//! 记录启动/解锁阶段的故障与崩溃)。因此在 `HKCU\Software\PasswordNotebook` 下
+//! 保存一个 `LoggingEnabled` DWORD,只用于启动期引导;解锁后以库内设置为准重新同步。
+//! 日志开关本身不是秘密,这里也不保存任何敏感信息。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+use windows::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, RtlCaptureStackBackTrace,
+    SetUnhandledExceptionFilter,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+
+use super::ui::Wz;
+use crate::logging;
+
+const SUBKEY: &str = "Software\\PasswordNotebook";
+const VALUE_NAME: &str = "LoggingEnabled";
+const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
+
+static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HANDLING_EXCEPTION: AtomicBool = AtomicBool::new(false);
+static SELFTEST_ISOLATED: AtomicBool = AtomicBool::new(false);
+
+/// 自检期间禁用真实注册表/日志写入(避免后续自检涉及设置保存时污染用户状态)。
+pub fn set_isolated_for_selftest(isolated: bool) {
+    SELFTEST_ISOLATED.store(isolated, Ordering::SeqCst);
+}
+
+/// 程序正常启动的最早阶段调用:只恢复日志开关与崩溃钩子,不写启动标题。
+/// 这样极早期异常也留在日志里,而第二实例退出时不会往日志里写「启动」。
+pub fn boot() {
+    if SELFTEST_ISOLATED.load(Ordering::SeqCst) {
+        return;
+    }
+    logging::set_timestamp_formatter(super::timefmt::local_timestamp);
+    let enabled = read_flag();
+    logging::set_enabled(enabled);
+    install_crash_hooks();
+}
+
+/// 单实例检查通过后的正常启动:恢复日志开关、安装钩子并记录启动头部。
+pub fn startup() {
+    if SELFTEST_ISOLATED.load(Ordering::SeqCst) {
+        return;
+    }
+    boot();
+    if logging::enabled() {
+        log_session_header("启动");
+    }
+}
+
+/// 按库内设置同步日志开关:更新启动期引导值,并立即开启/关闭写入。
+pub fn apply_enabled(enabled: bool) {
+    if SELFTEST_ISOLATED.load(Ordering::SeqCst) {
+        return;
+    }
+    if read_flag() != enabled {
+        write_flag(enabled);
+    }
+    let was_enabled = logging::enabled();
+    if enabled && !was_enabled {
+        logging::set_enabled(true);
+        log_session_header("日志记录开启");
+    } else if !enabled && was_enabled {
+        logging::info("日志记录已关闭");
+        logging::set_enabled(false);
+    }
+}
+
+fn log_session_header(trigger: &str) {
+    logging::info(format!(
+        "==== PasswordNotebook {} {trigger} ====",
+        super::APP_VERSION
+    ));
+    logging::info(format!(
+        "exe={} data_dir={} log={} os={} arch={}",
+        crate::paths::exe_dir().display(),
+        crate::paths::data_dir().display(),
+        crate::paths::log_path().display(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    if let Some((base, size)) = main_module() {
+        logging::info(format!(
+            "exe_base=0x{base:016X} exe_size=0x{size:X}"
+        ));
+    }
+}
+
+fn read_flag() -> bool {
+    unsafe {
+        let subkey = Wz::new(SUBKEY);
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.pcwstr(),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+        .0
+            != 0
+        {
+            return false;
+        }
+        let name = Wz::new(VALUE_NAME);
+        let mut value_type = REG_VALUE_TYPE::default();
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let read = RegQueryValueExW(
+            key,
+            name.pcwstr(),
+            None,
+            Some(&mut value_type),
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        read.0 == 0 && value_type == REG_DWORD && size == 4 && value != 0
+    }
+}
+
+fn write_flag(enabled: bool) {
+    unsafe {
+        let subkey = Wz::new(SUBKEY);
+        let mut key = HKEY::default();
+        let opened = if enabled {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.pcwstr(),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        } else {
+            // 关闭时只在键已存在时写入 0,不为「从未启用过日志」凭空建注册表键。
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.pcwstr(),
+                None,
+                KEY_SET_VALUE,
+                &mut key,
+            )
+        };
+        if opened.0 != 0 {
+            return;
+        }
+        let name = Wz::new(VALUE_NAME);
+        let value = u32::from(enabled).to_le_bytes();
+        let _ = RegSetValueExW(key, name.pcwstr(), None, REG_DWORD, Some(&value));
+        let _ = RegCloseKey(key);
+    }
+}
+
+fn install_crash_hooks() {
+    if HOOKS_INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    // 记录日志后仍调用原 hook:控制台/调试器输出与日志关闭时的 panic 提示不能丢。
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "(非字符串 panic 信息)".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "未知位置".to_string());
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let stack = format_stack(2);
+        logging::crash(format!(
+            "panic thread={thread} at {location}: {payload}\n栈:\n{stack}"
+        ));
+        previous(info);
+    }));
+
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+    }
+}
+
+unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() || HANDLING_EXCEPTION.swap(true, Ordering::SeqCst) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let pointers = unsafe { &*info };
+    if !pointers.ExceptionRecord.is_null() {
+        let record = unsafe { &*pointers.ExceptionRecord };
+        let code = record.ExceptionCode.0 as u32;
+        let address = record.ExceptionAddress as usize;
+        let mut message = format!(
+            "未处理异常 thread={} code=0x{code:08X} address={}",
+            unsafe { GetCurrentThreadId() },
+            format_address(address)
+        );
+        if code == EXCEPTION_ACCESS_VIOLATION.0 as u32 && record.NumberParameters >= 2 {
+            let operation = match record.ExceptionInformation[0] {
+                0 => "读取",
+                1 => "写入",
+                8 => "执行",
+                _ => "其它",
+            };
+            message.push_str(&format!(
+                "（访问违规：{operation} 0x{:016X}）",
+                record.ExceptionInformation[1]
+            ));
+        }
+        if let Some((base, size)) = main_module() {
+            message.push_str(&format!(
+                "\nexe_base=0x{base:016X} exe_size=0x{size:X}"
+            ));
+        }
+        if code != EXCEPTION_STACK_OVERFLOW {
+            message.push_str(&format!("\n栈:\n{}", format_stack(0)));
+        }
+        logging::crash(message);
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+fn format_stack(skip: u32) -> String {
+    use std::fmt::Write as _;
+
+    let mut frames = [std::ptr::null_mut(); 20];
+    let count = unsafe { RtlCaptureStackBackTrace(skip, &mut frames, None) } as usize;
+    let module = main_module();
+    let mut out = String::new();
+    for (index, frame) in frames.iter().take(count.min(frames.len())).enumerate() {
+        // 注意先取出帧地址(指针值)，不能直接对 `&*mut c_void` 用 `{:p}` ——
+        // 那样打印的是局部数组槽位自身的地址(相邻项恰差 8 字节)，不是调用栈。
+        let address = *frame as usize;
+        if address == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "#{index:02} {}",
+            format_address_with(address, module)
+        );
+    }
+    if out.is_empty() {
+        out.push_str("(无栈信息)\n");
+    }
+    out
+}
+
+fn main_module() -> Option<(usize, usize)> {
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let mut info = MODULEINFO::default();
+        GetModuleInformation(
+            GetCurrentProcess(),
+            module,
+            &mut info,
+            std::mem::size_of::<MODULEINFO>() as u32,
+        )
+        .ok()?;
+        Some((info.lpBaseOfDll as usize, info.SizeOfImage as usize))
+    }
+}
+
+fn format_address(address: usize) -> String {
+    format_address_with(address, main_module())
+}
+
+fn format_address_with(address: usize, module: Option<(usize, usize)>) -> String {
+    match module {
+        Some((base, size)) if address >= base && address - base < size => {
+            format!("0x{address:016X} (exe+0x{:X})", address - base)
+        }
+        _ => format!("0x{address:016X}"),
+    }
+}

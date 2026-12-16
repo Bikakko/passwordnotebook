@@ -190,6 +190,7 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(
 
     if let Err(e) = result {
         // 失败就把临时文件清掉,别在数据目录里留垃圾。
+        crate::logging::error(format!("原子写失败（{}）：{e}", path.display()));
         let _ = std::fs::remove_file(tmp);
         return Err(e);
     }

@@ -57,6 +57,7 @@ pub fn run_main_inner(auto_close_ms: Option<u32>) -> i32 {
     );
 
     if hwnd.is_invalid() {
+        crate::logging::error("创建主窗口失败");
         return 1;
     }
 

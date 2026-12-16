@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod clipboard;
+pub mod diag;
 pub mod dpapi;
 pub mod hello;
 pub mod idle;
@@ -58,6 +59,11 @@ pub fn app_title() -> String {
 }
 
 pub fn run() -> i32 {
+    // 非自检/预览的正常启动:尽早恢复日志开关并安装崩溃钩子,覆盖启动早期异常。
+    if !selftest::auxiliary_requested() {
+        diag::boot();
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -98,6 +104,7 @@ pub fn run() -> i32 {
         return 0;
     }
 
+    diag::startup();
     main_window::run_main()
 }
 

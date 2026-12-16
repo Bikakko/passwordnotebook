@@ -294,6 +294,10 @@ fn export_to_file(hwnd: HWND) {
 
     match result {
         Ok(count) => {
+            crate::logging::info(format!(
+                "导出完成：{count} 条（包含明文凭据：{}）",
+                include_secrets
+            ));
             ui::set_text(st(hwnd).status, &format!("已导出 {count} 个条目到 {path}。"));
             let note = if include_secrets {
                 "文件里的密码与 API 密钥是明文，请尽快转移到安全位置并删除原文件。"
@@ -303,6 +307,7 @@ fn export_to_file(hwnd: HWND) {
             ui::info(hwnd, &format!("已导出 {count} 个条目。\n\n{note}"), "导出完成");
         }
         Err(e) => {
+            crate::logging::warn(format!("导出失败：{e}"));
             ui::set_text(st(hwnd).status, &e.to_string());
             ui::error(hwnd, &e.to_string(), "导出失败");
         }
@@ -329,6 +334,7 @@ fn import_from_file(hwnd: HWND) {
     let entries = match export_import::import_from_path(Path::new(&path)) {
         Ok(entries) => entries,
         Err(e) => {
+            crate::logging::warn(format!("读取导入文件失败：{e}"));
             ui::set_text(st(hwnd).status, &e.to_string());
             ui::error(hwnd, &e.to_string(), "导入失败");
             return;
@@ -354,6 +360,7 @@ fn import_from_file(hwnd: HWND) {
     let backup = match app::state().vault.backup_file() {
         Ok(path) => path,
         Err(e) => {
+            crate::logging::warn(format!("导入前备份失败：{e}"));
             let message = format!("备份失败（{e}），导入已取消，原文件未改动。");
             ui::set_text(st(hwnd).status, &message);
             ui::error(hwnd, &message, "导入失败");
@@ -366,6 +373,7 @@ fn import_from_file(hwnd: HWND) {
             if outcome.changed() {
                 st(hwnd).changed = true;
             }
+            crate::logging::info(format!("导入完成：{}", outcome.summary()));
             let summary = format!(
                 "导入完成：{}。备份在 {}。",
                 outcome.summary(),
@@ -375,6 +383,7 @@ fn import_from_file(hwnd: HWND) {
             ui::info(hwnd, &summary, "导入完成");
         }
         Err(e) => {
+            crate::logging::error(format!("导入失败：{e}"));
             // 导入是「写盘成功才提交内存」的:失败时磁盘上的库文件一个字都没变,
             // 所以这里**不能**再教用户去改 .bak 覆盖 —— 程序还在运行时照着做,
             // 会被下一次保存用内存态整份盖掉,反而更危险。

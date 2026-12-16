@@ -23,6 +23,7 @@ const ID_PATH: usize = 19;
 const ID_ERROR: usize = 20;
 const ID_SAVE: usize = 21;
 const ID_CANCEL: usize = 22;
+const ID_LOGGING: usize = 24;
 const ID_SECURITY: usize = 105;
 const ID_SECTION_1: usize = 100;
 const ID_SECTION_2: usize = 101;
@@ -66,6 +67,7 @@ struct SettingsState {
     idle: HWND,
     clipboard: HWND,
     bin: HWND,
+    logging: HWND,
     error: HWND,
 }
 
@@ -83,6 +85,7 @@ pub fn show(owner: HWND) {
         idle: HWND::default(),
         clipboard: HWND::default(),
         bin: HWND::default(),
+        logging: HWND::default(),
         error: HWND::default(),
     });
     let _ = dialog::open(
@@ -191,6 +194,16 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.bin = ctl("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, hwnd, ID_BIN, (MARGIN, 320, 340, COMBO_DROP_H));
     fill_combo(s.bin, &BIN_LABELS, &BIN_VALUES, settings.bin_retention_days, 2);
 
+    // 日志开关与二级对话框按钮共用一行:保持整个设置窗不超过 562(1080p@175% 可完整放下)。
+    s.logging = ctl(
+        "BUTTON",
+        "记录运行日志",
+        WS_TABSTOP | BS_AUTOCHECKBOX,
+        0,
+        hwnd,
+        ID_LOGGING,
+        (MARGIN, 366, 140, CHECK_H),
+    );
     ctl(
         "BUTTON",
         "登录密码与恢复码…",
@@ -198,7 +211,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         0,
         hwnd,
         ID_SECURITY,
-        (MARGIN, 360, 180, BUTTON_H),
+        (168, 360, 192, BUTTON_H),
     );
 
     label(
@@ -213,6 +226,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     ctl("BUTTON", "取消", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_CANCEL, (260, 486, BUTTON_W, BUTTON_H));
 
     ui::set_checked(s.quick, settings.quick_unlock_enabled);
+    ui::set_checked(s.logging, settings.logging_enabled);
     // 忠实显示库里的值:设备不支持 Hello 时只置灰、不改勾选状态 ——
     // 显示成未勾选会让「保存其它设置」把库里的 require_windows_hello 静默清掉。
     ui::set_checked(s.hello, settings.require_windows_hello);
@@ -222,7 +236,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         hwnd,
         &[
             ID_QUICK, ID_HELLO, ID_IDLE_LABEL, ID_IDLE, ID_CLIP_LABEL,
-            ID_CLIP, ID_BIN_LABEL, ID_BIN, ID_SECURITY, ID_PATH, ID_ERROR, ID_SAVE,
+            ID_CLIP, ID_BIN_LABEL, ID_BIN, ID_LOGGING, ID_SECURITY, ID_PATH, ID_ERROR, ID_SAVE,
             ID_CANCEL,
             // 分节标题(必须一起套用字体,否则会比正文小一号)
             ID_SECTION_1, ID_SECTION_2, ID_SECTION_3, ID_SECTION_4,
@@ -311,6 +325,7 @@ fn save(hwnd: HWND) {
         clipboard_clear_seconds: CLIP_VALUES.get(clip_index).copied().unwrap_or(20),
         bin_retention_days: BIN_VALUES.get(bin_index).copied().unwrap_or(30),
         favorites_only: app::state().settings.favorites_only,
+        logging_enabled: ui::is_checked(s.logging),
         column_widths: app::state().settings.column_widths.clone(),
     };
 
@@ -319,13 +334,25 @@ fn save(hwnd: HWND) {
     // update_settings 是「先改内存再落盘」:写盘失败时库内存里已经是新值。
     // 运行时设置必须跟着同步(只有尚未解锁的 Locked 才会连内存都没改),
     // 否则本次会话行为、设置窗口显示与内存/之后落盘的值会三头不一致。
-    if !matches!(result, Err(crate::error::VaultError::Locked)) {
+    let settings_applied = !matches!(result, Err(crate::error::VaultError::Locked));
+    if settings_applied {
         app::state().settings = updated.clone();
     }
     if let Err(e) = result {
         // 写盘失败时设置已改在内存里,只是没进文件 —— 这里也要如实说明。
+        // 日志开关必须让失败信息写得进去:正在开启则先开启,正在关闭则先记录再关闭。
+        if settings_applied && updated.logging_enabled {
+            super::diag::apply_enabled(true);
+        }
+        crate::logging::error(format!("保存设置失败：{e}"));
+        if settings_applied && !updated.logging_enabled {
+            super::diag::apply_enabled(false);
+        }
         ui::set_text(st(hwnd).error, &super::main_ui::save_failure_inline(&e));
         return;
+    }
+    if settings_applied {
+        super::diag::apply_enabled(updated.logging_enabled);
     }
 
     // 让免密缓存的「是否允许 / 是否要求 Hello」立即生效。
@@ -345,6 +372,7 @@ fn save(hwnd: HWND) {
     }
 
     if let Some(e) = cache_error {
+        crate::logging::warn(format!("设置已保存，但免密缓存写入失败：{e}"));
         ui::set_text(
             st(hwnd).error,
             &format!("设置已保存，但免密缓存写入失败，下次仍需输入登录密码：{e}"),
@@ -352,6 +380,7 @@ fn save(hwnd: HWND) {
         return;
     }
 
+    crate::logging::info("设置已保存");
     ui::destroy_window(hwnd);
 }
 
@@ -489,6 +518,7 @@ fn change_password(hwnd: HWND) {
             ui::set_text(s.new_pw, "");
             ui::set_text(s.confirm_pw, "");
             ui::set_text(s.status, "登录密码已修改。");
+            crate::logging::info("登录密码已修改");
 
             let message = match cache_warning {
                 Some(e) => format!("登录密码已修改。\n\n但免密缓存写入失败，下次仍需输入登录密码：{e}"),
@@ -496,7 +526,10 @@ fn change_password(hwnd: HWND) {
             };
             ui::info(hwnd, &message, "修改登录密码完成");
         }
-        Err(e) => ui::set_text(st_security(hwnd).status, &e.to_string()),
+        Err(e) => {
+            crate::logging::warn(format!("修改登录密码失败：{e}"));
+            ui::set_text(st_security(hwnd).status, &e.to_string());
+        }
     }
 }
 
@@ -521,8 +554,12 @@ fn regenerate_recovery(hwnd: HWND) {
                 None => String::new(),
             };
             ui::set_text(st_security(hwnd).status, &status);
+            crate::logging::info("恢复码已重新生成");
             dlg_recovery::show_code(hwnd, &code, false);
         }
-        Err(e) => ui::set_text(st_security(hwnd).status, &format!("生成失败：{e}")),
+        Err(e) => {
+            crate::logging::warn(format!("重新生成恢复码失败：{e}"));
+            ui::set_text(st_security(hwnd).status, &format!("生成失败：{e}"));
+        }
     }
 }

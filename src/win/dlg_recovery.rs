@@ -316,16 +316,19 @@ fn do_reset(hwnd: HWND) {
     let vault = &mut app::state().vault;
 
     if let Err(e) = vault.open_with_recovery_code(Path::new(&path), &code) {
+        crate::logging::warn(format!("恢复码验证失败：{e}"));
         ui::set_text(st_recover(hwnd).submit, "重设登录密码并解锁");
         ui::set_text(st_recover(hwnd).error, &e.to_string());
         return;
     }
     if let Err(e) = vault.reset_master_password(&pw1) {
+        crate::logging::warn(format!("重置登录密码失败：{e}"));
         ui::set_text(st_recover(hwnd).submit, "重设登录密码并解锁");
         ui::set_text(st_recover(hwnd).error, &format!("重设登录密码失败（{e}）"));
         return;
     }
 
+    crate::logging::info("已通过恢复码重置登录密码");
     st_recover(hwnd).accepted = true;
     ui::destroy_window(hwnd);
 }

@@ -67,6 +67,16 @@ pub fn requested() -> bool {
     std::env::args().any(|a| a == "--selftest")
 }
 
+/// 是否需要跳过正常启动的日志/崩溃引导(自检与 UI 预览都不应读写真实日志/注册表)。
+pub fn auxiliary_requested() -> bool {
+    std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--selftest" | "--ui-preview" | "--ui-preview-recovery" | "--ui-preview-transfer"
+        )
+    })
+}
+
 /// 已有主程序在运行时拒绝自检:自检会改写剪贴板、临时操作免密缓存,
 /// 并且用 `FindWindowW` 寻找主窗口;与真实实例重叠会干扰用户正在用的窗口。
 pub fn refused_running_instance() -> i32 {
@@ -87,6 +97,8 @@ pub fn refused_running_instance() -> i32 {
 }
 
 pub fn run() -> i32 {
+    // 自检绝不能写用户真实注册表/日志(即使以后新增涉及设置保存的检查)。
+    super::diag::set_isolated_for_selftest(true);
     // GUI 子系统下没有控制台,先把输出接回终端,后续 println! 才有地方去。
     let console = super::prepare_console();
 
@@ -328,6 +340,7 @@ pub fn run() -> i32 {
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 
+    super::diag::set_isolated_for_selftest(false);
     if failures == 0 { 0 } else { 1 }
 }
 
@@ -501,6 +514,7 @@ fn core_checks() -> usize {
             clipboard_clear_seconds: 42,
             idle_lock_minutes: 7,
             favorites_only: true,
+            logging_enabled: true,
             column_widths: vec![147, 113, 170, 80, 160, 150],
             ..Default::default()
         };
@@ -546,15 +560,17 @@ fn core_checks() -> usize {
                 d.settings.clipboard_clear_seconds,
                 d.settings.idle_lock_minutes,
                 d.settings.favorites_only,
+                d.settings.logging_enabled,
                 d.settings.column_widths.clone(),
             )
         });
         check!(
-            "设置随库持久化(42 / 7 分钟 / 列宽 / 只看收藏)",
+            "设置随库持久化(42 / 7 分钟 / 列宽 / 只看收藏 / 日志开关)",
             ok && persisted
                 == Some((
                     42,
                     7,
+                    true,
                     true,
                     vec![147, 113, 170, 80, 160, 150]
                 ))

@@ -60,6 +60,11 @@ pub fn vault_path() -> PathBuf {
     data_dir().join(VAULT_FILE_NAME)
 }
 
+/// 运行日志文件的唯一路径(与数据库同目录,单个文件)。
+pub fn log_path() -> PathBuf {
+    data_dir().join(crate::logging::FILE_NAME)
+}
+
 /// 界面上显示的数据库路径。
 ///
 /// 正常情况下只显示**文件名**:界面上出现 `C:\Users\...` 这种绝对路径,
@@ -101,5 +106,14 @@ mod tests {
         assert_eq!(path.extension().unwrap(), VAULT_EXTENSION);
         // 固定文件名:重复调用结果一致。
         assert_eq!(path, vault_path());
+    }
+
+    #[test]
+    fn log_path_is_single_file_beside_the_vault() {
+        let log = log_path();
+        assert!(log.starts_with(data_dir()));
+        assert_eq!(log.file_name().unwrap(), crate::logging::FILE_NAME);
+        assert_eq!(log.extension().unwrap(), "log");
+        assert_eq!(log, log_path());
     }
 }

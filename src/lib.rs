@@ -8,6 +8,7 @@ pub mod error;
 pub mod export_import;
 pub mod generator;
 pub mod header;
+pub mod logging;
 pub mod model;
 pub mod paths;
 pub mod recovery;

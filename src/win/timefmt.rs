@@ -2,7 +2,7 @@
 
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
 /// Unix 纪元(1970-01-01)与 Windows 纪元(1601-01-01)之间相差的秒数。
 const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
@@ -52,6 +52,53 @@ fn to_local_system_time(unix_secs: i64) -> Option<SYSTEMTIME> {
         let mut st = SYSTEMTIME::default();
         FileTimeToSystemTime(&local, &mut st).ok()?;
         Some(st)
+    }
+}
+
+/// 当前本地时间戳,格式 `YYYY-MM-DD HH:MM:SS.mmm +08:00`(日志用)。
+pub fn local_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let unix = elapsed.as_secs() as i64;
+    let millis = elapsed.subsec_millis();
+    let Some(st) = to_local_system_time(unix) else {
+        return "(未知时间)".to_string();
+    };
+    if st.wYear == 1601 {
+        return "(未知时间)".to_string();
+    }
+
+    let offset = local_utc_offset_minutes();
+    let sign = if offset >= 0 { '+' } else { '-' };
+    let abs = offset.abs();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {sign}{:02}:{:02}",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        millis,
+        abs / 60,
+        abs % 60
+    )
+}
+
+/// 当前本地时间相对 UTC 的偏移(分钟),含夏令时。
+fn local_utc_offset_minutes() -> i32 {
+    unsafe {
+        let mut tz = TIME_ZONE_INFORMATION::default();
+        let id = GetTimeZoneInformation(&mut tz);
+        if id == u32::MAX {
+            return 0;
+        }
+        // Windows 的 Bias 定义:UTC = 本地时间 + Bias,因此本地相对 UTC 的偏移是 -Bias。
+        let bias = tz.Bias + if id == 2 { tz.DaylightBias } else { tz.StandardBias };
+        -bias
     }
 }
 
