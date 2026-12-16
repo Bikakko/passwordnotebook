@@ -9,6 +9,7 @@ use password_notebook::crypto::WRAPPED_KEY_LEN;
 use password_notebook::error::VaultError;
 use password_notebook::header::PREFIX_LEN;
 use password_notebook::model::{now_secs, Entry};
+use password_notebook::export_import::{DuplicateStrategy, ImportData};
 use password_notebook::recovery;
 use password_notebook::vault::VaultService;
 use password_notebook::vaultfile::VaultFile;
@@ -874,4 +875,92 @@ fn category_and_tags_are_normalized_on_add_update_and_import() {
     assert!(vault.active_entries().any(|e| e.tags.iter().any(|t| t == "工作标签")));
     vault.remove_tag("工作标签").unwrap();
     assert!(vault.active_entries().all(|e| !e.tags.iter().any(|t| t == "工作标签")));
+}
+
+// ---------- 分类大小写口径 ----------
+
+/// 分类与标签统一按 ASCII 大小写不敏感判重:
+/// 新增/更新/导入都规范成已有拼写,重命名允许仅大小写变更。
+#[test]
+fn category_case_is_normalized_and_rename_can_fix_case() {
+    let tv = TempVault::new("cat-case");
+    tv.create(PASSWORD);
+
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+    vault.add_category("Work").unwrap();
+    assert!(
+        vault.add_category("work").is_err(),
+        "分类新增应忽略 ASCII 大小写判重"
+    );
+
+    // 新增条目分类规范成已有拼写,不产生第二个分类。
+    vault.add_entry(entry("A", "work", &[])).unwrap();
+    let stored = vault.active_entries().next().unwrap().clone();
+    assert_eq!(stored.category, "Work");
+    assert_eq!(vault.known_categories(), vec!["Work".to_string()]);
+
+    // 更新条目分类同样规范化。
+    let mut edited = stored.clone();
+    edited.category = "WORK".into();
+    vault.update_entry(edited).unwrap();
+    assert_eq!(vault.active_entries().next().unwrap().category, "Work");
+
+    // 导入条目与顶层分类合并都按忽略大小写处理。
+    let incoming = ImportData {
+        entries: vec![entry("B", "work", &[])],
+        categories: vec!["work".into(), "WORK".into()],
+        tags: Vec::new(),
+    };
+    vault.import_entries(incoming, DuplicateStrategy::Append).unwrap();
+    let imported = vault.active_entries().find(|e| e.title == "B").unwrap();
+    assert_eq!(imported.category, "Work");
+    assert_eq!(vault.known_categories(), vec!["Work".to_string()]);
+
+    // 重命名允许仅大小写变更(排除旧名自身),并同步更新条目。
+    vault.rename_category("Work", "WORK").unwrap();
+    assert_eq!(vault.known_categories(), vec!["WORK".to_string()]);
+    assert!(
+        vault
+            .active_entries()
+            .all(|e| e.category == "WORK"),
+        "重命名应同步更新所有条目上的分类"
+    );
+
+    // 与其它分类撞名(忽略大小写)仍应拒绝。
+    vault.add_category("Personal").unwrap();
+    assert!(vault.rename_category("WORK", "personal").is_err());
+    assert_eq!(vault.known_categories(), vec!["Personal".to_string(), "WORK".to_string()]);
+
+    // 删除分类也按忽略大小写匹配。
+    vault.remove_category("work").unwrap();
+    assert_eq!(vault.known_categories(), vec!["Personal".to_string()]);
+    assert!(vault.active_entries().all(|e| e.category.is_empty()));
+}
+
+/// 标签重命名同样允许修正大小写,但拒绝与其它标签撞名。
+#[test]
+fn tag_case_only_rename_is_allowed_but_not_conflicting_rename() {
+    let tv = TempVault::new("tag-case-rename");
+    tv.create(PASSWORD);
+
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+    vault.add_tag("Work").unwrap();
+    vault.add_entry(entry("A", "", &["work"])).unwrap();
+    assert_eq!(
+        vault.active_entries().next().unwrap().tags,
+        vec!["Work".to_string()]
+    );
+
+    vault.rename_tag("Work", "WORK").unwrap();
+    assert_eq!(vault.known_tags(), vec!["WORK".to_string()]);
+    assert_eq!(
+        vault.active_entries().next().unwrap().tags,
+        vec!["WORK".to_string()]
+    );
+
+    vault.add_tag("Other").unwrap();
+    assert!(vault.rename_tag("WORK", "other").is_err());
+    assert_eq!(vault.known_tags(), vec!["Other".to_string(), "WORK".to_string()]);
 }

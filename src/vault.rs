@@ -436,15 +436,25 @@ impl VaultService {
         let Some(document) = self.document.as_ref() else {
             return Vec::new();
         };
-        let mut out: Vec<String> = document
-            .categories
-            .iter()
-            .chain(document.entries.iter().filter(|e| !e.is_deleted()).map(|e| &e.category))
-            .filter(|c| !c.trim().is_empty())
-            .cloned()
-            .collect();
+        // 与标签一致:分类也按 ASCII 大小写不敏感去重,历史库里的 Work/work
+        // 混写只显示一个页签。
+        let mut out: Vec<String> = Vec::new();
+        for category in document.categories.iter().chain(
+            document
+                .entries
+                .iter()
+                .filter(|e| !e.is_deleted())
+                .map(|e| &e.category),
+        ) {
+            let trimmed = category.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|c| c.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
         out.sort();
-        out.dedup();
         out
     }
 
@@ -481,26 +491,25 @@ impl VaultService {
         entry.created = now_secs();
         entry.updated = entry.created;
         entry.deleted = None;
-        entry.category = entry.category.trim().to_string();
 
-        let category = entry.category.clone();
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        normalize_category(&mut document.categories, &mut entry.category);
         normalize_tags(&mut document.tags, &mut entry.tags);
         document.entries.push(entry);
-        ensure_name(&mut document.categories, &category, false);
         self.commit_in_place()
     }
 
     pub fn update_entry(&mut self, mut entry: Entry) -> Result<()> {
-        entry.category = entry.category.trim().to_string();
-        let category = entry.category.clone();
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
-        normalize_tags(&mut document.tags, &mut entry.tags);
-        let target = document
+        // 先确认目标存在,再做分类/标签规范化:NotFound 时不能把新标签/分类留在内存里。
+        let target_index = document
             .entries
-            .iter_mut()
-            .find(|e| e.id == entry.id)
+            .iter()
+            .position(|e| e.id == entry.id)
             .ok_or(VaultError::NotFound)?;
+        normalize_category(&mut document.categories, &mut entry.category);
+        normalize_tags(&mut document.tags, &mut entry.tags);
+        let target = &mut document.entries[target_index];
 
         target.title = entry.title;
         target.username = entry.username;
@@ -514,7 +523,6 @@ impl VaultService {
         target.favorite = entry.favorite;
         target.updated = now_secs();
 
-        ensure_name(&mut document.categories, &category, false);
         self.commit_in_place()
     }
 
@@ -638,7 +646,7 @@ impl VaultService {
                     continue;
                 }
 
-                let category = entry.category.clone();
+                normalize_category(&mut document.categories, &mut entry.category);
                 let mut tags = std::mem::take(&mut entry.tags);
                 normalize_tags(&mut document.tags, &mut tags);
                 entry.tags = tags;
@@ -686,16 +694,15 @@ impl VaultService {
                     }
                 }
 
-                ensure_name(&mut document.categories, &category, false);
             }
 
             // JSON 备份顶层可能带有未被活跃条目引用的分类/标签(先建后用,或只被
             // 回收站条目使用);它们也要合并,否则完整备份恢复后会丢。
             for category in &categories {
-                outcome.taxonomy_changed |= ensure_name(&mut document.categories, category, false);
+                outcome.taxonomy_changed |= ensure_name(&mut document.categories, category);
             }
             for tag in &tags {
-                outcome.taxonomy_changed |= ensure_name(&mut document.tags, tag, true);
+                outcome.taxonomy_changed |= ensure_name(&mut document.tags, tag);
             }
         }
 
@@ -732,10 +739,16 @@ impl VaultService {
         }
 
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
-        reject_duplicate(&document.categories, new, "该分类已存在。")?;
-        rename_in_list(&mut document.categories, old, new);
+        // 排除旧名自身:允许仅大小写变更(Work → work),但拒绝与其它分类撞名。
+        reject_duplicate_except(&document.categories, old, new, "该分类已存在。")?;
+        for name in document.categories.iter_mut() {
+            if name.eq_ignore_ascii_case(old) {
+                *name = new.to_string();
+            }
+        }
+        dedup_names(&mut document.categories);
         for entry in document.entries.iter_mut() {
-            if entry.category == old {
+            if entry.category.eq_ignore_ascii_case(old) {
                 entry.category = new.to_string();
             }
         }
@@ -745,9 +758,9 @@ impl VaultService {
     /// 删除分类;用到它的条目退回「未分类」。
     pub fn remove_category(&mut self, name: &str) -> Result<()> {
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
-        document.categories.retain(|c| c != name);
+        document.categories.retain(|c| !c.eq_ignore_ascii_case(name));
         for entry in document.entries.iter_mut() {
-            if entry.category == name {
+            if entry.category.eq_ignore_ascii_case(name) {
                 entry.category.clear();
             }
         }
@@ -764,17 +777,19 @@ impl VaultService {
 
     pub fn rename_tag(&mut self, old: &str, new: &str) -> Result<()> {
         let new = trimmed_name(new)?;
-        if old.eq_ignore_ascii_case(new) {
+        if old == new {
             return Ok(());
         }
 
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
-        reject_duplicate(&document.tags, new, "该标签已存在。")?;
+        // 与分类同口径:允许仅大小写变更,排除旧名自身后再查重。
+        reject_duplicate_except(&document.tags, old, new, "该标签已存在。")?;
         for tag in document.tags.iter_mut() {
             if tag.eq_ignore_ascii_case(old) {
                 *tag = new.to_string();
             }
         }
+        dedup_names(&mut document.tags);
         for entry in document.entries.iter_mut() {
             for tag in entry.tags.iter_mut() {
                 if tag.eq_ignore_ascii_case(old) {
@@ -929,7 +944,7 @@ fn trimmed_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-/// 列表里已有同名项(忽略大小写)则按调用方给的文案报错。
+/// 列表里已有同名项(ASCII 大小写不敏感)则按调用方给的文案报错。
 fn reject_duplicate(names: &[String], name: &str, message: &str) -> Result<()> {
     if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return Err(VaultError::Invalid(message.into()));
@@ -937,19 +952,52 @@ fn reject_duplicate(names: &[String], name: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
-/// 把列表里与 `old` 完全相等的项改成 `new`。
-fn rename_in_list(names: &mut [String], old: &str, new: &str) {
-    for name in names.iter_mut() {
-        if name == old {
-            *name = new.to_string();
+/// 同 [`reject_duplicate`],但允许与 `exclude` 同名 —— 重命名时旧名自身不该算冲突。
+fn reject_duplicate_except(
+    names: &[String],
+    exclude: &str,
+    name: &str,
+    message: &str,
+) -> Result<()> {
+    if names
+        .iter()
+        .any(|n| !n.eq_ignore_ascii_case(exclude) && n.eq_ignore_ascii_case(name))
+    {
+        return Err(VaultError::Invalid(message.into()));
+    }
+    Ok(())
+}
+
+/// 列表内按 ASCII 大小写不敏感去重,保留首次出现的拼写/位置。
+fn dedup_names(names: &mut Vec<String>) {
+    let mut seen: Vec<String> = Vec::with_capacity(names.len());
+    names.retain(|name| {
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            false
+        } else {
+            seen.push(name.clone());
+            true
         }
+    });
+}
+
+/// 归一化单个条目的分类:去空白、ASCII 大小写不敏感匹配已有分类并规范成已有拼写;
+/// 新分类补进 `document.categories`。
+fn normalize_category(existing: &mut Vec<String>, category: &mut String) {
+    let trimmed = category.trim();
+    if trimmed.is_empty() {
+        category.clear();
+        return;
+    }
+    if let Some(found) = existing.iter().find(|c| c.eq_ignore_ascii_case(trimmed)) {
+        *category = found.clone();
+    } else {
+        let fresh = trimmed.to_string();
+        existing.push(fresh.clone());
+        *category = fresh;
     }
 }
 
-/// 确保名称在列表里(导入时补建;去空白、空名忽略)。
-///
-/// `case_insensitive` 由调用方给出:分类区分大小写、标签忽略大小写 ——
-/// 两者口径不一致是既有行为(与各自 `add_*` 的判定也未必相同),原样保留。
 /// 归一化条目标签:去空白/空项、ASCII 大小写不敏感去重,并规范成已有拼写;
 /// 新标签同时补进 `document.tags`(标签列表与条目始终一致)。
 fn normalize_tags(existing: &mut Vec<String>, tags: &mut Vec<String>) {
@@ -975,22 +1023,15 @@ fn normalize_tags(existing: &mut Vec<String>, tags: &mut Vec<String>) {
     *tags = out;
 }
 
-fn ensure_name(list: &mut Vec<String>, name: &str, case_insensitive: bool) -> bool {
+/// 确保名称在列表里(导入顶层分类/标签时补建;去空白、空名忽略);
+/// ASCII 大小写不敏感判重。返回是否新增。
+fn ensure_name(list: &mut Vec<String>, name: &str) -> bool {
     let name = name.trim();
-    if name.is_empty() {
+    if name.is_empty() || list.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return false;
     }
-    let exists = if case_insensitive {
-        list.iter().any(|n| n.eq_ignore_ascii_case(name))
-    } else {
-        list.iter().any(|n| n == name)
-    };
-    if !exists {
-        list.push(name.to_string());
-        true
-    } else {
-        false
-    }
+    list.push(name.to_string());
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

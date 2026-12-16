@@ -142,7 +142,10 @@ impl ListFilter<'_> {
         if self.favorites_only && !entry.favorite {
             return None;
         }
-        if self.category.is_some_and(|c| entry.category != c) {
+        if self
+            .category
+            .is_some_and(|c| !entry.category.eq_ignore_ascii_case(c))
+        {
             return None;
         }
         if self
@@ -217,6 +220,25 @@ mod tests {
 
     fn titles(entries: &[&Entry]) -> Vec<String> {
         entries.iter().map(|e| e.title.clone()).collect()
+    }
+
+    #[test]
+    fn category_filter_ignores_ascii_case() {
+        let categorized = Entry {
+            title: "站点".into(),
+            category: "Work".into(),
+            ..Default::default()
+        };
+        let filter = ListFilter {
+            category: Some("work"),
+            ..Default::default()
+        };
+        assert!(filter.accept(&categorized));
+        assert!(!ListFilter {
+            category: Some("其它"),
+            ..Default::default()
+        }
+        .accept(&categorized));
     }
 
     #[test]
