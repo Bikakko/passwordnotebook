@@ -302,12 +302,20 @@ fn on_command(hwnd: HWND, id: usize, code: u16) {
             let Some(old) = selected_name(s, target, "删除") else {
                 return;
             };
+            let message = format!("确定删除分类「{old}」吗？该分类下的条目会变为未分类。");
+            if !ui::confirm(hwnd, &message, "删除分类") {
+                return;
+            }
             app::state().vault.remove_category(&old)
         }
         (Action::Delete, Target::Tags) => {
             let Some(old) = selected_name(s, target, "删除") else {
                 return;
             };
+            let message = format!("确定删除标签「{old}」吗？该标签会从所有条目上移除。");
+            if !ui::confirm(hwnd, &message, "删除标签") {
+                return;
+            }
             app::state().vault.remove_tag(&old)
         }
     };

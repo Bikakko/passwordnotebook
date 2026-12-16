@@ -5,7 +5,7 @@
 //! [文件头 105B][主密码槽 48B][恢复码槽 48B][载荷长度 4B LE][载荷 ...]
 //! ```
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::crypto::{self, WRAPPED_KEY_LEN};
@@ -21,6 +21,22 @@ pub struct VaultFile {
 }
 
 const FIXED_LEN: usize = PREFIX_LEN + WRAPPED_KEY_LEN * 2 + 4;
+
+/// 载荷大小上限(256 MiB):挡住「魔数合法但声明了天文数字载荷长度」的
+/// 稀疏/损坏文件在读取阶段就分配巨大内存。
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// 校验头部里的 4 字节载荷长度并转成 `usize`。
+fn checked_payload_len(raw: i32) -> Result<usize, VaultError> {
+    if raw < crypto::TAG_LEN as i32 {
+        return Err(VaultError::Format("文件已损坏（载荷长度无效）。".into()));
+    }
+    let len = raw as usize;
+    if len > MAX_PAYLOAD_BYTES {
+        return Err(VaultError::Format("文件已损坏（载荷长度过大）。".into()));
+    }
+    Ok(len)
+}
 
 impl VaultFile {
     pub fn looks_like_vault(path: &Path) -> bool {
@@ -61,9 +77,33 @@ impl VaultFile {
         Ok((header, slot))
     }
 
+    /// 读取完整库文件:先读固定前缀/槽位/长度,校验后再按 `payload_len` 精确读载荷。
+    /// 不再整份 `fs::read` —— 巨大或稀疏文件不会在检查之前就把内存吃光。
     pub fn read(path: &Path) -> Result<Self, VaultError> {
-        let bytes = std::fs::read(path)?;
-        Self::parse(&bytes)
+        let mut file = std::fs::File::open(path)?;
+        let mut fixed = [0u8; FIXED_LEN];
+        read_exact_or_truncated(&mut file, &mut fixed)?;
+
+        let header = VaultHeader::from_prefix(&fixed)?;
+        let mut r = Reader::new(&fixed[PREFIX_LEN..]);
+        let password_wrapped = r.bytes(WRAPPED_KEY_LEN)?;
+        let recovery_wrapped = r.bytes(WRAPPED_KEY_LEN)?;
+        let payload_len = checked_payload_len(r.i32()?)?;
+
+        let mut payload = vec![0u8; payload_len];
+        read_exact_or_truncated(&mut file, &mut payload)?;
+        // 载荷之后不允许还有数据:追加垃圾不能悄悄被忽略。
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(VaultError::Format("文件已损坏（末尾有多余数据）。".into()));
+        }
+
+        Ok(Self {
+            header,
+            password_wrapped,
+            recovery_wrapped,
+            payload,
+        })
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
@@ -76,16 +116,16 @@ impl VaultFile {
 
         let password_wrapped = r.bytes(WRAPPED_KEY_LEN)?;
         let recovery_wrapped = r.bytes(WRAPPED_KEY_LEN)?;
-        let payload_len = r.i32()?;
+        let payload_len = checked_payload_len(r.i32()?)?;
 
-        if payload_len < crypto::TAG_LEN as i32 {
-            return Err(VaultError::Format("文件已损坏（载荷长度无效）。".into()));
-        }
-        if r.remaining() < payload_len as usize {
+        if r.remaining() < payload_len {
             return Err(VaultError::Format("文件已损坏或被截断。".into()));
         }
+        if r.remaining() != payload_len {
+            return Err(VaultError::Format("文件已损坏（末尾有多余数据）。".into()));
+        }
 
-        let payload = r.bytes(payload_len as usize)?;
+        let payload = r.bytes(payload_len)?;
 
         Ok(Self {
             header,
@@ -101,6 +141,9 @@ impl VaultFile {
     /// 断电后 NTFS 可能重放了改名、却没写数据 —— 此时文件还在,内容却是
     /// 全零或残缺,AEAD 校验必然失败,老内容也已被顶掉,等于库丢了。
     pub fn write_atomic(&self, path: &Path) -> Result<(), VaultError> {
+        if self.payload.len() > i32::MAX as usize || self.payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(VaultError::Invalid("密码本载荷过大，无法保存。".into()));
+        }
         let mut out = Vec::with_capacity(FIXED_LEN + self.payload.len());
         out.extend_from_slice(&self.header.to_prefix());
         out.extend_from_slice(&self.password_wrapped);
@@ -326,4 +369,63 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+    fn encoded(file: &VaultFile, declared_len: Option<i32>) -> Vec<u8> {
+        let len = declared_len.unwrap_or(file.payload.len() as i32);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&file.header.to_prefix());
+        bytes.extend_from_slice(&file.password_wrapped);
+        bytes.extend_from_slice(&file.recovery_wrapped);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(&file.payload);
+        bytes
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let file = sample();
+        let mut bytes = encoded(&file, None);
+        bytes.push(0xAA);
+        let err = VaultFile::parse(&bytes).unwrap_err();
+        assert!(matches!(err, VaultError::Format(_)), "got {err:?}");
+
+        let dir = std::env::temp_dir().join(format!("pnb-rs-trailing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.pkk");
+        std::fs::write(&path, &bytes).unwrap();
+        let err = VaultFile::read(&path).unwrap_err();
+        assert!(matches!(err, VaultError::Format(_)), "got {err:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn oversized_declared_payload_is_rejected_before_allocation() {
+        let file = sample();
+        let huge = MAX_PAYLOAD_BYTES as i32 + 1;
+        let bytes = encoded(&file, Some(huge));
+        let err = VaultFile::parse(&bytes).unwrap_err();
+        assert!(matches!(err, VaultError::Format(_)), "got {err:?}");
+
+        let dir = std::env::temp_dir().join(format!("pnb-rs-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.pkk");
+        std::fs::write(&path, &bytes).unwrap();
+        let err = VaultFile::read(&path).unwrap_err();
+        assert!(matches!(err, VaultError::Format(_)), "got {err:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn truncated_payload_is_rejected_by_read() {
+        let file = sample();
+        let mut bytes = encoded(&file, None);
+        bytes.pop();
+        let dir = std::env::temp_dir().join(format!("pnb-rs-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.pkk");
+        std::fs::write(&path, &bytes).unwrap();
+        let err = VaultFile::read(&path).unwrap_err();
+        assert!(matches!(err, VaultError::Format(_)), "got {err:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

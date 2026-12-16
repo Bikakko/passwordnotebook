@@ -10,8 +10,9 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, SetWindowPlacement, WINDOWPLACEMENT,
@@ -32,18 +33,15 @@ pub fn load() -> Option<WINDOWPLACEMENT> {
     unsafe {
         let subkey = Wz::new(SUBKEY);
         let mut key = HKEY::default();
-        let created = RegCreateKeyExW(
+        // 只读用 RegOpenKeyExW:RegCreateKeyExW 会在没保存过窗口状态时凭空建键。
+        let opened = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             subkey.pcwstr(),
             None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
             KEY_QUERY_VALUE,
-            None,
             &mut key,
-            None,
         );
-        if created.0 != 0 {
+        if opened.0 != 0 {
             return None;
         }
 

@@ -7,8 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
 
 use crate::recovery;
 
-use super::app;
-use super::{clipboard, dialog, sys::*, tokens::BUTTON_W, ui::{self, ctl}};
+use super::{app, dialog, sys::*, tokens::{BUTTON_W, MASK_CHAR}, ui::{self, ctl}};
 use zeroize::Zeroizing;
 
 // ============ 展示恢复码 ============
@@ -71,6 +70,7 @@ unsafe extern "system" fn code_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 C_CODE,
                 (20, 70, 504, 60),
             );
+            ui::block_sensitive_copy(code_edit);
             ctl("BUTTON", "复制恢复码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, C_COPY, (20, 142, 150, 36));
             ctl("BUTTON", "另存为文本…", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, C_SAVE, (182, 142, 160, 36));
             // 必须显式确认已保存,否则「完成」按钮不可用 ——
@@ -101,7 +101,9 @@ unsafe extern "system" fn code_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             let s = st_code(hwnd);
             match (id, code) {
                 (C_COPY, BN_CLICKED) => {
-                    clipboard::set_text(&s.code);
+                    // 恢复码与密码同级:走主窗口的自动清空路径。
+                    let code_text = s.code.clone();
+                    let _ = super::main_ui::copy_text(app::state().main, code_text, "恢复码", true);
                 }
                 (C_SAVE, BN_CLICKED) => save_code(hwnd, &s.code),
                 (C_CONFIRM, BN_CLICKED) => ui::enable(s.ok, ui::is_checked(s.confirm)),
@@ -145,11 +147,11 @@ fn save_code(hwnd: HWND, code: &str) {
         return;
     };
 
-    let content = format!(
+    let content = Zeroizing::new(format!(
         "PasswordNotebook 恢复码\r\n生成时间：{}\r\n\r\n{}\r\n\r\n忘记登录密码时，用此恢复码重设登录密码。\r\n",
         super::timefmt::local_string(crate::model::now_secs()),
         code
-    );
+    ));
 
     // 原子写:中途失败不会留下「看起来像完整恢复码」的半截文件。
     match crate::vaultfile::write_atomic_bytes(std::path::Path::new(&path), content.as_bytes()) {
@@ -253,15 +255,20 @@ unsafe extern "system" fn recover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 &[R_HINT, R_CODE_LABEL, R_CODE, R_PW1_LABEL, R_PW1, R_PW2_LABEL, R_PW2, R_ERROR, R_SUBMIT, R_CANCEL],
                 font,
             );
+            ui::block_sensitive_copy(s.code);
+            for field in [s.pw1, s.pw2] {
+                ui::set_password_char(field, Some(MASK_CHAR));
+                ui::block_sensitive_copy(field);
+            }
             ui::set_focus(s.code);
             LRESULT(0)
         }
         WM_CTLCOLORSTATIC => LRESULT(ui::static_label_reply(wparam.0)),
         WM_COMMAND => {
-            let (id, _) = dialog::command_params(wparam);
-            match id {
-                R_SUBMIT => do_reset(hwnd),
-                R_CANCEL => ui::destroy_window(hwnd),
+            let (id, code) = dialog::command_params(wparam);
+            match (id, code) {
+                (R_SUBMIT, BN_CLICKED) => do_reset(hwnd),
+                (R_CANCEL, BN_CLICKED) => ui::destroy_window(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -291,7 +298,7 @@ fn do_reset(hwnd: HWND) {
 
     ui::set_text(s.error, "正在重设…");
     ui::set_text(s.submit, "正在重设…");
-    ui::update_window(hwnd);
+    ui::redraw_all(hwnd);
 
     let path = s.vault_path.clone();
     let vault = &mut app::state().vault;

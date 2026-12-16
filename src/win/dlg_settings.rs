@@ -166,6 +166,10 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.new_pw = ctl("EDIT", "", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, hwnd, ID_NEW_PW, (MARGIN, 454, 340, FIELD_H));
     label(hwnd, "确认新的登录密码", ID_CONFIRM_PW_LABEL, (MARGIN, 488, 200, LABEL_H));
     s.confirm_pw = ctl("EDIT", "", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, hwnd, ID_CONFIRM_PW, (MARGIN, 510, 340, FIELD_H));
+    for field in [s.current_pw, s.new_pw, s.confirm_pw] {
+        ui::set_password_char(field, Some(MASK_CHAR));
+        ui::block_sensitive_copy(field);
+    }
 
     ctl("BUTTON", "修改登录密码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_CHANGE_PW, (MARGIN, 546, 140, BUTTON_H));
     ctl("BUTTON", "重新生成恢复码", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_REGEN, (168, 546, 160, BUTTON_H));
@@ -352,7 +356,7 @@ fn change_password(hwnd: HWND) {
     }
 
     ui::set_text(s.error, "正在修改…");
-    ui::update_window(hwnd);
+    ui::redraw_all(hwnd);
 
     match app::state().vault.change_master_password(&current, &new) {
         Ok(()) => {

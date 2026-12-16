@@ -227,6 +227,8 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     // 遮蔽字符统一成 ●(ES_PASSWORD 的系统默认是 *),与详情弹窗一致。
     ui::set_password_char(s.password, Some(MASK_CHAR));
     ui::set_password_char(s.api_key, Some(MASK_CHAR));
+    ui::block_sensitive_copy(s.password);
+    ui::block_sensitive_copy(s.api_key);
 
     // 右列:分类 / 标签(自动换行的复选框,可滚动)/ 备注;与左边标题同一行起排。
     label(hwnd, "分类", ID_CAT_LABEL, (COL_R_X, 14, 120, 22));

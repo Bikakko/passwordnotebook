@@ -287,6 +287,18 @@ pub fn set_focus(hwnd: HWND) {
     }
 }
 
+/// 当前持有键盘焦点的控件/窗口。
+pub fn focused_window() -> HWND {
+    unsafe { GetFocus() }
+}
+
+/// 该窗口是否是 BUTTON 类控件(用于回车按焦点决定是点击按钮还是提交表单)。
+pub fn is_button(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..len]) == "Button"
+}
+
 /// 该窗口当前是否持有键盘焦点(自绘取色用)。
 pub fn has_focus(hwnd: HWND) -> bool {
     unsafe { GetFocus() == hwnd }
@@ -318,6 +330,26 @@ pub fn set_password_char(hwnd: HWND, ch: Option<char>) {
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
     }
+}
+
+/// 敏感输入框禁止 Ctrl+C / Ctrl+X 与右键「复制/剪切」:那条路径不经过
+/// `copy_text`,复制出去的内容不会按设置自动清空。显隐切换不卸掉这层子类化。
+pub fn block_sensitive_copy(hwnd: HWND) {
+    let _ = unsafe { SetWindowSubclass(hwnd, Some(sensitive_copy_proc), 0, 0) };
+}
+
+unsafe extern "system" fn sensitive_copy_proc(
+    child: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if matches!(msg, WM_COPY | WM_CUT) {
+        return LRESULT(0);
+    }
+    unsafe { DefSubclassProc(child, msg, wparam, lparam) }
 }
 
 /// 弹出系统文件对话框。`save` 为真表示「另存为」。
@@ -1015,9 +1047,24 @@ impl PopupMenu {
     /// 新建一个子菜单并挂到当前菜单上;返回的子菜单不可再单独销毁。
     pub fn submenu(&mut self, text: &str) -> PopupMenu {
         let inner = unsafe { CreatePopupMenu() }.unwrap_or_default();
+        if inner.is_invalid() {
+            return PopupMenu {
+                handle: HMENU::default(),
+                owned: false,
+            };
+        }
         let w = Wz::new(text);
-        unsafe {
-            let _ = AppendMenuW(self.handle, MF_POPUP, inner.0 as usize, w.pcwstr());
+        let attached = unsafe {
+            AppendMenuW(self.handle, MF_POPUP, inner.0 as usize, w.pcwstr()).is_ok()
+        };
+        if !attached {
+            unsafe {
+                let _ = DestroyMenu(inner);
+            }
+            return PopupMenu {
+                handle: HMENU::default(),
+                owned: false,
+            };
         }
         PopupMenu {
             handle: inner,
@@ -1772,12 +1819,12 @@ unsafe fn paint_custom_button(hwnd: HWND) {
 
 /// 给一组控件套用字体。
 pub fn apply_font_to(parent: HWND, ids: &[usize], font: HFONT) {
-    if font.is_invalid() {
-        return;
-    }
+    // 空字体句柄也要显式重置(WM_SETFONT 0):DPI 重建时若图标字体不可用,
+    // 控件不能继续持有已被删除的旧 HFONT。
+    let handle = if font.is_invalid() { 0 } else { font.0 as usize };
     for id in ids {
         if let Ok(control) = unsafe { GetDlgItem(Some(parent), *id as i32) } {
-            send_msg(control, WM_SETFONT, font.0 as usize, 1);
+            send_msg(control, WM_SETFONT, handle, 1);
         }
     }
 }

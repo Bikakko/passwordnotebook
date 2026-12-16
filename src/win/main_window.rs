@@ -199,21 +199,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            // 窗口被移到不同 DPI 的显示器:重建字体,重新排版。
+            // 窗口被移到不同 DPI 的显示器:先建新字体、再换掉并删旧字体,
+            // 避免「新图标字体不可用」时控件仍持有已删除的旧 HFONT。
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             let state = app::state();
-            ui::delete_font(state.font);
-            ui::delete_font(state.font_bold);
-            ui::delete_font(state.font_icon_lg);
-            ui::delete_font(state.font_icon_sm);
+            let old_font = state.font;
+            let old_bold = state.font_bold;
+            let old_icon_lg = state.font_icon_lg;
+            let old_icon_sm = state.font_icon_sm;
+
             state.dpi = new_dpi.max(96);
             state.font = ui::create_ui_font(false, state.dpi);
             state.font_bold = ui::create_ui_font(true, state.dpi);
             state.font_icon_lg = ui::create_icon_font(state.dpi, 40);
             state.font_icon_sm = ui::create_icon_font(state.dpi, 14);
 
+            ui::delete_font(old_font);
+            ui::delete_font(old_bold);
+            ui::delete_font(old_icon_lg);
+            ui::delete_font(old_icon_sm);
+
             main_ui::apply_fonts(hwnd);
-            main_ui::layout(hwnd);
+            main_ui::apply_mode(hwnd);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {

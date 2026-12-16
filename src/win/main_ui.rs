@@ -498,6 +498,8 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.unlock_path = text(hwnd, "", ID_UNLOCK_PATH);
     s.unlock_pw_label = text(hwnd, "登录密码", ID_UNLOCK_PW_LABEL);
     s.unlock_pw = edit(hwnd, ES_PASSWORD, ID_UNLOCK_PW);
+    ui::block_sensitive_copy(s.unlock_pw);
+    ui::set_password_char(s.unlock_pw, Some(MASK_CHAR));
     s.unlock_show = checkbox(hwnd, "显示密码", ID_UNLOCK_SHOW);
     s.unlock_btn = ui::accent_button(hwnd, "解锁", BS_DEFPUSHBUTTON, ID_UNLOCK_BTN, (0, 0, 10, 10));
     s.hello_btn = button(hwnd, "使用 Windows Hello 解锁", BS_PUSHBUTTON, ID_HELLO_BTN);
@@ -515,9 +517,13 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.create_path = text(hwnd, "", ID_CREATE_PATH);
     s.create_pw_label = text(hwnd, "登录密码", ID_CREATE_PW_LABEL);
     s.create_pw = edit(hwnd, ES_PASSWORD, ID_CREATE_PW);
+    ui::block_sensitive_copy(s.create_pw);
+    ui::set_password_char(s.create_pw, Some(MASK_CHAR));
     s.create_show = checkbox(hwnd, "显示登录密码", ID_CREATE_SHOW);
     s.create_pw2_label = text(hwnd, "确认登录密码", ID_CREATE_PW2_LABEL);
     s.create_pw2 = edit(hwnd, ES_PASSWORD, ID_CREATE_PW2);
+    ui::block_sensitive_copy(s.create_pw2);
+    ui::set_password_char(s.create_pw2, Some(MASK_CHAR));
     s.create_strength = text(hwnd, "", ID_CREATE_STRENGTH);
     s.create_btn =
         ui::accent_button(hwnd, "创建并开始使用", BS_DEFPUSHBUTTON, ID_CREATE_BTN, (0, 0, 10, 10));
@@ -694,7 +700,11 @@ pub fn apply_mode(hwnd: HWND) {
     if unlock {
         ui::set_focus(st(hwnd).unlock_pw);
     } else if create {
-        ui::set_focus(st(hwnd).create_path);
+        ui::set_focus(st(hwnd).create_pw);
+    } else if main {
+        ui::set_focus(s.list);
+    } else if bin {
+        ui::set_focus(s.bin_list);
     }
 }
 
@@ -976,16 +986,27 @@ fn display_category(entry: &Entry) -> String {
 fn refresh_filters(hwnd: HWND) {
     let s = st(hwnd);
 
-    // 分类 → 横向标签页(全部 / 未分类 / 各分类)
-    let previous = ui::tabs_index(s.cat_tabs);
+    // 分类 → 横向标签页(全部 / 各分类);按分类名恢复选中,不按旧下标 ——
+    // 增删/重命名分类后下标会漂到别的分类上。
+    let previous_index = ui::tabs_index(s.cat_tabs);
+    let previous_category = if previous_index >= TAB_CATEGORY_BASE {
+        s.category_names
+            .get((previous_index - TAB_CATEGORY_BASE) as usize)
+            .cloned()
+    } else {
+        None
+    };
     let categories = app::state().vault.known_categories();
     ui::tabs_clear(s.cat_tabs);
     ui::tabs_add(s.cat_tabs, ALL_CATEGORIES);
     for name in &categories {
         ui::tabs_add(s.cat_tabs, name);
     }
-    let last = (TAB_CATEGORY_BASE + categories.len() as i32 - 1).max(TAB_ALL);
-    ui::tabs_set_index(s.cat_tabs, previous.clamp(TAB_ALL, last));
+    let selected_tab = previous_category
+        .and_then(|name| categories.iter().position(|c| *c == name))
+        .map(|i| TAB_CATEGORY_BASE + i as i32)
+        .unwrap_or(TAB_ALL);
+    ui::tabs_set_index(s.cat_tabs, selected_tab);
     // 缓存给 refresh_list 用:页签与它一一对应,搜索时不必每次按键都重算。
     s.category_names = categories;
 
@@ -998,8 +1019,12 @@ fn refresh_filters(hwnd: HWND) {
     for name in &tags {
         ui::listbox_add(s.tag_list, name);
     }
-    let tag_index = ui::listbox_find(s.tag_list, &previous_tag);
-    ui::send_msg(s.tag_list, LB_SETCURSEL, tag_index.max(0) as usize, 0);
+    // 精确匹配恢复:listbox_find 是大小写不敏感的,遇到大小写变体会选错项。
+    let tag_index = std::iter::once(ALL_TAGS)
+        .chain(tags.iter().map(String::as_str))
+        .position(|name| name == previous_tag)
+        .unwrap_or(0);
+    ui::send_msg(s.tag_list, LB_SETCURSEL, tag_index, 0);
 
     // 标签名可能很长:量出最宽的一项,让列表框能横向滚动。
     let max_w = std::iter::once(ALL_TAGS)
@@ -1282,8 +1307,7 @@ fn selected_bin_entry_id(hwnd: HWND) -> Option<String> {
     s.bin_rows.get(index as usize).cloned()
 }
 
-pub(crate) fn with_entry<R>(hwnd: HWND, id: &str, f: impl FnOnce(&Entry) -> R) -> Option<R> {
-    let _ = hwnd;
+pub(crate) fn with_entry<R>(id: &str, f: impl FnOnce(&Entry) -> R) -> Option<R> {
     app::state()
         .vault
         .document()?
@@ -1857,7 +1881,9 @@ pub fn on_column_resized(hwnd: HWND) {
         .collect();
     if logical_widths.iter().all(|&w| w > 0) && app::state().settings.column_widths != logical_widths {
         app::state().settings.column_widths = logical_widths.clone();
-        let _ = app::state().vault.update_settings(app::state().settings.clone());
+        if let Err(e) = app::state().vault.update_settings(app::state().settings.clone()) {
+            report_save_failed(hwnd, &e);
+        }
     }
 }
 
@@ -1910,11 +1936,11 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
     // 1) 分类标签页条上右键 → 分类的增删改
     if ui::point_in_window(tabs, cursor) {
         let hit = ui::tabs_hit_test(tabs, cursor);
-        if hit >= TAB_CATEGORY_BASE {
+        let is_category = hit >= TAB_CATEGORY_BASE;
+        if is_category {
             ui::tabs_set_index(tabs, hit);
             refresh_list(hwnd);
         }
-        let is_category = ui::tabs_index(tabs) >= TAB_CATEGORY_BASE;
 
         let mut menu = ui::PopupMenu::new();
         menu.add(CMD_CAT_NEW, "新建分类…");
@@ -1954,7 +1980,7 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         let (has_password, has_username, has_url, has_api_key, has_api_endpoint, is_favorite) =
             selected_entry_id(hwnd)
                 .and_then(|id| {
-                    with_entry(hwnd, &id, |e| {
+                    with_entry(&id, |e| {
                         (
                             !e.password.is_empty(),
                             !e.username.trim().is_empty(),
@@ -1989,7 +2015,7 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         // 移动到分类
         let categories = app::state().vault.known_categories();
         let current_category = selected_entry_id(hwnd)
-            .and_then(|id| with_entry(hwnd, &id, |e| e.category.clone()))
+            .and_then(|id| with_entry(&id, |e| e.category.clone()))
             .unwrap_or_default();
         let mut sub = menu.submenu("移动到分类");
         for (index, name) in categories.iter().enumerate() {
@@ -2144,7 +2170,7 @@ fn move_selected_to_category(hwnd: HWND, category: String) {
     let Some(id) = selected_entry_id(hwnd) else {
         return;
     };
-    let Some(mut entry) = with_entry(hwnd, &id, |e| e.clone()) else {
+    let Some(mut entry) = with_entry(&id, |e| e.clone()) else {
         return;
     };
     if entry.category == category {
@@ -2294,6 +2320,12 @@ pub fn intercept_key(msg: &MSG) -> bool {
         return false;
     }
     let hwnd = app::state().main;
+    // 焦点在按钮/复选框上时,回车应当点击它,而不是无条件执行解锁/创建。
+    let focus = ui::focused_window();
+    if !focus.is_invalid() && focus != hwnd && ui::is_button(focus) {
+        ui::send_msg(focus, BM_CLICK, 0, 0);
+        return true;
+    }
     match app::state().mode {
         Mode::Unlock => unlock_with_password(hwnd),
         Mode::Create => create_vault(hwnd),
@@ -2330,7 +2362,7 @@ fn unlock_with_password(hwnd: HWND) {
     let s = st(hwnd);
     ui::set_text(s.unlock_error, "正在解锁…");
     ui::set_text(s.unlock_btn, "正在解锁…");
-    ui::update_window(hwnd);
+    ui::redraw_all(hwnd);
 
     match app::state().vault.open(Path::new(&path), &password) {
         Ok(()) => after_unlock(hwnd),
@@ -2504,7 +2536,7 @@ fn create_vault(hwnd: HWND) {
     }
 
     ui::set_text(st(hwnd).create_error, "正在创建…");
-    ui::update_window(hwnd);
+    ui::redraw_all(hwnd);
 
     let recovery_code = match VaultService::create_new(&target, &password) {
         Ok(code) => code,
@@ -2524,6 +2556,15 @@ fn create_vault(hwnd: HWND) {
         after_unlock(hwnd);
     } else {
         apply_mode(hwnd);
+    }
+    // 创建成功后清掉隐藏创建表单里的主密码副本并恢复遮蔽。
+    {
+        let s = st(hwnd);
+        ui::set_text(s.create_pw, "");
+        ui::set_text(s.create_pw2, "");
+        ui::set_password_char(s.create_pw, Some(MASK_CHAR));
+        ui::set_password_char(s.create_pw2, Some(MASK_CHAR));
+        ui::set_checked(s.create_show, false);
     }
 }
 
@@ -2667,7 +2708,7 @@ fn edit_selected(hwnd: HWND) {
     let Some(id) = selected_entry_id(hwnd) else {
         return;
     };
-    let Some(existing) = with_entry(hwnd, &id, |e| e.clone()) else {
+    let Some(existing) = with_entry(&id, |e| e.clone()) else {
         return;
     };
     let categories = app::state().vault.known_categories();
@@ -2695,7 +2736,7 @@ fn delete_selected(hwnd: HWND) {
     let Some(id) = selected_entry_id(hwnd) else {
         return;
     };
-    let title = with_entry(hwnd, &id, display_title).unwrap_or_default();
+    let title = with_entry(&id, display_title).unwrap_or_default();
     if !ui::confirm(
         hwnd,
         &format!("确定要把「{title}」移到回收站吗？"),
@@ -2747,7 +2788,7 @@ fn show_detail(hwnd: HWND) {
     let Some(id) = selected_entry_id(hwnd) else {
         return;
     };
-    let Some(entry) = with_entry(hwnd, &id, |e| e.clone()) else {
+    let Some(entry) = with_entry(&id, |e| e.clone()) else {
         return;
     };
     let changed = dlg_detail::show(hwnd, &entry);
@@ -2850,7 +2891,7 @@ fn copy_field(hwnd: HWND, spec: &CopySpec) {
     let Some(id) = selected_entry_id(hwnd) else {
         return;
     };
-    let Some(value) = with_entry(hwnd, &id, spec.get) else {
+    let Some(value) = with_entry(&id, spec.get) else {
         return;
     };
 
@@ -2882,7 +2923,7 @@ fn open_selected_url(hwnd: HWND) {
     let Some(id) = selected_entry_id(hwnd) else {
         return;
     };
-    let Some(url) = with_entry(hwnd, &id, |e| e.url.clone()) else {
+    let Some(url) = with_entry(&id, |e| e.url.clone()) else {
         return;
     };
 

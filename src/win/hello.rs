@@ -63,7 +63,9 @@ fn check_availability() -> bool {
     UserConsentVerifier::CheckAvailabilityAsync()
         .ok()
         .map(|op| {
-            for _ in 0..40 {
+            // 冷启动时首次激活 WinRT 组件可能超过 1 秒:放宽到 30 秒,避免一次慢启动
+            // 就让 Windows Hello 整个会话被误判成不可用。
+            for _ in 0..1200 {
                 match op.Status() {
                     Ok(AsyncStatus::Completed) => {
                         return op
@@ -118,6 +120,12 @@ pub fn poll() -> Option<bool> {
                 Some(verified)
             }
             Ok(AsyncStatus::Error) | Ok(AsyncStatus::Canceled) => {
+                *pending = None;
+                Some(false)
+            }
+            // 读状态本身失败时不能一直返回 None:否则定时器每 150ms 无限轮询,
+            // 界面永远停在「等待 Windows Hello 验证…」。按验证失败收尾。
+            Err(_) => {
                 *pending = None;
                 Some(false)
             }

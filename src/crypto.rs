@@ -5,6 +5,7 @@
 use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use argon2::{Algorithm, Argon2, Params, Version};
+use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 
@@ -45,14 +46,15 @@ pub fn derive_key(
     m_cost_kib: u32,
     t_cost: u32,
     p_cost: u32,
-) -> Result<[u8; KEY_LEN], VaultError> {
+) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
     let params = Params::new(m_cost_kib, t_cost, p_cost, Some(KEY_LEN))
         .map_err(|e| VaultError::Crypto(format!("Argon2 参数无效（{e}）")))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
-    let mut out = [0u8; KEY_LEN];
+    // 返回值本身带清零:调用方不再套一层,栈上的 `out` 离开作用域时被抹掉。
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
     argon
-        .hash_password_into(secret, salt, &mut out)
+        .hash_password_into(secret, salt, &mut *out)
         .map_err(|e| VaultError::Crypto(format!("密钥派生失败（{e}）")))?;
     Ok(out)
 }

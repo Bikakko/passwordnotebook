@@ -15,6 +15,7 @@
 //!    只做一次落盘,并且调用方应在导入前先备份原文件。
 
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 
 use serde::Serialize;
@@ -303,7 +304,7 @@ impl ImportOutcome {
 /// 把整库导出成文本。返回 `Zeroizing<String>`:内容是明文,离开作用域即被抹掉。
 pub fn export(document: &Document, format: Format, options: ExportOptions) -> Result<Zeroizing<String>> {
     match format {
-        Format::Csv => Ok(Zeroizing::new(export_csv(document, options))),
+        Format::Csv => Ok(export_csv(document, options)),
         Format::Json => export_json(document, options),
     }
 }
@@ -333,8 +334,15 @@ pub fn import_from_path(path: &Path) -> Result<ImportData> {
         Ok(meta) if meta.is_file() && meta.len() > MAX_IMPORT_BYTES => return Err(too_large(meta.len())),
         _ => {}
     }
-    // 文件内容是明文(可能含密码),读完立刻纳入 Zeroizing 管理。
-    let bytes = Zeroizing::new(std::fs::read(path)?);
+    // 不信任 metadata 的准确性(网络盘/同步盘/特殊文件或检查后增长):
+    // 读取时用 take 硬截断在上限 +1,文件内容绝不一次性无界进内存。
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_IMPORT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMPORT_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
     let text = decode_utf8(bytes.as_slice())?;
     parse(&text, None)
 }
@@ -397,9 +405,11 @@ fn lower(value: &str) -> String {
 /// CSV 不承载收藏状态,表头固定为 [`CSV_HEADER`];`Password` 与 `ApiKey` 两列
 /// 随导出选项成对省略——不含凭据的导出不该漏出任何一种。要连收藏一起备份,
 /// 用 JSON 或加密的 `.pkk` 副本。
-fn export_csv(document: &Document, options: ExportOptions) -> String {
+fn export_csv(document: &Document, options: ExportOptions) -> Zeroizing<String> {
     // 带 BOM:否则 Excel 会把中文按本地代码页解读成乱码。
-    let mut out = String::from("\u{feff}");
+    // 整个输出缓冲纳入 Zeroizing,单元格直接追加,不再为每个字段/cells/line
+    // 生成一批未清零的明文副本(密码与 API 密钥也在其中)。
+    let mut out = Zeroizing::new(String::from("\u{feff}"));
     let header: Vec<&str> = CSV_HEADER
         .iter()
         .copied()
@@ -407,58 +417,63 @@ fn export_csv(document: &Document, options: ExportOptions) -> String {
         .collect();
     out.push_str(&header.join(","));
     out.push_str("\r\n");
+    let tag_separator = TAG_SEPARATOR.to_string();
 
     for entry in active_entries(document) {
-        let mut cells: Vec<String> = vec![
-            entry.title.clone(),
-            entry.username.clone(),
-        ];
+        let tags_joined = entry.tags.join(&tag_separator);
+        let mut cells: Vec<&str> = vec![entry.title.as_str(), entry.username.as_str()];
         if options.include_secrets {
-            cells.push(entry.password.as_str().to_string());
+            cells.push(entry.password.as_str());
         }
-        cells.push(entry.url.clone());
+        cells.push(entry.url.as_str());
         if options.include_secrets {
-            cells.push(entry.api_key.as_str().to_string());
+            cells.push(entry.api_key.as_str());
         }
-        cells.push(entry.api_endpoint.clone());
-        cells.push(entry.category.clone());
-        cells.push(entry.tags.join(&TAG_SEPARATOR.to_string()));
-        cells.push(entry.notes.clone());
+        cells.push(entry.api_endpoint.as_str());
+        cells.push(entry.category.as_str());
+        cells.push(tags_joined.as_str());
+        cells.push(entry.notes.as_str());
 
-        let line: Vec<String> = cells.iter().map(|c| csv_cell(c)).collect();
-        out.push_str(&line.join(","));
+        for (index, cell) in cells.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            append_csv_cell(&mut out, cell);
+        }
         out.push_str("\r\n");
     }
     out
 }
 
-/// 单个 CSV 单元格:先做公式注入防护,再按 RFC 4180 决定是否加引号。
-fn csv_cell(value: &str) -> String {
-    let guarded = guard_formula(value);
-    if guarded.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", guarded.replace('"', "\"\""))
+/// 单个 CSV 单元格:先做公式注入防护,再按 RFC 4180 决定是否加引号;
+/// 直接写进调用方的输出缓冲,不产生中间 `String` 副本。
+fn append_csv_cell(out: &mut String, value: &str) {
+    let needs_quote = value.contains([',', '"', '\r', '\n']);
+    if needs_quote {
+        out.push('"');
+    }
+    if is_guard_char(value.chars().next()) {
+        out.push('\'');
+    }
+    if needs_quote {
+        for ch in value.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
     } else {
-        guarded
+        out.push_str(value);
     }
 }
 
-/// CSV 公式注入防护。
+/// 去掉 CSV 公式注入防护添加的前导单引号。
 ///
 /// Excel 会把以 `=` `+` `-` `@` 开头的单元格当公式执行,而标题/备注是用户可控的
-/// (可能来自别人给的 CSV)。按 OWASP 的建议加一个前导单引号 ——
-/// 导入时 [`unguard_formula`] 会把它去掉,因此本程序自身的往返不受影响。
-///
-/// 前导单引号本身也要转义,否则「密码恰好以 `'=` 开头」这类值会被 [`unguard_formula`]
-/// 误当成防护前缀吃掉一个字符。
-fn guard_formula(value: &str) -> String {
-    if is_guard_char(value.chars().next()) {
-        format!("'{value}")
-    } else {
-        value.to_string()
-    }
-}
-
-/// 去掉 [`guard_formula`] 加上的前导单引号。
+/// (可能来自别人给的 CSV)。导出时按 OWASP 的建议加一个前导单引号,导入自家文件
+/// 时在这里去掉。前导单引号本身也要转义,否则「密码恰好以 `'=` 开头」这类值
+/// 会被误当成防护前缀吃掉一个字符。
 fn unguard_formula(value: &str) -> String {
     let mut chars = value.chars();
     if chars.next() == Some('\'') && is_guard_char(chars.next()) {
@@ -762,7 +777,7 @@ fn apply_field(entry: &mut Entry, field: Field, value: FieldValue) {
         Field::Url => entry.url = value.text(),
         Field::ApiKey => entry.api_key = Zeroizing::new(value.text()),
         Field::ApiEndpoint => entry.api_endpoint = value.text(),
-        Field::Category => entry.category = value.text(),
+        Field::Category => entry.category = value.text().trim().to_string(),
         Field::Tags => push_tags(&mut entry.tags, &value.text()),
         Field::Favorite => entry.favorite = value.truthy(),
         Field::Notes => entry.notes = value.text(),
@@ -1540,13 +1555,20 @@ pub(crate) fn dedupe_key(entry: &Entry) -> Option<String> {
     let title = lower(&entry.title);
     let username = lower(&entry.username);
     if !title.is_empty() || !username.is_empty() {
-        return Some(format!("t:{title}\u{1}u:{username}"));
+        // 长度前缀编码,避免标题/用户名里含分隔字符时构造出相同键。
+        return Some(format!(
+            "t:{}:{}:{}:{}",
+            title.len(),
+            title,
+            username.len(),
+            username
+        ));
     }
     let url = lower(&entry.url);
     if url.is_empty() {
         None
     } else {
-        Some(format!("u:{url}"))
+        Some(format!("u:{}:{}", url.len(), url))
     }
 }
 
@@ -1864,7 +1886,11 @@ mod tests {
             assert_eq!(entry.api_key.as_str(), *value, "API 密钥往返失败:{value:?}");
             assert_eq!(&entry.api_endpoint, value, "API 端点往返失败:{value:?}");
             assert_eq!(&entry.url, value, "网址往返失败:{value:?}");
-            assert_eq!(&entry.category, value, "分类往返失败:{value:?}");
+            assert_eq!(
+                &entry.category,
+                &value.trim().to_string(),
+                "分类往返失败(分类应去首尾空白):{value:?}"
+            );
             assert_eq!(&entry.notes, value, "备注往返失败:{value:?}");
             assert_eq!(entry.tags, split_tags(value), "标签往返失败:{value:?}");
         }
@@ -1950,7 +1976,12 @@ mod tests {
             assert_eq!(entry.api_key.as_str(), want.6, "API 密钥往返失败:{:?}", want.6);
             assert_eq!(entry.api_endpoint, want.7, "API 端点往返失败:{:?}", want.7);
             assert_eq!(entry.url, want.2, "网址往返失败:{:?}", want.2);
-            assert_eq!(entry.category, want.3, "分类往返失败:{:?}", want.3);
+            assert_eq!(
+                entry.category,
+                want.3.trim(),
+                "分类往返失败(分类应去首尾空白):{:?}",
+                want.3
+            );
             assert_eq!(entry.notes, want.4, "备注往返失败:{:?}", want.4);
             assert_eq!(entry.tags, split_tags(&want.5), "标签往返失败:{:?}", want.5);
         }
@@ -2147,6 +2178,23 @@ mod tests {
         assert_eq!(dedupe_key(&c), dedupe_key(&d));
 
         assert_eq!(dedupe_key(&Entry::default()), None);
+    }
+
+    /// 旧版用 `\u{1}` 拼接标题/用户名:字符串里含该字节时两组不同的字段能算出同一个键。
+    /// 长度前缀编码后必须互不相同。
+    #[test]
+    fn dedupe_key_does_not_alias_fields_containing_the_separator() {
+        let a = Entry {
+            title: "x".into(),
+            username: "y\u{1}u:z".into(),
+            ..Default::default()
+        };
+        let b = Entry {
+            title: "x\u{1}u:y".into(),
+            username: "z".into(),
+            ..Default::default()
+        };
+        assert_ne!(dedupe_key(&a), dedupe_key(&b));
     }
 
     #[test]

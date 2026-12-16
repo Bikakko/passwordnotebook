@@ -145,7 +145,10 @@ impl ListFilter<'_> {
         if self.category.is_some_and(|c| entry.category != c) {
             return None;
         }
-        if self.tag.is_some_and(|t| !entry.tags.iter().any(|x| x == t)) {
+        if self
+            .tag
+            .is_some_and(|t| !entry.tags.iter().any(|x| x.eq_ignore_ascii_case(t)))
+        {
             return None;
         }
         if self.query.is_empty() {
@@ -214,6 +217,25 @@ mod tests {
 
     fn titles(entries: &[&Entry]) -> Vec<String> {
         entries.iter().map(|e| e.title.clone()).collect()
+    }
+
+    #[test]
+    fn tag_filter_ignores_ascii_case() {
+        let tagged = Entry {
+            title: "站点".into(),
+            tags: vec!["Work".into()],
+            ..Default::default()
+        };
+        let filter = ListFilter {
+            tag: Some("work"),
+            ..Default::default()
+        };
+        assert!(filter.accept(&tagged));
+        assert!(!ListFilter {
+            tag: Some("其它"),
+            ..Default::default()
+        }
+        .accept(&tagged));
     }
 
     #[test]

@@ -1,11 +1,13 @@
 //! 数据模型。序列化为 JSON 后作为载荷被加密。
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::crypto;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
     #[serde(default)]
@@ -40,6 +42,27 @@ pub struct Entry {
     pub updated: i64,
     #[serde(default)]
     pub deleted: Option<i64>,
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("id", &self.id)
+            .field("title", &self.title)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("url", &self.url)
+            .field("api_key", &"[REDACTED]")
+            .field("api_endpoint", &self.api_endpoint)
+            .field("notes", &self.notes)
+            .field("category", &self.category)
+            .field("tags", &self.tags)
+            .field("favorite", &self.favorite)
+            .field("created", &self.created)
+            .field("updated", &self.updated)
+            .field("deleted", &self.deleted)
+            .finish()
+    }
 }
 
 impl Entry {
@@ -135,6 +158,22 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 调试输出不能把密码 / API 密钥原样带出去(日志、panic 消息、调试器都可能看到)。
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let entry = Entry {
+            title: "GitHub".into(),
+            password: Zeroizing::new("super-secret-pw".into()),
+            api_key: Zeroizing::new("sk-live-secret".into()),
+            ..Default::default()
+        };
+        let debug = format!("{entry:?}");
+        assert!(!debug.contains("super-secret-pw"), "{debug}");
+        assert!(!debug.contains("sk-live-secret"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(debug.contains("GitHub"), "{debug}");
+    }
 
     #[test]
     fn settings_default_and_backward_compatibility() {

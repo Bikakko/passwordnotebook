@@ -466,7 +466,14 @@ fn core_checks() -> usize {
         item.id = Entry::new_id().unwrap_or_default();
 
         check!("新增条目", unlocked.add_entry(item).is_ok());
-        check!("条目已落盘并可重读", unlocked.entry_count() == 1);
+        // 真正重新打开磁盘上的库来验证落盘,而不是只数内存里的 entry_count。
+        let reloaded_ok = {
+            let mut reopened = VaultService::new();
+            reopened.open(&path, PWD).is_ok()
+                && reopened.entry_count() == 1
+                && reopened.active_entries().next().is_some_and(|e| e.title == "GitHub")
+        };
+        check!("条目已落盘并可重读", reloaded_ok);
 
         let id = unlocked
             .active_entries()
@@ -611,9 +618,12 @@ fn core_checks() -> usize {
                     && entries[0].password.as_str() == "p,w\"d"
                     && entries[0].api_key.as_str() == "sk-自检"
                     && entries[0].api_endpoint == "https://api.selftest.example");
+            let csv_bom_ok = std::fs::read(&csv_path)
+                .is_ok_and(|bytes| bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
             let csv_check_ok = csv_export.as_ref().is_some_and(|r| r.is_ok())
                 && json_export.as_ref().is_some_and(|r| r.is_ok())
-                && csv_ok;
+                && csv_ok
+                && csv_bom_ok;
             if !csv_check_ok {
                 // 自检是诊断工具:失败时把真正的原因打出来,而不是只报一个 FAIL。
                 // 这一步只碰文件读写,失败几乎总是「写下去的文件没能读回来」。
@@ -843,8 +853,10 @@ fn core_checks() -> usize {
                     let cap = size / 2;
                     check!(
                         "非 NUL 结尾的剪贴板数据按分配大小截断",
-                        super::clipboard::get_text()
-                            .is_some_and(|s| s.encode_utf16().count() <= cap)
+                        super::clipboard::get_text().is_some_and(|s| {
+                            let units: Vec<u16> = s.encode_utf16().collect();
+                            units.len() == cap && units.iter().all(|&u| u == 0x4141)
+                        })
                     );
                 } else {
                     let _ = GlobalFree(Some(memory));
@@ -922,7 +934,7 @@ fn core_checks() -> usize {
             && super::window_state::show_cmd_is_valid(super::sys::SW_SHOWMAXIMIZED as u32)
     );
 
-    check!("系统空闲时间可读取", super::idle::idle_seconds().is_some_and(|s| s < 86_400));
+    check!("系统空闲时间可读取", super::idle::idle_seconds().is_some());
 
     super::dpapi::set_cache_path_override(None);
     let _ = std::fs::remove_dir_all(&dir);

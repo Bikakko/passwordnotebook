@@ -786,3 +786,92 @@ fn key_generation_bumps_only_on_password_change() {
     let (_, after_change, _) = vault.quick_unlock_material().unwrap();
     assert_eq!(after_change, start + 1, "改主密码必须让免密缓存换代失效");
 }
+
+// ---------- 标识与分类标签规范化 ----------
+
+/// 调用方给的 id 一律忽略:重复 id 会让编辑/删除/彻底删除作用到错误的对象。
+#[test]
+fn add_entry_always_assigns_a_fresh_id() {
+    let tv = TempVault::new("freshid");
+    tv.create(PASSWORD);
+
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+
+    let mut first = entry("第一条", "c", &[]);
+    first.id = "caller-chosen-id".into();
+    vault.add_entry(first).unwrap();
+
+    let mut second = entry("第二条", "c", &[]);
+    second.id = "caller-chosen-id".into();
+    vault.add_entry(second).unwrap();
+
+    let entries: Vec<_> = vault.active_entries().collect();
+    assert_eq!(entries.len(), 2);
+    assert_ne!(entries[0].id, "caller-chosen-id");
+    assert_ne!(entries[1].id, "caller-chosen-id");
+    assert_ne!(entries[0].id, entries[1].id);
+    assert_eq!(entries[0].id.len(), 32);
+}
+
+/// 分类去首尾空白;标签去空白、忽略 ASCII 大小写去重,并规范成库里已有拼写。
+#[test]
+fn category_and_tags_are_normalized_on_add_update_and_import() {
+    let tv = TempVault::new("normalize");
+    tv.create(PASSWORD);
+
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+    vault.add_tag("Work").unwrap();
+
+    let item = entry("站点", " 开发 ", &[" work ", "WORK", "", "  新  "]);
+    vault.add_entry(item).unwrap();
+
+    let stored = vault.active_entries().next().unwrap().clone();
+    assert_eq!(stored.category, "开发");
+    assert_eq!(stored.tags, vec!["Work".to_string(), "新".to_string()]);
+    assert!(vault.known_categories().iter().any(|c| c == "开发"));
+    assert_eq!(
+        vault
+            .known_tags()
+            .iter()
+            .filter(|t| t.eq_ignore_ascii_case("work"))
+            .count(),
+        1,
+        "大小写变体应合并成一个标签"
+    );
+    assert!(vault.known_tags().iter().any(|t| t == "Work"));
+    assert!(vault.known_tags().iter().any(|t| t == "新"));
+
+    let mut edited = stored.clone();
+    edited.category = " 个人 ".into();
+    edited.tags = vec!["WORK".into(), " 新 ".into(), "work".into()];
+    vault.update_entry(edited).unwrap();
+    let after = vault.active_entries().next().unwrap();
+    assert_eq!(after.category, "个人");
+    assert_eq!(after.tags, vec!["Work".to_string(), "新".to_string()]);
+
+    // 导入同样规范化,且导入的 id 也被忽略。
+    let mut incoming = entry("导入项", " 工作 ", &[" work ", "IMPORTED", "imported"]);
+    incoming.id = stored.id.clone();
+    vault
+        .import_entries(
+            vec![incoming],
+            password_notebook::export_import::DuplicateStrategy::Append,
+        )
+        .unwrap();
+    let imported = vault
+        .active_entries()
+        .find(|e| e.title == "导入项")
+        .unwrap();
+    assert_ne!(imported.id, stored.id);
+    assert_eq!(imported.category, "工作");
+    assert_eq!(imported.tags, vec!["Work".to_string(), "IMPORTED".to_string()]);
+
+    // 大小写不敏感的标签重命名/删除。
+    vault.rename_tag("WORK", "工作标签").unwrap();
+    assert!(vault.active_entries().all(|e| !e.tags.iter().any(|t| t == "Work")));
+    assert!(vault.active_entries().any(|e| e.tags.iter().any(|t| t == "工作标签")));
+    vault.remove_tag("工作标签").unwrap();
+    assert!(vault.active_entries().all(|e| !e.tags.iter().any(|t| t == "工作标签")));
+}

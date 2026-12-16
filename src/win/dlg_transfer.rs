@@ -219,6 +219,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
 
     ui::apply_font_to(hwnd, &CONTROL_IDS, app::state().font);
     ui::apply_font_to(hwnd, &[ID_EXPORT_GROUP, ID_IMPORT_GROUP], app::state().font_bold);
+    ui::set_focus(st(hwnd).format);
 }
 
 fn on_command(hwnd: HWND, id: usize, code: u16) {

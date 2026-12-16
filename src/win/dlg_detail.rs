@@ -298,7 +298,7 @@ unsafe extern "system" fn value_proc(
 ) -> LRESULT {
     // 敏感行(密码/API 密钥)拦住 Ctrl+C 与右键「复制」:那条路径不经过
     // copy_text,复制出去的内容不会按设置自动清空。要复制请点击本框。
-    if msg == WM_COPY && FIELDS.get(id).is_some_and(|field| field.2) {
+    if matches!(msg, WM_COPY | WM_CUT) && FIELDS.get(id).is_some_and(|field| field.2) {
         return LRESULT(0);
     }
     // 先让控件照常处理(聚焦、放光标),再通知对话框复制;
@@ -351,13 +351,15 @@ fn edit_entry(hwnd: HWND) {
 
     // 无论落盘成败,内存里都已经是新值(先改内存再落盘);读回来刷新快照,
     // 让显示与库内状态一致 —— 失败时状态行会说明「改动还在内存里」。
-    let latest = main_ui::with_entry(hwnd, &id, |e| e.clone());
+    let latest = main_ui::with_entry(&id, |e| e.clone());
     {
         let s = st(hwnd);
         if let Some(latest) = latest {
             s.entry = latest;
+            s.changed = true;
+        } else if result.is_ok() {
+            s.changed = true;
         }
-        s.changed = true;
     }
     refresh_values(hwnd);
 

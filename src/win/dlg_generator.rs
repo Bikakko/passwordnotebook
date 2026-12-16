@@ -8,8 +8,8 @@ use zeroize::Zeroizing;
 use crate::generator::{self, Options};
 
 use super::app;
-use super::clipboard;
 use super::dialog;
+use super::main_ui;
 use super::sys::*;
 use super::tokens::BUTTON_W;
 use super::ui::{self, ctl};
@@ -108,6 +108,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         ID_OUTPUT,
         (20, 20, 460, 30),
     );
+    ui::block_sensitive_copy(s.output);
     ctl("STATIC", "长度", SS_LEFT, 0, hwnd, ID_LENGTH_LABEL, (20, 66, 40, 22));
     s.length = ctl(
         "EDIT",
@@ -181,6 +182,9 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     // 否则用户直接打字没有反应,还要先按一次 Tab。
     if s.use_button {
         ui::set_focus(use_btn);
+    } else {
+        // 「使用此密码」隐藏时也要给一个可见的初始焦点,否则直接打字没反应。
+        ui::set_focus(st(hwnd).length);
     }
 }
 
@@ -194,7 +198,8 @@ fn on_command(hwnd: HWND, id: usize, code: u16) {
         ID_COPY if code == BN_CLICKED => {
             let password = st(hwnd).password.clone();
             if !password.is_empty() {
-                clipboard::set_text(&password);
+                let message = main_ui::copy_text(app::state().main, password, "密码", true);
+                ui::set_text(st(hwnd).error, &message);
             }
         }
         ID_USE if code == BN_CLICKED => {

@@ -7,7 +7,7 @@ use crate::crypto::{self, NONCE_LEN, SALT_LEN};
 use crate::error::VaultError;
 
 pub const MAGIC: [u8; 4] = *b"PNBK";
-pub const FORMAT_VERSION: u8 = 1;
+pub const FORMAT_VERSION: u8 = 2;
 
 /// 文件头固定长度:
 /// magic(4) ver(1) m(4) t(4) p(4) vault_id(16) keygen(4)
@@ -74,22 +74,27 @@ impl VaultHeader {
     }
 
     pub fn password_slot_aad(&self) -> Vec<u8> {
-        let mut v = self.aad_base();
-        v.extend_from_slice(&self.password_salt);
-        v.extend_from_slice(&self.password_nonce);
-        v
+        self.slot_aad(b"password-slot", &self.password_salt, &self.password_nonce)
     }
 
     pub fn recovery_slot_aad(&self) -> Vec<u8> {
-        let mut v = self.aad_base();
-        v.extend_from_slice(&self.recovery_salt);
-        v.extend_from_slice(&self.recovery_nonce);
-        v
+        self.slot_aad(b"recovery-slot", &self.recovery_salt, &self.recovery_nonce)
     }
 
     pub fn payload_aad(&self) -> Vec<u8> {
         let mut v = self.aad_base();
+        v.extend_from_slice(b"payload");
         v.extend_from_slice(&self.payload_nonce);
+        v
+    }
+
+    /// 槽位 AAD 带槽位域标签:主密码槽与恢复码槽即使字段整体对调,
+    /// AAD 也不再相同,不会出现「两个槽互换后仍能通过认证」。
+    fn slot_aad(&self, domain: &[u8], salt: &[u8], nonce: &[u8]) -> Vec<u8> {
+        let mut v = self.aad_base();
+        v.extend_from_slice(domain);
+        v.extend_from_slice(salt);
+        v.extend_from_slice(nonce);
         v
     }
 
@@ -218,10 +223,31 @@ mod tests {
     #[test]
     fn aads_are_distinct_and_independent() {
         let h = VaultHeader::generate().unwrap();
-        assert_eq!(h.password_slot_aad().len(), 33 + SALT_LEN + NONCE_LEN);
-        assert_eq!(h.recovery_slot_aad().len(), 33 + SALT_LEN + NONCE_LEN);
-        assert_eq!(h.payload_aad().len(), 33 + NONCE_LEN);
+        assert_eq!(
+            h.password_slot_aad().len(),
+            33 + b"password-slot".len() + SALT_LEN + NONCE_LEN
+        );
+        assert_eq!(
+            h.recovery_slot_aad().len(),
+            33 + b"recovery-slot".len() + SALT_LEN + NONCE_LEN
+        );
+        assert_eq!(h.payload_aad().len(), 33 + b"payload".len() + NONCE_LEN);
         assert_ne!(h.password_slot_aad(), h.recovery_slot_aad());
+    }
+
+    /// 把主密码槽与恢复码槽的字段整体互换后,新主密码槽 AAD 不能等于旧恢复码槽 AAD
+    /// (旧恢复码槽的密文/盐/随机数整体搬过去也不应通过认证)。
+    #[test]
+    fn swapped_slot_aads_do_not_match() {
+        let mut h = VaultHeader::generate().unwrap();
+        let old_password_aad = h.password_slot_aad();
+        let old_recovery_aad = h.recovery_slot_aad();
+
+        std::mem::swap(&mut h.password_salt, &mut h.recovery_salt);
+        std::mem::swap(&mut h.password_nonce, &mut h.recovery_nonce);
+
+        assert_ne!(h.password_slot_aad(), old_recovery_aad);
+        assert_ne!(h.recovery_slot_aad(), old_password_aad);
     }
 
     #[test]

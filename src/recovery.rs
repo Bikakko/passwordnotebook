@@ -2,20 +2,23 @@
 //!
 //! 忘记主密码时,可用恢复码解开数据密钥并重设主密码。
 
+use zeroize::Zeroizing;
+
 use crate::crypto;
 
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const BYTE_COUNT: usize = 20;
 const CHAR_COUNT: usize = 32;
 
-pub fn generate() -> Result<String, crate::error::VaultError> {
-    let bytes = crypto::random(BYTE_COUNT)?;
-    Ok(format_grouped(&encode(&bytes)))
+pub fn generate() -> Result<Zeroizing<String>, crate::error::VaultError> {
+    let bytes = Zeroizing::new(crypto::random(BYTE_COUNT)?);
+    let raw = encode(&bytes);
+    Ok(format_grouped(&raw))
 }
 
 /// 把 32 个字符按每 4 个一组加上连字符。
-pub fn format_grouped(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + raw.len() / 4);
+pub fn format_grouped(raw: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(raw.len() + raw.len() / 4));
     for (i, ch) in raw.chars().enumerate() {
         if i > 0 && i % 4 == 0 {
             out.push('-');
@@ -26,8 +29,8 @@ pub fn format_grouped(raw: &str) -> String {
 }
 
 /// 规范化用户输入:去掉分隔符、转大写、修正常见误输入。成功返回 32 个字符的规范形式。
-pub fn normalize(input: &str) -> Option<String> {
-    let mut out = String::with_capacity(CHAR_COUNT);
+pub fn normalize(input: &str) -> Option<Zeroizing<String>> {
+    let mut out = Zeroizing::new(String::with_capacity(CHAR_COUNT));
     for ch in input.chars() {
         if ch == '-' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
             continue;
@@ -53,8 +56,8 @@ pub fn is_valid(input: &str) -> bool {
     normalize(input).is_some()
 }
 
-fn encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
+fn encode(data: &[u8]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity((data.len() * 8).div_ceil(5)));
     let mut buffer: u32 = 0;
     let mut bits: u32 = 0;
 
@@ -96,8 +99,14 @@ mod tests {
     #[test]
     fn normalize_maps_confusable_digits() {
         // 0→O, 1→I, 8→B, 9→G
-        assert_eq!(normalize("0000-0000-0000-0000-0000-0000-0000-0000").unwrap(), "O".repeat(32));
-        assert_eq!(normalize("1111-1111-1111-1111-1111-1111-1111-1111").unwrap(), "I".repeat(32));
+        assert_eq!(
+            normalize("0000-0000-0000-0000-0000-0000-0000-0000").unwrap().as_str(),
+            "O".repeat(32)
+        );
+        assert_eq!(
+            normalize("1111-1111-1111-1111-1111-1111-1111-1111").unwrap().as_str(),
+            "I".repeat(32)
+        );
     }
 
     #[test]

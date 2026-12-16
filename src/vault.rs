@@ -141,7 +141,7 @@ impl VaultService {
         let header = VaultHeader::generate_with(m_cost_kib, t_cost, p_cost)?;
         let dek = Zeroizing::new(crypto::random(KEY_LEN)?);
         // 恢复码等同于主密码的找回凭证,同样随作用域清零。
-        let recovery_code = Zeroizing::new(recovery::generate()?);
+        let recovery_code = recovery::generate()?;
         let normalized = recovery::normalize(&recovery_code)
             .ok_or_else(|| VaultError::Crypto("恢复码生成失败。".into()))?;
 
@@ -400,7 +400,7 @@ impl VaultService {
     pub fn regenerate_recovery_code(&mut self) -> Result<Zeroizing<String>> {
         self.flush_pending_before_slot_write();
 
-        let code = Zeroizing::new(recovery::generate()?);
+        let code = recovery::generate()?;
         let normalized = recovery::normalize(&code)
             .ok_or_else(|| VaultError::Crypto("恢复码生成失败。".into()))?;
         self.rewrite_slot(Slot::Recovery, normalized.as_bytes())?;
@@ -452,42 +452,50 @@ impl VaultService {
         let Some(document) = self.document.as_ref() else {
             return Vec::new();
         };
-        let mut out: Vec<String> = document
-            .tags
-            .iter()
-            .chain(
-                document
-                    .entries
-                    .iter()
-                    .filter(|e| !e.is_deleted())
-                    .flat_map(|e| e.tags.iter()),
-            )
-            .filter(|t| !t.trim().is_empty())
-            .cloned()
-            .collect();
+        // 标签忽略 ASCII 大小写去重:即使库内有历史的大小写混写,列表也只显示一个,
+        // 否则筛选/重命名只作用到其中一个写法。
+        let mut out: Vec<String> = Vec::new();
+        for tag in document.tags.iter().chain(
+            document
+                .entries
+                .iter()
+                .filter(|e| !e.is_deleted())
+                .flat_map(|e| e.tags.iter()),
+        ) {
+            let trimmed = tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
         out.sort();
-        out.dedup();
         out
     }
 
     pub fn add_entry(&mut self, mut entry: Entry) -> Result<()> {
-        if entry.id.is_empty() {
-            entry.id = Entry::new_id()?;
-        }
+        // 调用方传入的 id 一律忽略:重复 id 会让 update 只改到第一条、
+        // purge 的 retain 删掉所有同 id 条目、界面按 id 恢复选中错位。
+        entry.id = Entry::new_id()?;
         entry.created = now_secs();
         entry.updated = entry.created;
         entry.deleted = None;
+        entry.category = entry.category.trim().to_string();
 
         let category = entry.category.clone();
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        normalize_tags(&mut document.tags, &mut entry.tags);
         document.entries.push(entry);
         ensure_name(&mut document.categories, &category, false);
         self.commit_in_place()
     }
 
-    pub fn update_entry(&mut self, entry: Entry) -> Result<()> {
+    pub fn update_entry(&mut self, mut entry: Entry) -> Result<()> {
+        entry.category = entry.category.trim().to_string();
         let category = entry.category.clone();
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        normalize_tags(&mut document.tags, &mut entry.tags);
         let target = document
             .entries
             .iter_mut()
@@ -618,21 +626,24 @@ impl VaultService {
                     continue;
                 }
                 entry.deleted = None;
+                entry.category = entry.category.trim().to_string();
 
                 let key = dedupe_key(&entry);
                 let existing = match (strategy, &key) {
                     (DuplicateStrategy::Append, _) | (_, None) => None,
                     (_, Some(key)) => index.get(key).copied(),
                 };
+                if existing.is_some() && strategy == DuplicateStrategy::Skip {
+                    outcome.skipped += 1;
+                    continue;
+                }
 
                 let category = entry.category.clone();
-                let tags = entry.tags.clone();
+                let mut tags = std::mem::take(&mut entry.tags);
+                normalize_tags(&mut document.tags, &mut tags);
+                entry.tags = tags;
 
                 match existing {
-                    Some(_) if strategy == DuplicateStrategy::Skip => {
-                        outcome.skipped += 1;
-                        continue;
-                    }
                     Some(position) => {
                         let target = &mut document.entries[position];
                         target.title = entry.title;
@@ -676,9 +687,6 @@ impl VaultService {
                 }
 
                 ensure_name(&mut document.categories, &category, false);
-                for tag in &tags {
-                    ensure_name(&mut document.tags, tag, true);
-                }
             }
 
             // JSON 备份顶层可能带有未被活跃条目引用的分类/标签(先建后用,或只被
@@ -756,16 +764,20 @@ impl VaultService {
 
     pub fn rename_tag(&mut self, old: &str, new: &str) -> Result<()> {
         let new = trimmed_name(new)?;
-        if old == new {
+        if old.eq_ignore_ascii_case(new) {
             return Ok(());
         }
 
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         reject_duplicate(&document.tags, new, "该标签已存在。")?;
-        rename_in_list(&mut document.tags, old, new);
+        for tag in document.tags.iter_mut() {
+            if tag.eq_ignore_ascii_case(old) {
+                *tag = new.to_string();
+            }
+        }
         for entry in document.entries.iter_mut() {
             for tag in entry.tags.iter_mut() {
-                if tag == old {
+                if tag.eq_ignore_ascii_case(old) {
                     *tag = new.to_string();
                 }
             }
@@ -776,9 +788,11 @@ impl VaultService {
     /// 删除标签;同时把它从所有条目上摘掉。
     pub fn remove_tag(&mut self, name: &str) -> Result<()> {
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
-        document.tags.retain(|t| t != name);
+        document
+            .tags
+            .retain(|t| !t.eq_ignore_ascii_case(name));
         for entry in document.entries.iter_mut() {
-            entry.tags.retain(|t| t != name);
+            entry.tags.retain(|t| !t.eq_ignore_ascii_case(name));
         }
         self.commit_in_place()
     }
@@ -936,6 +950,31 @@ fn rename_in_list(names: &mut [String], old: &str, new: &str) {
 ///
 /// `case_insensitive` 由调用方给出:分类区分大小写、标签忽略大小写 ——
 /// 两者口径不一致是既有行为(与各自 `add_*` 的判定也未必相同),原样保留。
+/// 归一化条目标签:去空白/空项、ASCII 大小写不敏感去重,并规范成已有拼写;
+/// 新标签同时补进 `document.tags`(标签列表与条目始终一致)。
+fn normalize_tags(existing: &mut Vec<String>, tags: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::new();
+    for raw in tags.drain(..) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canonical = if let Some(found) = existing
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(trimmed))
+        {
+            found.clone()
+        } else {
+            existing.push(trimmed.to_string());
+            trimmed.to_string()
+        };
+        if !out.iter().any(|t| t.eq_ignore_ascii_case(&canonical)) {
+            out.push(canonical);
+        }
+    }
+    *tags = out;
+}
+
 fn ensure_name(list: &mut Vec<String>, name: &str, case_insensitive: bool) -> bool {
     let name = name.trim();
     if name.is_empty() {
@@ -965,7 +1004,7 @@ fn wrap_with_secret(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<Vec<u8>> {
-    let kek = Zeroizing::new(crypto::derive_key(secret, salt, m_cost_kib, t_cost, p_cost)?);
+    let kek = crypto::derive_key(secret, salt, m_cost_kib, t_cost, p_cost)?;
     let wrapped = crypto::seal(&kek[..], nonce, dek, aad)?;
     if wrapped.len() != crypto::WRAPPED_KEY_LEN {
         return Err(VaultError::Crypto("包裹后的密钥长度异常。".into()));
@@ -984,7 +1023,7 @@ fn unwrap_with_secret(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let kek = Zeroizing::new(crypto::derive_key(secret, salt, m_cost_kib, t_cost, p_cost)?);
+    let kek = crypto::derive_key(secret, salt, m_cost_kib, t_cost, p_cost)?;
     match crypto::open(&kek[..], nonce, wrapped, aad) {
         Ok(key) if key.len() == KEY_LEN => Ok(Zeroizing::new(key)),
         _ => Err(VaultError::WrongSecret("登录密码或恢复码不正确。")),

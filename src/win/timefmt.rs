@@ -33,7 +33,9 @@ pub fn local_date_string(unix_secs: i64) -> String {
 }
 
 fn to_local_system_time(unix_secs: i64) -> Option<SYSTEMTIME> {
-    let intervals = (unix_secs + EPOCH_DIFF_SECS).checked_mul(10_000_000)?;
+    let intervals = unix_secs
+        .checked_add(EPOCH_DIFF_SECS)?
+        .checked_mul(10_000_000)?;
     if intervals < 0 {
         return None;
     }

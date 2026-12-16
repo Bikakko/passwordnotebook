@@ -39,7 +39,7 @@ PasswordNotebook 坚持采用公认、开放且经过实战检验的标准现代
 | 偏移 | 长度 | 字段名称 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `0x00` | 4B | 魔数（Magic） | 固定 ASCII 字节 `PNBK` |
-| `0x04` | 1B | 格式版本（Format Version） | 当前为 `1` |
+| `0x04` | 1B | 格式版本（Format Version） | 当前为 `2` |
 | `0x05` | 4B | `m_cost_kib` | Argon2id 内存参数（默认 65536 KiB） |
 | `0x09` | 4B | `t_cost` | Argon2id 迭代轮数（默认 3） |
 | `0x0D` | 4B | `p_cost` | Argon2id 并行通道数（默认 4） |
@@ -58,11 +58,13 @@ PasswordNotebook 坚持采用公认、开放且经过实战检验的标准现代
 为了实现高度的模块解耦与防篡改，系统将文件头中的元数据作为附加认证数据（AAD），分别构造了三套完全独立的 AAD：
 
 1. **主密码槽 AAD**：
-   `magic + version + kdf_params + vault_id + password_salt + password_nonce`
+   `magic + version + kdf_params + vault_id + "password-slot" + password_salt + password_nonce`
 2. **恢复码槽 AAD**：
-   `magic + version + kdf_params + vault_id + recovery_salt + recovery_nonce`
+   `magic + version + kdf_params + vault_id + "recovery-slot" + recovery_salt + recovery_nonce`
 3. **载荷 AAD**：
-   `magic + version + kdf_params + vault_id + payload_nonce`
+   `magic + version + kdf_params + vault_id + "payload" + payload_nonce`
+
+每个槽位的域标签（`password-slot` / `recovery-slot` / `payload`）把三类密文绑定到各自用途：即使把主密码槽与恢复码槽的盐、随机数和密文字节整体互换，对应的 AAD 也不再匹配，互换后的槽位无法通过认证。
 
 ### 架构优势
 
