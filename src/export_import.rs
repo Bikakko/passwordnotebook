@@ -14,10 +14,13 @@
 //! 2. **导入是破坏性的**(覆盖策略会改动已有条目)。因此 [`crate::vault::VaultService::import_entries`]
 //!    只做一次落盘,并且调用方应在导入前先备份原文件。
 
+use std::fmt;
 use std::path::Path;
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde::de::{
+    self, Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use zeroize::Zeroizing;
 
 use crate::error::{Result, VaultError};
@@ -54,6 +57,16 @@ pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// 而每条都要变成一个 `Entry`,构造它们的开销远超文件本身。
 pub const MAX_IMPORT_ENTRIES: usize = 100_000;
 
+/// CSV 单行允许的最大字段数(挡住「合法表头 + 一行几千万个逗号」把
+/// `record: Vec<String>` 撑到上 GB 的输入)。
+const MAX_FIELDS_PER_RECORD: usize = 4096;
+/// 单次导入全部行允许的字段总数(约 100k 条 × 9 列的 20 倍余量)。
+const MAX_TOTAL_FIELDS: usize = 2_000_000;
+/// 单个 JSON `tags` 数组最多接受的元素数。
+const MAX_TAGS_PER_FIELD: usize = 10_000;
+/// JSON 顶层 `categories` / `tags` 数组最多接受的元素数。
+const MAX_TAXONOMY_ITEMS: usize = 100_000;
+
 /// 体积上限的提示文案(带上实际大小,方便判断是超了一点还是差很远)。
 fn too_large(actual: u64) -> VaultError {
     VaultError::Invalid(format!(
@@ -63,11 +76,15 @@ fn too_large(actual: u64) -> VaultError {
     ))
 }
 
-fn too_many_entries(actual: usize) -> VaultError {
-    VaultError::Invalid(format!(
+fn too_many_entries_message(actual: usize) -> String {
+    format!(
         "文件里条目太多（{} 条），一次最多导入 {} 条。",
         actual, MAX_IMPORT_ENTRIES
-    ))
+    )
+}
+
+fn too_many_entries(actual: usize) -> VaultError {
+    VaultError::Invalid(too_many_entries_message(actual))
 }
 
 /// 把字节数说成人话,避免界面里出现「62914560 字节」这种没法判断的数字。
@@ -196,18 +213,66 @@ impl DuplicateStrategy {
     }
 }
 
+/// 一次导入解析的结果:条目 + JSON 备份可能携带的顶层分类/标签。
+///
+/// 顶层分类/标签必须一路带到 `VaultService::import_entries`,否则「先建后用」或
+/// 仅被回收站条目使用的分类/标签在 JSON 备份恢复后会丢失。
+#[derive(Clone, Debug, Default)]
+pub struct ImportData {
+    pub entries: Vec<Entry>,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+impl From<Vec<Entry>> for ImportData {
+    fn from(entries: Vec<Entry>) -> Self {
+        Self {
+            entries,
+            categories: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+}
+
+// 兼容把解析结果当条目切片使用的旧代码/测试。
+impl std::ops::Deref for ImportData {
+    type Target = [Entry];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::Index<usize> for ImportData {
+    type Output = Entry;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.entries[index]
+    }
+}
+
+impl<'a> IntoIterator for &'a ImportData {
+    type Item = &'a Entry;
+    type IntoIter = std::slice::Iter<'a, Entry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 /// 导入结果统计。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportOutcome {
     pub added: usize,
     pub updated: usize,
     pub skipped: usize,
+    pub taxonomy_changed: bool,
 }
 
 impl ImportOutcome {
     /// 是否真的改动了库(没改动就不必落盘)。
     pub fn changed(&self) -> bool {
-        self.added + self.updated > 0
+        self.added + self.updated > 0 || self.taxonomy_changed
     }
 
     /// 面向用户的一句话总结。
@@ -221,6 +286,9 @@ impl ImportOutcome {
         }
         if self.skipped > 0 {
             parts.push(format!("跳过 {} 条", self.skipped));
+        }
+        if self.taxonomy_changed {
+            parts.push("分类/标签已更新".to_string());
         }
         if parts.is_empty() {
             "没有可导入的条目。".to_string()
@@ -252,7 +320,7 @@ pub fn export_to_path(
     Ok(active_entries(document).len())
 }
 
-/// 从文件读取并解析,返回待导入的条目。
+/// 从文件读取并解析,返回待导入的条目(以及 JSON 备份的顶层分类/标签)。
 ///
 /// 编码只接受 UTF-8(带不带 BOM 都行)。Excel 在中文 Windows 上默认另存为 GBK,
 /// 那种文件会得到一个明确的错误提示,而不是一堆乱码条目 —— 见 `docs/limitations.md`。
@@ -260,7 +328,7 @@ pub fn export_to_path(
 /// 体积上限在**读取之前**按文件元数据判断,不合规的文件一个字节都不会进内存;
 /// 判断不了大小(文件刚被删、网络盘、某些文件系统不填 `len`)就放行,
 /// 由 [`parse`] 里的条数上限兜底。
-pub fn import_from_path(path: &Path) -> Result<Vec<Entry>> {
+pub fn import_from_path(path: &Path) -> Result<ImportData> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() > MAX_IMPORT_BYTES => return Err(too_large(meta.len())),
         _ => {}
@@ -276,7 +344,7 @@ pub fn import_from_path(path: &Path) -> Result<Vec<Entry>> {
 /// 体积上限在这里**也**判一次,而不是只靠 [`import_from_path`]:调用方可能已经
 /// 把内容读进内存(自检、将来的粘贴导入),那时再判体积只是拒绝得快一点,
 /// 但至少不会一路解析到底。
-pub fn parse(text: &str, hint: Option<Format>) -> Result<Vec<Entry>> {
+pub fn parse(text: &str, hint: Option<Format>) -> Result<ImportData> {
     let trimmed = text.trim_start_matches('\u{feff}');
     if trimmed.trim().is_empty() {
         return Err(VaultError::Invalid("文件是空的。".into()));
@@ -285,9 +353,9 @@ pub fn parse(text: &str, hint: Option<Format>) -> Result<Vec<Entry>> {
         return Err(too_large(text.len() as u64));
     }
     match hint.unwrap_or_else(|| detect_format(trimmed)) {
-        Format::Json => parse_json(trimmed),
+        Format::Json => parse_json_document(trimmed),
         // CSV 解析器自己会处理 BOM,并且要靠它判断「这是不是本程序导出的文件」。
-        Format::Csv => parse_csv(text),
+        Format::Csv => parse_csv(text).map(ImportData::from),
     }
 }
 
@@ -642,22 +710,33 @@ fn is_own_export(text: &str, raw_header: &[String]) -> bool {
         })
 }
 
-/// 一个字段的原始值:CSV 是单元格文本,JSON 还可能是布尔 / 数字 / 数组(标签)。
-enum FieldValue<'a> {
+/// 一个字段的原始值:CSV 是单元格文本,JSON 还可能是布尔 / 数字 / 标签数组。
+enum FieldValue {
     Text(String),
     Bool(bool),
-    Number(&'a serde_json::Number),
-    List(&'a [Value]),
+    Number(serde_json::Number),
 }
 
-impl FieldValue<'_> {
+impl FieldValue {
+    fn from_json(scalar: JsonScalar) -> Self {
+        match scalar {
+            JsonScalar::Str(s) => FieldValue::Text(s),
+            JsonScalar::Bool(b) => FieldValue::Bool(b),
+            JsonScalar::Int(n) => FieldValue::Number(serde_json::Number::from(n)),
+            JsonScalar::UInt(n) => FieldValue::Number(serde_json::Number::from(n)),
+            JsonScalar::Float(f) => serde_json::Number::from_f64(f)
+                .map(FieldValue::Number)
+                .unwrap_or_else(|| FieldValue::Text(String::new())),
+            JsonScalar::Other => FieldValue::Text(String::new()),
+        }
+    }
+
     /// 归一成文本(数组与空值给出空串,与旧的 JSON 解析行为一致)。
     fn text(self) -> String {
         match self {
             FieldValue::Text(s) => s,
             FieldValue::Bool(b) => b.to_string(),
             FieldValue::Number(n) => n.to_string(),
-            FieldValue::List(_) => String::new(),
         }
     }
 
@@ -674,7 +753,7 @@ impl FieldValue<'_> {
 
 /// 把一个字段装进条目。CSV 与 JSON 两个入口把原始值归一成 [`FieldValue`] 后走这里,
 /// 字段语义只在这一处定义,不会两边各写一份再慢慢走样。
-fn apply_field(entry: &mut Entry, field: Field, value: FieldValue<'_>) {
+fn apply_field(entry: &mut Entry, field: Field, value: FieldValue) {
     match field {
         Field::Id => entry.id = value.text().trim().to_string(),
         Field::Title => entry.title = value.text(),
@@ -684,14 +763,7 @@ fn apply_field(entry: &mut Entry, field: Field, value: FieldValue<'_>) {
         Field::ApiKey => entry.api_key = Zeroizing::new(value.text()),
         Field::ApiEndpoint => entry.api_endpoint = value.text(),
         Field::Category => entry.category = value.text(),
-        Field::Tags => match value {
-            FieldValue::List(items) => {
-                for item in items {
-                    push_tags(&mut entry.tags, &as_string(item));
-                }
-            }
-            other => push_tags(&mut entry.tags, &other.text()),
-        },
+        Field::Tags => push_tags(&mut entry.tags, &value.text()),
         Field::Favorite => entry.favorite = value.truthy(),
         Field::Notes => entry.notes = value.text(),
         Field::Created => entry.created = parse_timestamp(&value.text()),
@@ -763,19 +835,22 @@ pub(crate) fn is_blank_entry(entry: &Entry) -> bool {
         && entry.notes.trim().is_empty()
 }
 
-/// RFC 4180 解析器,额外容忍 BOM、CRLF/CR/LF 与字段内换行。
+/// RFC 4180 解析器,额外容忍 BOM、CRLF/CR/LF、字段内换行与闭合引号后的空白。
 ///
 /// 返回 `Err` 而不是无限膨胀:这个函数先把**整个文件**展开成 `Vec<Vec<String>>`,
-/// 那是导入链路上最占内存的一步(之后才逐行转成 `Entry`)。正文行数在这里就卡住,
-/// 于是即使调用方([`parse`])拿到的文本已经绕过 [`import_from_path`] 的体积检查,
-/// 也不会被一个几百万行的 CSV 拖垮。表头不计入上限。
+/// 那是导入链路上最占内存的一步(之后才逐行转成 `Entry`)。这里同时卡住行数、
+/// 单行字段数与总字段数;引号规则也收紧为「只有字段开头的引号才是引号字段」,
+/// 字段中间的字面引号原样保留;未闭合引号直接报格式错误。
 fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>> {
     let mut records: Vec<Vec<String>> = Vec::new();
     let mut record: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut after_quote = false;
+    let mut field_start = true;
     // 已展开的行数,含表头与空行 —— 空行也占预算,理由见下面的注释。
     let mut rows = 0usize;
+    let mut total_fields = 0usize;
     let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
 
     let take_row =
@@ -789,6 +864,19 @@ fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>> {
             Ok(())
         };
 
+    let mut push_field = |record: &mut Vec<String>, field: &mut String| -> Result<()> {
+        total_fields += 1;
+        // 单行字段数 / 全文件字段总数都要设限:否则「合法表头 + 一行几千万个逗号」
+        // 会在「条目数」检查之前就把 Vec<String> 撑到上 GB。
+        if record.len() >= MAX_FIELDS_PER_RECORD || total_fields > MAX_TOTAL_FIELDS {
+            return Err(VaultError::Invalid(
+                "CSV 字段数异常（单行字段过多或字段总数超过上限），文件格式可能有误。".into(),
+            ));
+        }
+        record.push(std::mem::take(field));
+        Ok(())
+    };
+
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
@@ -797,6 +885,7 @@ fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>> {
                     field.push('"');
                 } else {
                     in_quotes = false;
+                    after_quote = true;
                 }
             } else {
                 field.push(c);
@@ -804,89 +893,629 @@ fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>> {
             continue;
         }
 
+        if after_quote {
+            match c {
+                ',' => {
+                    push_field(&mut record, &mut field)?;
+                    after_quote = false;
+                    field_start = true;
+                }
+                '\r' | '\n' => {
+                    if c == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    push_field(&mut record, &mut field)?;
+                    take_row(&mut records, &mut record, &mut rows)?;
+                    after_quote = false;
+                    field_start = true;
+                }
+                // 闭合引号后允许空白(某些导出器会在分隔符前留空格)。
+                ' ' | '\t' => {}
+                _ => {
+                    return Err(VaultError::Invalid(
+                        "CSV 格式错误（引号闭合后有多余字符）。".into(),
+                    ));
+                }
+            }
+            continue;
+        }
+
         match c {
-            '"' => in_quotes = true,
-            ',' => record.push(std::mem::take(&mut field)),
+            // 只有字段开头的引号才是「引号字段」的起点;字段中间的引号按字面量保留,
+            // 否则第三方 CSV 里 `He said "hi"` 这类内容会被吃掉引号/吞掉逗号。
+            '"' if field_start => {
+                in_quotes = true;
+                field_start = false;
+            }
+            ',' => {
+                push_field(&mut record, &mut field)?;
+                field_start = true;
+            }
             '\r' | '\n' => {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                record.push(std::mem::take(&mut field));
                 // 空行同样占预算:一个 64 MB 的纯换行文件能撑出六千多万个
                 // Vec<String>,而它们最终一条条目都变不出来。若只统计非空行,
                 // 这档输入会被原样放过去 —— 体积上限挡不住它(csv_row_limit_
                 // counts_blank_lines_too 那条测试正是这个场景)。
+                push_field(&mut record, &mut field)?;
                 take_row(&mut records, &mut record, &mut rows)?;
+                field_start = true;
             }
-            _ => field.push(c),
+            _ => {
+                field.push(c);
+                field_start = false;
+            }
         }
     }
 
-    if !field.is_empty() || !record.is_empty() {
-        record.push(field);
+    if in_quotes {
+        return Err(VaultError::Invalid(
+            "CSV 格式错误（引号未闭合，文件可能被截断）。".into(),
+        ));
+    }
+    if !field.is_empty() || !record.is_empty() || after_quote || !field_start {
+        push_field(&mut record, &mut field)?;
         take_row(&mut records, &mut record, &mut rows)?;
     }
     Ok(records)
 }
 
-fn parse_json(text: &str) -> Result<Vec<Entry>> {
-    let value: Value = serde_json::from_str(text)?;
+/// 顶层 JSON 信封的流式解析结果。
+struct JsonImport {
+    data: ImportData,
+    saw_entries: bool,
+}
 
-    let items: &Vec<Value> = match &value {
-        Value::Array(items) => items,
-        Value::Object(map) => match map.get("entries") {
-            Some(Value::Array(items)) => items,
-            _ => {
-                return Err(VaultError::Invalid(
-                    "JSON 里找不到 entries 数组（可先导出为 CSV）。".into(),
-                ));
-            }
-        },
-        _ => {
-            return Err(VaultError::Invalid(
-                "JSON 顶层不是对象也不是数组。".into(),
-            ));
-        }
-    };
+impl<'de> Deserialize<'de> for JsonImport {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonImportVisitor)
+    }
+}
 
-    let mut out = Vec::new();
-    for item in items {
-        let Value::Object(map) = item else { continue };
-        let entry = entry_from_object(map);
-        if is_blank_entry(&entry) {
-            continue;
-        }
-        if out.len() == MAX_IMPORT_ENTRIES {
-            return Err(too_many_entries(out.len() + 1));
-        }
-        out.push(entry);
+struct JsonImportVisitor;
+
+impl<'de> Visitor<'de> for JsonImportVisitor {
+    type Value = JsonImport;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON 对象或数组")
     }
 
-    if out.is_empty() {
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut data = ImportData::default();
+        let mut seen = 0usize;
+        collect_entries(&mut seq, &mut seen, &mut data.entries)?;
+        Ok(JsonImport {
+            data,
+            saw_entries: true,
+        })
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut data = ImportData::default();
+        let mut saw_entries = false;
+        let mut seen = 0usize;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "entries" => {
+                    saw_entries = true;
+                    map.next_value_seed(EntriesSeed {
+                        seen: &mut seen,
+                        out: &mut data.entries,
+                    })?;
+                }
+                "categories" => {
+                    map.next_value_seed(TaxonomySeed {
+                        out: &mut data.categories,
+                    })?;
+                }
+                "tags" => {
+                    map.next_value_seed(TaxonomySeed {
+                        out: &mut data.tags,
+                    })?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(JsonImport {
+            data,
+            saw_entries,
+        })
+    }
+}
+
+struct EntriesSeed<'a> {
+    seen: &'a mut usize,
+    out: &'a mut Vec<Entry>,
+}
+
+impl<'de> DeserializeSeed<'de> for EntriesSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(EntriesVisitor {
+            seen: self.seen,
+            out: self.out,
+        })
+    }
+}
+
+struct EntriesVisitor<'a> {
+    seen: &'a mut usize,
+    out: &'a mut Vec<Entry>,
+}
+
+impl<'de> Visitor<'de> for EntriesVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("条目数组")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        collect_entries(&mut seq, self.seen, self.out)
+    }
+}
+
+fn collect_entries<'de, A>(
+    seq: &mut A,
+    seen: &mut usize,
+    out: &mut Vec<Entry>,
+) -> std::result::Result<(), A::Error>
+where
+    A: SeqAccess<'de>,
+{
+    while let Some(item) = seq.next_element_seed(EntrySeed)? {
+        *seen += 1;
+        if *seen > MAX_IMPORT_ENTRIES {
+            return Err(de::Error::custom(too_many_entries_message(*seen)));
+        }
+        if let Some(entry) = item
+            && !is_blank_entry(&entry)
+        {
+            out.push(entry);
+        }
+    }
+    Ok(())
+}
+
+struct EntrySeed;
+
+impl<'de> DeserializeSeed<'de> for EntrySeed {
+    type Value = Option<Entry>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Option<Entry>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+struct EntryVisitor;
+
+impl<'de> Visitor<'de> for EntryVisitor {
+    type Value = Option<Entry>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("条目对象")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut entry = Entry::default();
+        while let Some(key) = map.next_key::<String>()? {
+            let Some(field) = field_from_key(&key) else {
+                let _: IgnoredAny = map.next_value()?;
+                continue;
+            };
+            if field == Field::Tags {
+                map.next_value_seed(TagsSeed {
+                    out: &mut entry.tags,
+                })?;
+            } else {
+                let scalar: JsonScalar = map.next_value()?;
+                apply_field(&mut entry, field, FieldValue::from_json(scalar));
+            }
+        }
+        Ok(Some(entry))
+    }
+
+    // 非对象条目(数字/字符串/数组/null 等)按原有行为跳过。
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E>(self, _v: String) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+/// 条目字段里只可能有标量或「被忽略的复杂值」;这里流式读标量,
+/// 遇到数组/对象只把它读完丢弃,不再构造整棵 `Value` 树。
+#[derive(Clone, Debug)]
+enum JsonScalar {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Other,
+}
+
+impl JsonScalar {
+    fn text(&self) -> String {
+        match self {
+            JsonScalar::Str(s) => s.clone(),
+            JsonScalar::Bool(b) => b.to_string(),
+            JsonScalar::Int(n) => n.to_string(),
+            JsonScalar::UInt(n) => n.to_string(),
+            JsonScalar::Float(f) => f.to_string(),
+            JsonScalar::Other => String::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonScalar {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonScalarVisitor)
+    }
+}
+
+struct JsonScalarVisitor;
+
+impl<'de> Visitor<'de> for JsonScalarVisitor {
+    type Value = JsonScalar;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("标量值")
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::Str(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::Str(v))
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::Int(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::UInt(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::Float(v))
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::Other)
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(JsonScalar::Other)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(JsonScalar::Other)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_key::<IgnoredAny>()?.is_some() {
+            let _: IgnoredAny = map.next_value()?;
+        }
+        Ok(JsonScalar::Other)
+    }
+}
+
+struct TagsSeed<'a> {
+    out: &'a mut Vec<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for TagsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(TagsVisitor { out: self.out })
+    }
+}
+
+struct TagsVisitor<'a> {
+    out: &'a mut Vec<String>,
+}
+
+impl<'de> Visitor<'de> for TagsVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("标签值")
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
+        push_tags(self.out, v);
+        Ok(())
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<(), E> {
+        push_tags(self.out, &v);
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<(), E> {
+        push_tags(self.out, if v { "true" } else { "false" });
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<(), E> {
+        push_tags(self.out, &v.to_string());
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<(), E> {
+        push_tags(self.out, &v.to_string());
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<(), E> {
+        push_tags(self.out, &v.to_string());
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut count = 0usize;
+        while let Some(scalar) = seq.next_element::<JsonScalar>()? {
+            count += 1;
+            if count > MAX_TAGS_PER_FIELD {
+                return Err(de::Error::custom("单个条目的标签数量太多。"));
+            }
+            let text = scalar.text();
+            if !text.is_empty() {
+                push_tags(self.out, &text);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_key::<IgnoredAny>()?.is_some() {
+            let _: IgnoredAny = map.next_value()?;
+        }
+        Ok(())
+    }
+}
+
+struct TaxonomySeed<'a> {
+    out: &'a mut Vec<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for TaxonomySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(TaxonomyVisitor { out: self.out })
+    }
+}
+
+struct TaxonomyVisitor<'a> {
+    out: &'a mut Vec<String>,
+}
+
+impl<'de> Visitor<'de> for TaxonomyVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("分类/标签数组")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut count = 0usize;
+        while let Some(scalar) = seq.next_element::<JsonScalar>()? {
+            count += 1;
+            if count > MAX_TAXONOMY_ITEMS {
+                return Err(de::Error::custom("JSON 里的分类或标签数量太多。"));
+            }
+            let text = scalar.text();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                self.out.push(trimmed.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            self.out.push(trimmed.to_string());
+        }
+        Ok(())
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<(), E> {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            self.out.push(trimmed.to_string());
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_key::<IgnoredAny>()?.is_some() {
+            let _: IgnoredAny = map.next_value()?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_json_document(text: &str) -> Result<ImportData> {
+    let parsed: JsonImport = serde_json::from_str(text).map_err(|e| {
+        if e.to_string().contains("条目太多") {
+            VaultError::Invalid(too_many_entries_message(MAX_IMPORT_ENTRIES + 1))
+        } else {
+            VaultError::from(e)
+        }
+    })?;
+
+    if !parsed.saw_entries {
+        return Err(VaultError::Invalid(
+            "JSON 里找不到 entries 数组（可先导出为 CSV）。".into(),
+        ));
+    }
+    if parsed.data.entries.is_empty()
+        && parsed.data.categories.is_empty()
+        && parsed.data.tags.is_empty()
+    {
         return Err(VaultError::Invalid("JSON 里没有可导入的条目。".into()));
     }
-    Ok(out)
-}
-
-/// JSON 值 → [`FieldValue`]:布尔 / 数字 / 数组各有形态,其余按文本处理。
-fn json_field_value(value: &Value) -> FieldValue<'_> {
-    match value {
-        Value::Bool(b) => FieldValue::Bool(*b),
-        Value::Number(n) => FieldValue::Number(n),
-        Value::Array(items) => FieldValue::List(items),
-        other => FieldValue::Text(as_string(other)),
-    }
-}
-
-fn entry_from_object(map: &Map<String, Value>) -> Entry {
-    let mut entry = Entry::default();
-
-    for (key, value) in map {
-        let Some(field) = field_from_key(key) else { continue };
-        apply_field(&mut entry, field, json_field_value(value));
-    }
-
-    entry
+    Ok(parsed.data)
 }
 
 /// 文本形式的真值(CSV 单元格与 JSON 字符串共用)。
@@ -897,13 +1526,10 @@ fn truthy(text: &str) -> bool {
     )
 }
 
-fn as_string(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => String::new(),
-    }
+/// 供单元测试直接取 JSON 条目列表;生产路径走 [`parse_json_document`] 保留分类/标签。
+#[cfg(test)]
+fn parse_json(text: &str) -> Result<Vec<Entry>> {
+    parse_json_document(text).map(|data| data.entries)
 }
 
 /// 去重键:标题 + 用户名(忽略大小写与首尾空白);两者都空时退化为网址。
@@ -1530,6 +2156,82 @@ mod tests {
         assert_eq!(records.len(), 3);
         assert_eq!(records[1][1], "第一行\n第二行");
         assert_eq!(records[2][0], "引号\"内部");
+    }
+
+    /// 字段中间的引号是字面量:第三方 CSV 里的 `He said "hi"` 不能被当成引号字段。
+    #[test]
+    fn csv_mid_field_quotes_are_literal() {
+        let text = "Title,Notes\nA,He said \"hi\", rest\n";
+        let parsed = parse_csv(text).unwrap();
+        assert_eq!(parsed[0].title, "A");
+        assert_eq!(parsed[0].notes, "He said \"hi\"");
+    }
+
+    #[test]
+    fn csv_rejects_unclosed_quote() {
+        let err = parse_csv("Title,Notes\nA,\"第一行\n第二行\n").unwrap_err();
+        assert!(err.to_string().contains("引号未闭合"), "{err}");
+    }
+
+    #[test]
+    fn csv_rejects_extra_chars_after_closing_quote() {
+        let err = parse_csv("Title,Notes\nA,\"x\"y\n").unwrap_err();
+        assert!(err.to_string().contains("引号闭合后"), "{err}");
+    }
+
+    /// 单行海量逗号必须在展开阶段就被拒绝,不能等 record 涨到上 GB。
+    #[test]
+    fn csv_single_line_field_flood_is_rejected() {
+        let text = format!("Title,Username\n{}", ",".repeat(MAX_FIELDS_PER_RECORD + 4));
+        let err = parse_csv_records(&text).unwrap_err();
+        assert!(err.to_string().contains("字段"), "{err}");
+    }
+
+    /// 总字段数也要有预算:哪怕每行字段数不多、总行数也没超,海量字段加起来照样能撑爆内存。
+    #[test]
+    fn csv_total_field_budget_is_enforced() {
+        let mut header = (1..=25).map(|i| format!("h{i}")).collect::<Vec<_>>().join(",");
+        header.push('\n');
+        let row = format!("{}\n", ",".repeat(24));
+        let mut text = header;
+        for _ in 0..80_001 {
+            text.push_str(&row);
+        }
+        let err = parse_csv_records(&text).unwrap_err();
+        assert!(err.to_string().contains("字段"), "{err}");
+    }
+
+    /// 顶层分类/标签必须随解析结果一起返回,否则导入侧无法恢复未被条目引用的它们。
+    #[test]
+    fn parse_json_keeps_top_level_taxonomy() {
+        let mut document = sample_document();
+        document.categories.push("闲置分类".into());
+        document.tags.push("闲置标签".into());
+        let text = export_json(&document, ExportOptions::default()).unwrap();
+
+        let data = parse_json_document(&text).unwrap();
+        assert_eq!(data.entries.len(), 2);
+        assert!(data.categories.contains(&"闲置分类".to_string()));
+        assert!(data.tags.contains(&"闲置标签".to_string()));
+    }
+
+    /// 海量空对象也要计入原始条目预算并提前拒绝(流式解析下不会先建整棵 Value 树)。
+    #[test]
+    fn json_raw_item_limit_counts_blank_objects_too() {
+        let items = vec!["{}"; MAX_IMPORT_ENTRIES + 1].join(",");
+        let text = format!("[{items}]");
+        let err = parse(&text, Some(Format::Json)).unwrap_err();
+        assert!(err.to_string().contains("条目太多"), "{err}");
+    }
+
+    /// 单个条目里的复杂未知字段(巨大数组)会被流式忽略,不构造 Value 树也不报错。
+    #[test]
+    fn json_streams_past_large_unknown_values() {
+        let zeros = "0,".repeat(2000);
+        let text = format!(r#"[{{"title":"T","huge":[{}0]}}]"#, zeros);
+        let data = parse(&text, Some(Format::Json)).unwrap();
+        assert_eq!(data.entries.len(), 1);
+        assert_eq!(data.entries[0].title, "T");
     }
 
     #[test]

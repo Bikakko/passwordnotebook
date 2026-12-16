@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, KEY_LEN};
 use crate::error::{Result, VaultError};
-use crate::export_import::{DuplicateStrategy, ImportOutcome, dedupe_key, is_blank_entry};
+use crate::export_import::{DuplicateStrategy, ImportData, ImportOutcome, dedupe_key, is_blank_entry};
 use crate::header::VaultHeader;
 use crate::model::{now_secs, Document, Entry};
 use crate::recovery;
@@ -562,7 +562,10 @@ impl VaultService {
     pub fn backup_file(&self) -> Result<PathBuf> {
         let path = self.path.clone().ok_or(VaultError::Locked)?;
         let backup = path.with_extension(format!("{}.bak", crate::paths::VAULT_EXTENSION));
-        std::fs::copy(&path, &backup)?;
+        // 先写临时文件、刷盘、再原子改名替换:直接 fs::copy 会先截断旧的 .bak,
+        // 中途失败就把上一份可用备份也毁了。
+        let data = std::fs::read(&path)?;
+        crate::vaultfile::write_atomic_bytes(&backup, &data)?;
         Ok(backup)
     }
 
@@ -582,9 +585,14 @@ impl VaultService {
     /// 用户照着回滚,又会被下一次 `save()` 用内存态整份覆盖掉。
     pub fn import_entries(
         &mut self,
-        incoming: Vec<Entry>,
+        incoming: impl Into<ImportData>,
         strategy: DuplicateStrategy,
     ) -> Result<ImportOutcome> {
+        let ImportData {
+            entries: incoming_entries,
+            categories,
+            tags,
+        } = incoming.into();
         let mut draft = self.document.as_ref().ok_or(VaultError::Locked)?.clone();
         let mut outcome = ImportOutcome::default();
         let now = now_secs();
@@ -605,7 +613,7 @@ impl VaultService {
                 }
             }
 
-            for mut entry in incoming {
+            for mut entry in incoming_entries {
                 if is_blank_entry(&entry) {
                     continue;
                 }
@@ -671,6 +679,15 @@ impl VaultService {
                 for tag in &tags {
                     ensure_name(&mut document.tags, tag, true);
                 }
+            }
+
+            // JSON 备份顶层可能带有未被活跃条目引用的分类/标签(先建后用,或只被
+            // 回收站条目使用);它们也要合并,否则完整备份恢复后会丢。
+            for category in &categories {
+                outcome.taxonomy_changed |= ensure_name(&mut document.categories, category, false);
+            }
+            for tag in &tags {
+                outcome.taxonomy_changed |= ensure_name(&mut document.tags, tag, true);
             }
         }
 
@@ -919,10 +936,10 @@ fn rename_in_list(names: &mut [String], old: &str, new: &str) {
 ///
 /// `case_insensitive` 由调用方给出:分类区分大小写、标签忽略大小写 ——
 /// 两者口径不一致是既有行为(与各自 `add_*` 的判定也未必相同),原样保留。
-fn ensure_name(list: &mut Vec<String>, name: &str, case_insensitive: bool) {
+fn ensure_name(list: &mut Vec<String>, name: &str, case_insensitive: bool) -> bool {
     let name = name.trim();
     if name.is_empty() {
-        return;
+        return false;
     }
     let exists = if case_insensitive {
         list.iter().any(|n| n.eq_ignore_ascii_case(name))
@@ -931,6 +948,9 @@ fn ensure_name(list: &mut Vec<String>, name: &str, case_insensitive: bool) {
     };
     if !exists {
         list.push(name.to_string());
+        true
+    } else {
+        false
     }
 }
 

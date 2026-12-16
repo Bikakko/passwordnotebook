@@ -127,7 +127,8 @@ fn csv_export_then_import_restores_fields() {
         ImportOutcome {
             added: 2,
             updated: 0,
-            skipped: 0
+            skipped: 0,
+            taxonomy_changed: false
         }
     );
 
@@ -645,6 +646,114 @@ fn backup_file_copies_the_vault_and_stays_openable() {
     restored.open(&backup, PASSWORD).unwrap();
     assert_eq!(restored.entry_count(), 1);
     assert_eq!(restored.active_entries().next().unwrap().title, "备份前");
+}
+
+/// 备份失败不能毁掉上一份可用备份,也不能留下临时文件;成功后原子替换成当前库。
+#[test]
+fn backup_file_failure_preserves_the_previous_backup() {
+    let tmp = TempDir::new("backup-atomic");
+    let mut vault = tmp.vault_with("vault.pkk");
+    vault.add_entry(plain_entry("旧备份内容", "u", "pw")).unwrap();
+
+    let backup = vault.backup_file().unwrap();
+    let previous_bytes = std::fs::read(&backup).unwrap();
+
+    // 让下一次备份写临时文件时失败:在 data.pkk.bak.tmp 位置放一个同名目录。
+    let tmp_path = backup.with_file_name("vault.pkk.bak.tmp");
+    std::fs::create_dir(&tmp_path).unwrap();
+    assert!(vault.backup_file().is_err(), "临时文件创建失败时备份应报错");
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        previous_bytes,
+        "失败的备份不能改动旧的 .bak"
+    );
+    std::fs::remove_dir(&tmp_path).unwrap();
+
+    // 当前库已新增条目;再次备份应原子替换成最新内容。
+    vault.add_entry(plain_entry("新内容", "u2", "pw2")).unwrap();
+    let backup = vault.backup_file().unwrap();
+    assert!(!tmp_path.exists(), "成功后不应残留临时文件");
+    let latest_bytes = std::fs::read(vault.path().unwrap()).unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), latest_bytes);
+
+    let mut restored = VaultService::new();
+    restored.open(&backup, PASSWORD).unwrap();
+    assert_eq!(restored.entry_count(), 2);
+}
+
+/// JSON 备份里顶层「先建后用」的分类/标签也要随导入恢复,并落盘持久化。
+#[test]
+fn json_backup_restores_unused_categories_and_tags() {
+    let tmp = TempDir::new("taxonomy-backup");
+    let mut source = tmp.vault_with("source.pkk");
+    source.add_entry(plain_entry("条目", "u", "pw")).unwrap();
+    source.add_category("闲置分类").unwrap();
+    source.add_tag("闲置标签").unwrap();
+
+    let file = tmp.join("backup.json");
+    export_import::export_to_path(
+        source.document().unwrap(),
+        &file,
+        Format::Json,
+        ExportOptions::default(),
+    )
+    .unwrap();
+
+    let mut target = tmp.vault_with("target.pkk");
+    let data = export_import::import_from_path(&file).unwrap();
+    let outcome = target
+        .import_entries(data, DuplicateStrategy::Append)
+        .unwrap();
+    assert!(outcome.taxonomy_changed);
+
+    assert!(target.known_categories().contains(&"闲置分类".to_string()));
+    assert!(target.known_tags().contains(&"闲置标签".to_string()));
+
+    // 重新打开验证已写进文件。
+    let mut reopened = VaultService::new();
+    reopened.open(target.path().unwrap(), PASSWORD).unwrap();
+    assert!(reopened.known_categories().contains(&"闲置分类".to_string()));
+    assert!(reopened.known_tags().contains(&"闲置标签".to_string()));
+
+    // 再次导入同一份备份:分类/标签已存在,不应再被标记为有改动。
+    let data = export_import::import_from_path(&file).unwrap();
+    let again = reopened
+        .import_entries(data, DuplicateStrategy::Skip)
+        .unwrap();
+    assert!(!again.changed(), "重复导入不应触发无意义的落盘");
+}
+
+/// 只有顶层分类/标签、没有任何活跃条目的 JSON 备份也应可导入。
+#[test]
+fn json_backup_with_only_taxonomy_is_importable() {
+    let tmp = TempDir::new("taxonomy-only");
+    let mut source = tmp.vault_with("source.pkk");
+    source.add_category("个人").unwrap();
+    source.add_tag("待用").unwrap();
+
+    let file = tmp.join("backup.json");
+    export_import::export_to_path(
+        source.document().unwrap(),
+        &file,
+        Format::Json,
+        ExportOptions::default(),
+    )
+    .unwrap();
+
+    let mut target = tmp.vault_with("target.pkk");
+    let data = export_import::import_from_path(&file).unwrap();
+    assert!(data.entries.is_empty());
+    let outcome = target
+        .import_entries(data, DuplicateStrategy::Append)
+        .unwrap();
+    assert!(outcome.taxonomy_changed);
+    assert!(target.known_categories().contains(&"个人".to_string()));
+    assert!(target.known_tags().contains(&"待用".to_string()));
+
+    let mut reopened = VaultService::new();
+    reopened.open(target.path().unwrap(), PASSWORD).unwrap();
+    assert!(reopened.known_categories().contains(&"个人".to_string()));
+    assert!(reopened.known_tags().contains(&"待用".to_string()));
 }
 
 #[test]
