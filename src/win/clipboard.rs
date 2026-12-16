@@ -166,6 +166,46 @@ pub fn clear() {
     }
 }
 
+/// 到期清空的结果:调用方据此决定停止计时还是下一拍重试。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearOutcome {
+    /// 内容与目标文本一致,并已在同一次会话内清空。
+    Cleared,
+    /// 剪贴板可读,但内容已不是目标文本(或没有文本格式):不必再等。
+    Mismatch,
+    /// 剪贴板正被其他程序占用,此刻读不到/清不掉:稍后重试。
+    Unavailable,
+}
+
+/// 在**已打开**的剪贴板会话里读 UTF-16 文本。
+fn read_text_open() -> Option<Zeroizing<String>> {
+    unsafe {
+        let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+        let memory = HGLOBAL(handle.0);
+
+        // 这块内存是别的进程放上来的,长度由它说了算 —— 必须先按
+        // 系统报告的真实大小设界,只靠"扫到 0 为止"会越过分配往外读。
+        let bytes = GlobalSize(memory);
+        if bytes < 2 {
+            return None;
+        }
+        let cap = (bytes / 2).min(MAX_TEXT_UNITS);
+
+        let ptr = GlobalLock(memory) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+
+        let mut len = 0usize;
+        while len < cap && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = Zeroizing::new(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
+        let _ = GlobalUnlock(memory);
+        Some(text)
+    }
+}
+
 /// 读取剪贴板的文本。返回值用 `Zeroizing` 包住 —— 内容常常就是刚复制的密码,
 /// 比对完不该在堆上留副本。
 pub fn get_text() -> Option<Zeroizing<String>> {
@@ -173,34 +213,32 @@ pub fn get_text() -> Option<Zeroizing<String>> {
         if OpenClipboard(Some(HWND::default())).is_err() {
             return None;
         }
-
-        let result = (|| -> Option<Zeroizing<String>> {
-            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
-            let memory = HGLOBAL(handle.0);
-
-            // 这块内存是别的进程放上来的,长度由它说了算 —— 必须先按
-            // 系统报告的真实大小设界,只靠"扫到 0 为止"会越过分配往外读。
-            let bytes = GlobalSize(memory);
-            if bytes < 2 {
-                return None;
-            }
-            let cap = (bytes / 2).min(MAX_TEXT_UNITS);
-
-            let ptr = GlobalLock(memory) as *const u16;
-            if ptr.is_null() {
-                return None;
-            }
-
-            let mut len = 0usize;
-            while len < cap && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let text = Zeroizing::new(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
-            let _ = GlobalUnlock(memory);
-            Some(text)
-        })();
-
+        let result = read_text_open();
         let _ = CloseClipboard();
         result
+    }
+}
+
+/// 在**同一次** `OpenClipboard` 会话里完成「比对 + 清空」。
+///
+/// 拆成两次会话会有竞态:比对通过后、清空前若有新内容写进来,`clear()` 会
+/// 把用户刚复制的东西误清掉。
+pub fn clear_if_equals(expected: &str) -> ClearOutcome {
+    unsafe {
+        if OpenClipboard(Some(HWND::default())).is_err() {
+            return ClearOutcome::Unavailable;
+        }
+        let outcome = match read_text_open() {
+            Some(text) if text.as_str() == expected => {
+                if EmptyClipboard().is_ok() {
+                    ClearOutcome::Cleared
+                } else {
+                    ClearOutcome::Unavailable
+                }
+            }
+            _ => ClearOutcome::Mismatch,
+        };
+        let _ = CloseClipboard();
+        outcome
     }
 }

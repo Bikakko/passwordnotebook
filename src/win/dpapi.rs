@@ -41,7 +41,22 @@ fn entropy() -> Vec<u8> {
     b"PasswordNotebook.QuickUnlock.v1".to_vec()
 }
 
+/// 自检等隔离运行时的缓存路径覆盖(平时为 `None`,走真实的 `%LOCALAPPDATA%`)。
+static CACHE_PATH_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 临时把免密缓存指到别处(自检用);传 `None` 恢复真实路径。
+pub fn set_cache_path_override(path: Option<PathBuf>) {
+    if let Ok(mut slot) = CACHE_PATH_OVERRIDE.lock() {
+        *slot = path;
+    }
+}
+
 pub fn cache_path() -> Option<PathBuf> {
+    if let Ok(slot) = CACHE_PATH_OVERRIDE.lock()
+        && let Some(path) = slot.as_ref()
+    {
+        return Some(path.clone());
+    }
     let base = std::env::var("LOCALAPPDATA").ok()?;
     Some(PathBuf::from(base).join("PasswordNotebook").join("quickunlock.dat"))
 }

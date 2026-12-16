@@ -1,6 +1,7 @@
 //! 主窗口:锁定 / 创建 / 已解锁 / 回收站 四种形态共用同一个顶层窗口。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -16,6 +17,7 @@ use crate::vault::VaultService;
 use crate::vaultfile::VaultFile;
 
 use super::app::{self, Mode};
+use super::clipboard::ClearOutcome;
 use super::sys::*;
 use super::timefmt;
 use super::tokens::*;
@@ -134,6 +136,16 @@ const TIMER_HELLO: usize = 4;
 const TIMER_HELLO_PROBE: usize = 5;
 const TIMER_IDLE_PERIOD: u32 = 5000;
 
+/// `OpenClipboard` 被占用时,到期清空最多再重试这么多拍(每秒一拍)。
+const MAX_CLIPBOARD_CLEAR_RETRIES: u32 = 30;
+
+/// 自检用的临时窗口:关闭时不保存窗口位置/大小,避免覆盖用户真实的 WindowPlacement。
+static EPHEMERAL_WINDOW: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_ephemeral_window(ephemeral: bool) {
+    EPHEMERAL_WINDOW.store(ephemeral, Ordering::Relaxed);
+}
+
 const ALL_CATEGORIES: &str = "全部";
 const ALL_TAGS: &str = "全部标签";
 const FAV_ONLY_LABEL: &str = "只看收藏";
@@ -231,6 +243,8 @@ pub struct MainUi {
     /// 剪贴板自动清空:到期时间与期望内容。
     /// 内容可能是密码,用 `Zeroizing` 让它到期后自动抹掉。
     clipboard_deadline: Option<(Instant, Zeroizing<String>)>,
+    /// 剪贴板被占用导致到期清空失败的重试计数(到上限就停止定时器)。
+    clipboard_retries: u32,
     /// 设备是否支持 Windows Hello(启动时探测一次)。
     hello_available: bool,
     /// 正在等待指纹验证的数据密钥(验证通过后才用它解锁)。
@@ -304,6 +318,7 @@ impl MainUi {
             bin_row_cells: Vec::new(),
             disp_buffer: Vec::new(),
             clipboard_deadline: None,
+            clipboard_retries: 0,
             hello_available: false,
             pending_hello_dek: None,
         }
@@ -1311,7 +1326,15 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_GOTO_CREATE_BTN if code == BN_CLICKED => {
-            app::state().mode = Mode::Create;
+            {
+                let state = app::state();
+                // 只有尚未解锁的形态才允许切到创建页;已解锁时绝不能把界面切走。
+                if state.vault.is_unlocked() || !matches!(state.mode, Mode::Unlock | Mode::Create)
+                {
+                    return;
+                }
+                state.mode = Mode::Create;
+            }
             apply_mode(hwnd);
             ui::set_focus(st(hwnd).create_pw);
         }
@@ -2152,26 +2175,41 @@ pub fn on_timer(hwnd: HWND, id: usize) {
 
             // 先看是否到期。没到期就直接走人 —— 原来这里每一拍都 clone 一次存着的
             // 期望内容(多半就是密码),纯属白白多造一份明文副本。
-            let matched = match &s.clipboard_deadline {
+            let due = match &s.clipboard_deadline {
                 None => {
                     ui::kill_timer(hwnd, TIMER_CLIPBOARD);
                     return;
                 }
-                Some((deadline, expected)) => {
-                    if Instant::now() < *deadline {
-                        return;
-                    }
-                    // 到期了才比对,而且直接借用,不再 clone。
-                    clipboard::get_text().is_some_and(|t| t.as_str() == expected.as_str())
-                }
+                Some((deadline, _)) => Instant::now() >= *deadline,
             };
-
-            if matched {
-                clipboard::clear();
+            if !due {
+                return;
             }
-            s.clipboard_deadline = None;
-            ui::kill_timer(hwnd, TIMER_CLIPBOARD);
-            update_status(hwnd);
+
+            // 到期了才比对;比对与清空在同一次 OpenClipboard 会话里完成。
+            let outcome = match &s.clipboard_deadline {
+                Some((_, expected)) => clipboard::clear_if_equals(expected.as_str()),
+                None => return,
+            };
+            match outcome {
+                ClearOutcome::Cleared | ClearOutcome::Mismatch => {
+                    s.clipboard_deadline = None;
+                    s.clipboard_retries = 0;
+                    ui::kill_timer(hwnd, TIMER_CLIPBOARD);
+                    update_status(hwnd);
+                }
+                ClearOutcome::Unavailable => {
+                    // 别的程序 (剪贴板管理器/远程桌面等) 正占着剪贴板:下一拍再试。
+                    // 重试带上限,避免定时器无限空转。
+                    s.clipboard_retries = s.clipboard_retries.saturating_add(1);
+                    if s.clipboard_retries >= MAX_CLIPBOARD_CLEAR_RETRIES {
+                        s.clipboard_deadline = None;
+                        s.clipboard_retries = 0;
+                        ui::kill_timer(hwnd, TIMER_CLIPBOARD);
+                        update_status(hwnd);
+                    }
+                }
+            }
         }
         TIMER_HELLO => {
             if let Some(verified) = hello::poll() {
@@ -2740,12 +2778,14 @@ pub(crate) fn copy_text(main: HWND, text: Zeroizing<String>, what: &str, sensiti
         if sensitive {
             // 设置里关掉了自动清空:把上一笔还没到期的清空一并取消。
             st(main).clipboard_deadline = None;
+            st(main).clipboard_retries = 0;
         }
         return format!("已复制{what}");
     }
 
     st(main).clipboard_deadline =
         Some((Instant::now() + Duration::from_secs(seconds as u64), text));
+    st(main).clipboard_retries = 0;
     ui::set_timer(main, TIMER_CLIPBOARD, 1000);
     format!("已复制{what}，{seconds} 秒后清空剪贴板")
 }
@@ -2863,7 +2903,10 @@ pub fn confirm_exit(hwnd: HWND) -> bool {
         return false;
     }
     // 关闭前把窗口位置/尺寸/最大化状态存进注册表,下次打开直接还原。
-    if let Some(placement) = super::window_state::capture(hwnd) {
+    // 自检用的临时窗口不写:否则会用自检几何覆盖用户上次的真实窗口位置。
+    if !EPHEMERAL_WINDOW.load(Ordering::Relaxed)
+        && let Some(placement) = super::window_state::capture(hwnd)
+    {
         super::window_state::save(&placement);
     }
     true
@@ -2876,11 +2919,20 @@ pub fn on_destroy(hwnd: HWND) {
     // 退出前把没到期的自动清空补上:进程一走 TIMER_CLIPBOARD 就没了,
     // 密码会一直留在剪贴板里。只在内容仍是我们放进的那份时才清,
     // 免得误清用户后来自己复制的东西。
+    // 退出时刻若剪贴板正被别的程序占用,短暂重试几次(进程马上退出,不能等太久)。
     let expected = st(hwnd).clipboard_deadline.take().map(|(_, text)| text);
-    if let Some(expected) = expected
-        && clipboard::get_text().is_some_and(|t| t.as_str() == expected.as_str())
-    {
-        clipboard::clear();
+    st(hwnd).clipboard_retries = 0;
+    if let Some(expected) = expected {
+        const EXIT_RETRIES: u32 = 10;
+        for attempt in 0..EXIT_RETRIES {
+            match clipboard::clear_if_equals(expected.as_str()) {
+                ClearOutcome::Cleared | ClearOutcome::Mismatch => break,
+                ClearOutcome::Unavailable if attempt + 1 < EXIT_RETRIES => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                ClearOutcome::Unavailable => {}
+            }
+        }
     }
     ui::delete_brush(st(hwnd).grid_brush);
     ui::delete_brush(st(hwnd).header_brush);

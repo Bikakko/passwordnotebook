@@ -67,9 +67,33 @@ pub fn requested() -> bool {
     std::env::args().any(|a| a == "--selftest")
 }
 
+/// 已有主程序在运行时拒绝自检:自检会改写剪贴板、临时操作免密缓存,
+/// 并且用 `FindWindowW` 寻找主窗口;与真实实例重叠会干扰用户正在用的窗口。
+pub fn refused_running_instance() -> i32 {
+    let console = super::prepare_console();
+    println!("=== Password Notebook 自检 ===");
+    println!("  FAIL  已有 PasswordNotebook 主程序正在运行。");
+    println!("        自检会临时改写剪贴板与免密缓存测试环境;为避免干扰正在使用的窗口,");
+    println!("        请先关闭主程序再运行 `pnb.exe --selftest`。");
+    let _ = write_report();
+    if console != super::ConsoleState::Ready {
+        super::ui::info(
+            windows::Win32::Foundation::HWND::default(),
+            "已有 PasswordNotebook 主程序正在运行。\n\n请先关闭主程序再运行自检。",
+            "PasswordNotebook 自检",
+        );
+    }
+    1
+}
+
 pub fn run() -> i32 {
     // GUI 子系统下没有控制台,先把输出接回终端,后续 println! 才有地方去。
     let console = super::prepare_console();
+
+    // 免密缓存改到自检临时目录:自检里的 DPAPI 读写/清空绝不能碰用户真实缓存。
+    if let Some(dir) = scratch_dir() {
+        super::dpapi::set_cache_path_override(Some(dir.join("quickunlock.dat")));
+    }
 
     println!("=== Password Notebook 自检 ===");
     println!("(完整报告同时写入程序目录下的 {REPORT_FILE})");
@@ -181,9 +205,10 @@ pub fn run() -> i32 {
             use std::sync::atomic::Ordering;
             use windows::core::PCWSTR;
             use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::System::Threading::GetCurrentProcessId;
             use windows::Win32::UI::WindowsAndMessaging::{
-                FindWindowW, GetDlgItem, IsWindowVisible, PostMessageW, ShowWindow, SW_SHOW,
-                WM_COMMAND,
+                FindWindowW, GetDlgItem, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+                ShowWindow, SW_SHOW, WM_COMMAND,
             };
 
             for _ in 0..40 {
@@ -192,6 +217,12 @@ pub fn run() -> i32 {
                 let Ok(main) = (unsafe { FindWindowW(class.pcwstr(), PCWSTR::null()) }) else {
                     continue;
                 };
+                // 只操作本进程的窗口:绝不能对另一个真实实例的窗口发消息。
+                let mut owner_pid = 0u32;
+                unsafe { GetWindowThreadProcessId(main, Some(&mut owner_pid as *mut u32)) };
+                if owner_pid != unsafe { GetCurrentProcessId() } {
+                    continue;
+                }
                 let Ok(hello) =
                     (unsafe { GetDlgItem(Some(main), super::main_ui::ID_HELLO_BTN as i32) })
                 else {
@@ -702,6 +733,11 @@ fn core_checks() -> usize {
         );
     }
 
+    check!(
+        "免密缓存指向自检临时目录(不碰用户真实缓存)",
+        super::dpapi::cache_path().is_some_and(|p| p.starts_with(&dir))
+    );
+
     // DPAPI 本机免密缓存。目录取不到或不可写时整块跳过:那种失败与代码无关,
     // 报成 FAIL 只会把真正的问题淹掉(第一次真机自检就吃过这个亏)。
     if dpapi_dir_usable() {
@@ -755,7 +791,8 @@ fn core_checks() -> usize {
         }
     }
 
-    // 剪贴板
+    // 剪贴板:先留住用户原来的文本,自检结束后恢复;若原来没有文本,至少清掉探针内容。
+    let original_clipboard = super::clipboard::get_text();
     if super::clipboard::set_text("pnb-clipboard-probe") {
         check!(
             "剪贴板读写",
@@ -815,6 +852,7 @@ fn core_checks() -> usize {
             }
         }
     }
+    restore_clipboard(original_clipboard.as_ref().map(|s| s.as_str()));
 
     // 回归:模态对话框(嵌套消息循环)打开期间必须能被感知到 ——
     // 空闲自动锁定据此让路,否则编辑到一半被锁、保存必然失败、输入白填。
@@ -886,8 +924,28 @@ fn core_checks() -> usize {
 
     check!("系统空闲时间可读取", super::idle::idle_seconds().is_some_and(|s| s < 86_400));
 
+    super::dpapi::set_cache_path_override(None);
     let _ = std::fs::remove_dir_all(&dir);
     failures
+}
+
+/// 恢复自检开始前的剪贴板文本(只在当前内容确实是我们写入的探针时才动,
+/// 免得覆盖用户在自检期间新复制的内容)。
+fn restore_clipboard(original: Option<&str>) {
+    let ours = super::clipboard::get_text().is_some_and(|text| {
+        let s = text.as_str();
+        s == "pnb-clipboard-probe"
+            || (s.chars().count() <= 32 && s.chars().all(|ch| ch == '\u{4141}'))
+    });
+    if !ours {
+        return;
+    }
+    match original {
+        Some(text) => {
+            let _ = super::clipboard::set_text(text);
+        }
+        None => super::clipboard::clear(),
+    }
 }
 
 

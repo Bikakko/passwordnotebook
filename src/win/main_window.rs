@@ -26,6 +26,8 @@ pub fn run_main_inner(auto_close_ms: Option<u32>) -> i32 {
     // 类可能已经注册过(自检会跑两次窗口),注册失败不必中断。
     let _ = ui::register_class(CLASS_NAME, wnd_proc);
 
+    // 自检窗口是临时的:关闭时不要保存窗口位置/大小,覆盖用户上次的真实几何。
+    main_ui::set_ephemeral_window(auto_close_ms.is_some());
     setup_state();
 
     // 状态随窗口生命周期存在:窗口销毁后由本函数回收。

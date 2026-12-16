@@ -248,11 +248,10 @@ fn on_quick_changed(hwnd: HWND) {
     let s = st(hwnd);
     let enabled = ui::is_checked(s.quick);
     // 「记住解锁状态」没勾、或设备不支持 Hello 时,验证选项都不可用。
+    // 只置灰、绝不改勾选状态:否则打开设置或取消再勾回「记住解锁状态」时,
+    // 会把库里原本的 require_windows_hello 静默清掉(保存其它设置时一起写回)。
     let available = hello::availability().unwrap_or(false);
     ui::enable(s.hello, enabled && available);
-    if !enabled {
-        ui::set_checked(s.hello, false);
-    }
 }
 
 /// 填充下拉框并按值选中(表里找不到当前值时退回 `fallback` 下标)。
@@ -287,12 +286,18 @@ fn save(hwnd: HWND) {
     };
 
     // 设置加密写回库里(磁盘上不会出现额外的配置文件)。
-    if let Err(e) = app::state().vault.update_settings(updated.clone()) {
+    let result = app::state().vault.update_settings(updated.clone());
+    // update_settings 是「先改内存再落盘」:写盘失败时库内存里已经是新值。
+    // 运行时设置必须跟着同步(只有尚未解锁的 Locked 才会连内存都没改),
+    // 否则本次会话行为、设置窗口显示与内存/之后落盘的值会三头不一致。
+    if !matches!(result, Err(crate::error::VaultError::Locked)) {
+        app::state().settings = updated.clone();
+    }
+    if let Err(e) = result {
         // 写盘失败时设置已改在内存里,只是没进文件 —— 这里也要如实说明。
         ui::set_text(st(hwnd).error, &super::main_ui::save_failure_inline(&e));
         return;
     }
-    app::state().settings = updated.clone();
 
     // 让免密缓存的「是否允许 / 是否要求 Hello」立即生效。
     //

@@ -77,6 +77,11 @@ pub fn run() -> i32 {
     }
 
     if selftest::requested() {
+        // 单实例检查必须在自检之前:主程序开着时跑自检会干扰真实窗口、免密缓存
+        // 与剪贴板。已有实例就明确拒绝,而不是照常跑一套会写真实状态的检查。
+        if already_running() {
+            return selftest::refused_running_instance();
+        }
         return selftest::run();
     }
 
