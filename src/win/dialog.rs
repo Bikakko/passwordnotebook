@@ -9,8 +9,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumChildWindows, GetDlgCtrlID, GetMessageW, GetWindowLongPtrW,
-    IsDialogMessageW, IsWindow, IsWindowVisible, MSG, SendMessageW, TranslateMessage,
-    WINDOW_LONG_PTR_INDEX,
+    IsDialogMessageW, IsWindow, IsWindowVisible, MSG, PostQuitMessage, SendMessageW,
+    TranslateMessage, WINDOW_LONG_PTR_INDEX,
 };
 
 use super::sys::*;
@@ -82,8 +82,13 @@ fn default_enter(hwnd: HWND, msg: &MSG) -> bool {
     }
 
     // 多行编辑框(备注)里回车留给控件自行换行,不触发默认按钮。
+    // 焦点落在按钮/复选框上时,回车应当点击当前控件而不是误触默认按钮。
     let focus = unsafe { GetFocus() };
     if !focus.is_invalid() {
+        if focus != hwnd && ui::is_button(focus) {
+            ui::send_msg(focus, BM_CLICK, 0, 0);
+            return true;
+        }
         let style = unsafe { GetWindowLongPtrW(focus, WINDOW_LONG_PTR_INDEX(GWL_STYLE)) } as u32;
         if style & ES_MULTILINE != 0 && style & ES_WANTRETURN != 0 {
             return false;
@@ -140,6 +145,17 @@ pub fn run_modal_with(hwnd: HWND, mut intercept: impl FnMut(&MSG) -> bool) {
     while unsafe { IsWindow(Some(hwnd)).as_bool() } {
         let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if result.0 <= 0 {
+            // 收到 WM_QUIT 或 GetMessageW 出错时必须先销毁窗口,否则外层
+            // `dialog::open` 紧接着 `Box::from_raw(ptr)` 会让存活窗口持有悬垂指针。
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                ui::destroy_window(hwnd);
+            }
+            // WM_QUIT 要重新投递给外层消息循环,避免被嵌套模态吞掉。
+            if result.0 == 0 {
+                unsafe {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+            }
             break;
         }
         if intercept(&msg) {

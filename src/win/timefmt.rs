@@ -57,6 +57,13 @@ fn to_local_system_time(unix_secs: i64) -> Option<SYSTEMTIME> {
 
 /// 当前本地时间戳,格式 `YYYY-MM-DD HH:MM:SS.mmm +08:00`(日志用)。
 pub fn local_timestamp() -> String {
+    let mut out = String::with_capacity(30);
+    let _ = write_local_timestamp(&mut out);
+    out
+}
+
+/// 零堆分配地写入当前本地时间戳(供异常过滤器写入栈缓冲)。
+pub fn write_local_timestamp(out: &mut impl std::fmt::Write) -> std::fmt::Result {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let elapsed = SystemTime::now()
@@ -65,16 +72,17 @@ pub fn local_timestamp() -> String {
     let unix = elapsed.as_secs() as i64;
     let millis = elapsed.subsec_millis();
     let Some(st) = to_local_system_time(unix) else {
-        return "(未知时间)".to_string();
+        return out.write_str("(未知时间)");
     };
     if st.wYear == 1601 {
-        return "(未知时间)".to_string();
+        return out.write_str("(未知时间)");
     }
 
     let offset = local_utc_offset_minutes();
     let sign = if offset >= 0 { '+' } else { '-' };
     let abs = offset.abs();
-    format!(
+    write!(
+        out,
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {sign}{:02}:{:02}",
         st.wYear,
         st.wMonth,

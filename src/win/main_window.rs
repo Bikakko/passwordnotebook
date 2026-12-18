@@ -215,13 +215,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.font_icon_lg = ui::create_icon_font(state.dpi, 40);
             state.font_icon_sm = ui::create_icon_font(state.dpi, 14);
 
+            // 先把新字体换到所有控件上,再销毁旧字体,避免重绘时选用已释放的 HFONT。
+            main_ui::apply_fonts(hwnd);
+            main_ui::apply_mode(hwnd);
+
             ui::delete_font(old_font);
             ui::delete_font(old_bold);
             ui::delete_font(old_icon_lg);
             ui::delete_font(old_icon_sm);
-
-            main_ui::apply_fonts(hwnd);
-            main_ui::apply_mode(hwnd);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {

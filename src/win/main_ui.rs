@@ -239,7 +239,8 @@ pub struct MainUi {
     /// 回收站列表每行的显示单元格(与 `bin_rows` 同序)。
     bin_row_cells: Vec<[String; 5]>,
     /// `LVN_GETDISPINFO` 的复用缓冲:控件在本条消息返回前复制文本。
-    disp_buffer: Vec<u16>,
+    disp_buffers: [Vec<u16>; 4],
+    disp_next: usize,
     /// 剪贴板自动清空:到期时间与期望内容。
     /// 内容可能是密码,用 `Zeroizing` 让它到期后自动抹掉。
     clipboard_deadline: Option<(Instant, Zeroizing<String>)>,
@@ -316,7 +317,8 @@ impl MainUi {
             row_chips: Vec::new(),
             create_strength_score: None,
             bin_row_cells: Vec::new(),
-            disp_buffer: Vec::new(),
+            disp_buffers: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            disp_next: 0,
             clipboard_deadline: None,
             clipboard_retries: 0,
             hello_available: false,
@@ -486,9 +488,10 @@ fn init_list(list: HWND, columns: &[ListColDef]) {
 /// `WM_CREATE`:创建全部控件。
 pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     unsafe { ui::attach_state::<MainUi>(hwnd, lparam) };
-    let s = st(hwnd);
+    {
+        let s = st(hwnd);
 
-    s.unlock_title = text(hwnd, "解锁密码本", ID_UNLOCK_TITLE);
+        s.unlock_title = text(hwnd, "解锁密码本", ID_UNLOCK_TITLE);
     s.unlock_hint = text(
         hwnd,
         "输入登录密码解锁。",
@@ -601,18 +604,19 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
 
     init_list(s.bin_list, BIN_LIST_COLUMNS);
 
-    // 网格线与列头画刷是固定色的 GDI 对象:建一次用到底。
-    s.grid_brush = ui::create_solid_brush(GRIDLINE);
-    s.header_brush = ui::create_solid_brush(HEADER_BG);
+        // 网格线与列头画刷是固定色的 GDI 对象:建一次用到底。
+        s.grid_brush = ui::create_solid_brush(GRIDLINE);
+        s.header_brush = ui::create_solid_brush(HEADER_BG);
 
-    // 列头套一层子类化:系统主题的列头接近白色,整块自绘成浅灰底。
-    ui::subclass_header(ui::listview_get_header(s.list), header_proc);
-    ui::subclass_header(ui::listview_get_header(s.bin_list), header_proc);
+        // 列头套一层子类化:系统主题的列头接近白色,整块自绘成浅灰底。
+        ui::subclass_header(ui::listview_get_header(s.list), header_proc);
+        ui::subclass_header(ui::listview_get_header(s.bin_list), header_proc);
 
-    ui::combo_add(s.sort_combo, "更新时间");
-    ui::combo_add(s.sort_combo, "标题");
-    ui::combo_add(s.sort_combo, "分类");
-    ui::combo_set_index(s.sort_combo, 0);
+        ui::combo_add(s.sort_combo, "更新时间");
+        ui::combo_add(s.sort_combo, "标题");
+        ui::combo_add(s.sort_combo, "分类");
+        ui::combo_set_index(s.sort_combo, 0);
+    }
 
     // 统一套用界面字体(标题用半粗体)。
     apply_fonts(hwnd);
@@ -620,7 +624,7 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     // 可用性检测要问系统、可能要几百毫秒:放后台跑,先让窗口正常起来;
     // 结果就绪后由 TIMER_HELLO_PROBE 刷新 Hello 按钮的可见性。
     hello::probe_availability();
-    s.hello_available = hello::availability().unwrap_or(false);
+    st(hwnd).hello_available = hello::availability().unwrap_or(false);
 
     ui::set_timer(hwnd, TIMER_IDLE, TIMER_IDLE_PERIOD);
     ui::set_timer(hwnd, TIMER_HELLO_PROBE, 200);
@@ -633,81 +637,131 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
 
 pub fn apply_mode(hwnd: HWND) {
     let mode = app::state().mode;
-    let s = st(hwnd);
 
     let unlock = mode == Mode::Unlock;
     let create = mode == Mode::Create;
     let main = mode == Mode::Unlocked;
     let bin = mode == Mode::Bin;
 
-    for c in [
-        s.unlock_title, s.unlock_hint, s.unlock_path_label, s.unlock_path, s.unlock_pw_label,
-        s.unlock_pw, s.unlock_show, s.unlock_btn, s.forgot_btn, s.unlock_error,
-    ] {
+    // 先拷出句柄与状态布尔,避免跨 `set_visible`/`set_text`/`layout` 等会同步派发消息
+    // 或再次调用 `st(hwnd)` 的操作长期持有 `&mut MainUi`。
+    let (
+        unlock_ctls,
+        goto_create_btn,
+        create_ctls,
+        main_ctls,
+        search_icon,
+        bin_ctls,
+        empty_hint,
+        empty_icon,
+        rows_empty,
+        bin_empty_hint,
+        bin_empty_icon,
+        bin_rows_empty,
+        hello_btn,
+        hello_available,
+        unlock_path,
+        create_path,
+        unlock_pw,
+        create_pw,
+        list,
+        bin_list,
+    ) = {
+        let s = st(hwnd);
+        (
+            [
+                s.unlock_title, s.unlock_hint, s.unlock_path_label, s.unlock_path,
+                s.unlock_pw_label, s.unlock_pw, s.unlock_show, s.unlock_btn, s.forgot_btn,
+                s.unlock_error,
+            ],
+            s.goto_create_btn,
+            [
+                s.create_title, s.create_hint, s.create_path_label, s.create_path,
+                s.create_pw_label, s.create_pw, s.create_show, s.create_pw2_label, s.create_pw2,
+                s.create_strength, s.create_btn, s.create_error,
+            ],
+            [
+                s.new_btn, s.gen_btn, s.bin_btn, s.taxonomy_btn, s.transfer_btn, s.settings_btn,
+                s.lock_btn, s.search, s.cat_tabs, s.fav_only_btn, s.tag_label, s.tag_list, s.list,
+                s.sort_combo, s.status,
+            ],
+            s.search_icon,
+            [
+                s.bin_title, s.bin_list, s.bin_restore_btn, s.bin_purge_btn, s.bin_empty_btn,
+                s.bin_back_btn,
+            ],
+            s.empty_hint,
+            s.empty_icon,
+            s.rows.is_empty(),
+            s.bin_empty_hint,
+            s.bin_empty_icon,
+            s.bin_rows.is_empty(),
+            s.hello_btn,
+            s.hello_available,
+            s.unlock_path,
+            s.create_path,
+            s.unlock_pw,
+            s.create_pw,
+            s.list,
+            s.bin_list,
+        )
+    };
+
+    for c in unlock_ctls {
         ui::set_visible(c, unlock);
     }
 
     // 「创建新密码本」只在数据库文件确实不在时才有意义。文件在时点进去、把表单
     // 填完也会被 create_vault 以「数据库已存在」挡回来,是条死路。
-    ui::set_visible(s.goto_create_btn, unlock && !crate::paths::vault_exists());
-    for c in [
-        s.create_title, s.create_hint, s.create_path_label, s.create_path, s.create_pw_label,
-        s.create_pw, s.create_show, s.create_pw2_label, s.create_pw2, s.create_strength,
-        s.create_btn, s.create_error,
-    ] {
+    ui::set_visible(goto_create_btn, unlock && !crate::paths::vault_exists());
+    for c in create_ctls {
         ui::set_visible(c, create);
     }
-    for c in [
-        s.new_btn, s.gen_btn, s.bin_btn, s.taxonomy_btn, s.transfer_btn, s.settings_btn, s.lock_btn,
-        s.search, s.cat_tabs, s.fav_only_btn, s.tag_label, s.tag_list, s.list,
-        s.sort_combo, s.status,
-    ] {
+    for c in main_ctls {
         ui::set_visible(c, main);
     }
     // 没有图标字体(系统缺 Segoe Fluent/MDL2)时放大镜会画出方框:
     // 宁可只隐藏它,也别在搜索框前留一个乱码。布局里同时把搜索框贴回左缘。
-    ui::set_visible(s.search_icon, main && !app::state().font_icon_sm.is_invalid());
-    for c in [
-        s.bin_title, s.bin_list, s.bin_restore_btn, s.bin_purge_btn, s.bin_empty_btn,
-        s.bin_back_btn,
-    ] {
+    ui::set_visible(search_icon, main && !app::state().font_icon_sm.is_invalid());
+    for c in bin_ctls {
         ui::set_visible(c, bin);
     }
     // 空状态跟着数据走,不能按形态无条件显示:apply_mode 总是在 refresh_* 之后调用,
     // 无条件显示会把 refresh_* 刚算好的结论覆盖掉(列表里明明有条目却盖着「还没有条目」)。
-    show_empty_state(s.empty_hint, s.empty_icon, main && s.rows.is_empty());
-    show_empty_state(s.bin_empty_hint, s.bin_empty_icon, bin && s.bin_rows.is_empty());
+    show_empty_state(empty_hint, empty_icon, main && rows_empty);
+    show_empty_state(bin_empty_hint, bin_empty_icon, bin && bin_rows_empty);
 
     // Windows Hello 按钮只在解锁界面出现(且要有可用的免密缓存)。
     // 注意:必须在**所有**形态下显式设置它 —— 只写 `if unlock` 的话,
     // 从解锁界面切走时它会保持可见,一路带到密码管理界面上。
     if unlock {
         let cached = has_quick_unlock_cache();
-        ui::set_visible(s.hello_btn, s.hello_available && cached);
+        ui::set_visible(hello_btn, hello_available && cached);
     } else {
-        ui::set_visible(s.hello_btn, false);
+        ui::set_visible(hello_btn, false);
         // 顺带把可能还在轮询的 Hello 验证停掉,别让它跨形态继续生效。
         ui::kill_timer(hwnd, TIMER_HELLO);
-        s.pending_hello_dek = None;
+        hello::cancel();
+        st(hwnd).pending_hello_dek = None;
     }
 
     // 数据库位置只读显示。正常情况下只给文件名,避免界面上出现绝对路径。
     let display = crate::paths::vault_display_path();
-    ui::set_text(s.unlock_path, &display);
-    ui::set_text(s.create_path, &display);
+    ui::set_text(unlock_path, &display);
+    ui::set_text(create_path, &display);
 
     ui::set_text(hwnd, &super::app_title());
     layout(hwnd);
 
     // 进入解锁界面时把焦点放到密码框,方便直接输入。
     if unlock {
-        ui::set_focus(st(hwnd).unlock_pw);
+        ui::set_focus(unlock_pw);
     } else if create {
-        ui::set_focus(st(hwnd).create_pw);
+        ui::set_focus(create_pw);
     } else if main {
-        ui::set_focus(s.list);
+        ui::set_focus(list);
     } else if bin {
-        ui::set_focus(s.bin_list);
+        ui::set_focus(bin_list);
     }
 }
 
@@ -987,47 +1041,51 @@ fn display_category(entry: &Entry) -> String {
 }
 
 fn refresh_filters(hwnd: HWND) {
-    let s = st(hwnd);
+    // 先拷出控件句柄并结束 st(hwnd) 借用,避免跨 tabs_*/listbox_*/send_msg 持有 &mut MainUi。
+    let (cat_tabs, tag_list) = {
+        let s = st(hwnd);
+        (s.cat_tabs, s.tag_list)
+    };
 
     // 分类 → 横向标签页(全部 / 各分类);按分类名恢复选中,不按旧下标 ——
     // 增删/重命名分类后下标会漂到别的分类上。
-    let previous_index = ui::tabs_index(s.cat_tabs);
+    let previous_index = ui::tabs_index(cat_tabs);
     let previous_category = if previous_index >= TAB_CATEGORY_BASE {
-        s.category_names
+        st(hwnd)
+            .category_names
             .get((previous_index - TAB_CATEGORY_BASE) as usize)
             .cloned()
     } else {
         None
     };
     let categories = app::state().vault.known_categories();
-    ui::tabs_clear(s.cat_tabs);
-    ui::tabs_add(s.cat_tabs, ALL_CATEGORIES);
+    ui::tabs_clear(cat_tabs);
+    ui::tabs_add(cat_tabs, ALL_CATEGORIES);
     for name in &categories {
-        ui::tabs_add(s.cat_tabs, name);
+        ui::tabs_add(cat_tabs, name);
     }
     let selected_tab = previous_category
         .and_then(|name| categories.iter().position(|c| *c == name))
         .map(|i| TAB_CATEGORY_BASE + i as i32)
         .unwrap_or(TAB_ALL);
-    ui::tabs_set_index(s.cat_tabs, selected_tab);
+    ui::tabs_set_index(cat_tabs, selected_tab);
     // 缓存给 refresh_list 用:页签与它一一对应,搜索时不必每次按键都重算。
-    s.category_names = categories;
-
+    st(hwnd).category_names = categories;
 
     // 标签 → 左侧列表
-    let previous_tag = ui::listbox_text(s.tag_list, ui::listbox_index(s.tag_list));
+    let previous_tag = ui::listbox_text(tag_list, ui::listbox_index(tag_list));
     let tags = app::state().vault.known_tags();
-    ui::listbox_clear(s.tag_list);
-    ui::listbox_add(s.tag_list, ALL_TAGS);
+    ui::listbox_clear(tag_list);
+    ui::listbox_add(tag_list, ALL_TAGS);
     for name in &tags {
-        ui::listbox_add(s.tag_list, name);
+        ui::listbox_add(tag_list, name);
     }
     // 精确匹配恢复:listbox_find 是大小写不敏感的,遇到大小写变体会选错项。
     let tag_index = std::iter::once(ALL_TAGS)
         .chain(tags.iter().map(String::as_str))
         .position(|name| name == previous_tag)
         .unwrap_or(0);
-    ui::send_msg(s.tag_list, LB_SETCURSEL, tag_index, 0);
+    ui::send_msg(tag_list, LB_SETCURSEL, tag_index, 0);
 
     // 标签名可能很长:量出最宽的一项,让列表框能横向滚动。
     let max_w = std::iter::once(ALL_TAGS)
@@ -1035,7 +1093,7 @@ fn refresh_filters(hwnd: HWND) {
         .map(|t| ui::text_width(hwnd, app::state().font, t))
         .max()
         .unwrap_or(0);
-    ui::listbox_set_horizontal_extent(s.tag_list, max_w + scale(20));
+    ui::listbox_set_horizontal_extent(tag_list, max_w + scale(20));
 }
 
 /// 筛选区与主列表总是一起重建:`refresh_filters` 必须在前,
@@ -1052,9 +1110,15 @@ fn refresh_list(hwnd: HWND) {
     if !app::state().vault.is_unlocked() {
         return;
     }
-    // 先问"当前选中是哪条":它内部也会 st(hwnd),放到前面,免得与下面的 s 同时活着。
+    // 先问"当前选中是哪条"并拷出控件句柄,避免跨 Win32 同步消息重入持有 &mut MainUi。
     let selected = selected_entry_id(hwnd);
-    let s = st(hwnd);
+    let (cat_tabs, tag_list, search, sort_combo, fav_only_btn, list, empty_hint, empty_icon) = {
+        let s = st(hwnd);
+        (
+            s.cat_tabs, s.tag_list, s.search, s.sort_combo, s.fav_only_btn, s.list, s.empty_hint,
+            s.empty_icon,
+        )
+    };
 
     // 空状态的提示语要区分原因,先把两份计数取出来(条目引用借到手后就不好再取)。
     let (vault_empty, no_favorites) = {
@@ -1062,16 +1126,20 @@ fn refresh_list(hwnd: HWND) {
         (vault.entry_count() == 0, !vault.active_entries().any(|e| e.favorite))
     };
 
-    let tab = ui::tabs_index(s.cat_tabs);
-    let tag = ui::listbox_text(s.tag_list, ui::listbox_index(s.tag_list));
-    let query = ui::get_text(s.search).trim().to_lowercase();
-    let sort = ui::combo_index(s.sort_combo);
+    let tab = ui::tabs_index(cat_tabs);
+    let tag = ui::listbox_text(tag_list, ui::listbox_index(tag_list));
+    let query = ui::get_text(search).trim().to_lowercase();
+    let sort = ui::combo_index(sort_combo);
+    let favorites_only = ui::is_checked(fav_only_btn);
 
     // 分类筛选要的名字从 `refresh_filters` 的缓存里取(页签与它一一对应)。
     let category_filter = if tab == TAB_ALL {
         None
     } else {
-        s.category_names.get((tab - TAB_CATEGORY_BASE) as usize).cloned()
+        st(hwnd)
+            .category_names
+            .get((tab - TAB_CATEGORY_BASE) as usize)
+            .cloned()
     };
 
     // 分类页签 × 标签 × 搜索词 × 只看收藏,四项「与」关系叠加;
@@ -1080,7 +1148,7 @@ fn refresh_list(hwnd: HWND) {
         category: category_filter.as_deref(),
         tag: (!tag.is_empty() && tag != ALL_TAGS).then_some(tag.as_str()),
         query: &query,
-        favorites_only: ui::is_checked(s.fav_only_btn),
+        favorites_only,
     };
 
     // 只借引用,不 clone 整个 Entry —— 否则每个条目的密码副本也会跟着复制一遍。
@@ -1095,52 +1163,58 @@ fn refresh_list(hwnd: HWND) {
     // 界面只负责把下拉框下标翻译成排序方式。
     crate::search::sort_scored(&mut items, crate::search::SortMode::from_combo(sort));
 
-    s.rows.clear();
-    s.row_cells.clear();
-    s.row_chips.clear();
-    for &(entry, _) in &items {
-        s.rows.push(entry.id.clone());
-        s.row_cells.push([
-            display_title(entry),
-            entry.username.clone(),
-            entry.url.clone(),
-            display_category(entry),
-            entry.tags.join("、"),
-            timefmt::local_string(entry.updated),
-        ]);
-        s.row_chips.push(entry.tags.clone());
-    }
-    ui::listview_set_item_count(s.list, items.len());
+    let (count, selected_index) = {
+        let s = st(hwnd);
+        s.rows.clear();
+        s.row_cells.clear();
+        s.row_chips.clear();
+        for &(entry, _) in &items {
+            s.rows.push(entry.id.clone());
+            s.row_cells.push([
+                display_title(entry),
+                entry.username.clone(),
+                entry.url.clone(),
+                display_category(entry),
+                entry.tags.join("、"),
+                timefmt::local_string(entry.updated),
+            ]);
+            s.row_chips.push(entry.tags.clone());
+        }
+        let sel = selected
+            .as_ref()
+            .and_then(|id| s.rows.iter().position(|r| r == id));
+        (s.rows.len(), sel)
+    };
+
+    ui::listview_set_item_count(list, count);
     // 行数没变但内容变了(比如编辑条目)时控件不会自动重画,这里显式刷新。
-    ui::listview_refresh(s.list);
+    ui::listview_refresh(list);
 
     // 先清掉旧选中:虚拟列表按索引保留控件的选中状态,原条目已被筛掉/删除时,
     // 高亮会留在别的行上;清除之后再按 id 恢复(等价于旧「删光重插」的语义)。
-    ui::listview_clear_selection(s.list);
-    if let Some(id) = selected
-        && let Some(index) = s.rows.iter().position(|r| *r == id)
-    {
-        ui::listview_select(s.list, index as i32);
+    ui::listview_clear_selection(list);
+    if let Some(index) = selected_index {
+        ui::listview_select(list, index as i32);
     }
 
     // 空状态:提示要说清"为什么空"。库是空的才引导新建;
     // 勾了「只看收藏」又确实没有收藏,就说明收藏;其余都是筛选没命中。
-    let empty = s.rows.is_empty();
+    let empty = count == 0;
     if empty {
         let (hint, glyph) = if vault_empty {
             ("还没有条目。点「新建」开始记录。", GLYPH_KEY)
-        } else if ui::is_checked(s.fav_only_btn) && no_favorites {
+        } else if favorites_only && no_favorites {
             ("还没有收藏的条目。", GLYPH_STAR)
         } else {
             ("没有符合条件的条目。", GLYPH_SEARCH)
         };
-        ui::set_text(s.empty_hint, hint);
-        ui::set_text(s.empty_icon, glyph);
+        ui::set_text(empty_hint, hint);
+        ui::set_text(empty_icon, glyph);
     }
-    show_empty_state(s.empty_hint, s.empty_icon, empty);
+    show_empty_state(empty_hint, empty_icon, empty);
     if empty {
         // 行数变少/清空时旧网格线可能残留:整块擦除重画一次。
-        ui::listview_clean_repaint(s.list);
+        ui::listview_clean_repaint(list);
     }
 
     update_status(hwnd);
@@ -1150,9 +1224,12 @@ fn refresh_bin(hwnd: HWND) {
     if !app::state().vault.is_unlocked() {
         return;
     }
-    // 同 refresh_list:先取当前选中(st 引用不能同时活着)。
+    // 同 refresh_list:先取当前选中并拷出句柄(st 引用不能跨 Win32 重入调用)。
     let selected = selected_bin_entry_id(hwnd);
-    let s = st(hwnd);
+    let (bin_list, bin_empty_hint, bin_empty_icon) = {
+        let s = st(hwnd);
+        (s.bin_list, s.bin_empty_hint, s.bin_empty_icon)
+    };
     let retention = app::state().settings.bin_retention_days;
     let now = crate::model::now_secs();
 
@@ -1160,47 +1237,53 @@ fn refresh_bin(hwnd: HWND) {
     let mut items: Vec<&Entry> = app::state().vault.deleted_entries().collect();
     items.sort_by_key(|a| std::cmp::Reverse(a.deleted));
 
-    s.bin_rows.clear();
-    s.bin_row_cells.clear();
-    for &entry in &items {
-        let deleted = entry.deleted.unwrap_or(now);
-        let remaining = if retention <= 0 {
-            "永久保留".to_string()
-        } else {
-            // 天数参与乘法:库里的值一旦异常(被手改成天文数字),普通乘法
-            // 回绕后可能算出「已过期」,解锁时把回收站整块清掉 —— 用饱和运算兜住。
-            let days = (deleted
-                .saturating_add(retention.saturating_mul(86_400))
-                .saturating_sub(now) as f64
-                / 86_400.0)
-                .ceil();
-            format!("剩余 {} 天", days.max(0.0) as i64)
-        };
-        s.bin_rows.push(entry.id.clone());
-        s.bin_row_cells.push([
-            display_title(entry),
-            entry.username.clone(),
-            display_category(entry),
-            timefmt::local_string(deleted),
-            remaining,
-        ]);
-    }
-    ui::listview_set_item_count(s.bin_list, items.len());
-    ui::listview_refresh(s.bin_list);
+    let (count, selected_index) = {
+        let s = st(hwnd);
+        s.bin_rows.clear();
+        s.bin_row_cells.clear();
+        for &entry in &items {
+            let deleted = entry.deleted.unwrap_or(now);
+            let remaining = if retention <= 0 {
+                "永久保留".to_string()
+            } else {
+                // 天数参与乘法:库里的值一旦异常(被手改成天文数字),普通乘法
+                // 回绕后可能算出「已过期」,解锁时把回收站整块清掉 —— 用饱和运算兜住。
+                let days = (deleted
+                    .saturating_add(retention.saturating_mul(86_400))
+                    .saturating_sub(now) as f64
+                    / 86_400.0)
+                    .ceil();
+                format!("剩余 {} 天", days.max(0.0) as i64)
+            };
+            s.bin_rows.push(entry.id.clone());
+            s.bin_row_cells.push([
+                display_title(entry),
+                entry.username.clone(),
+                display_category(entry),
+                timefmt::local_string(deleted),
+                remaining,
+            ]);
+        }
+        let sel = selected
+            .as_ref()
+            .and_then(|id| s.bin_rows.iter().position(|r| r == id));
+        (s.bin_rows.len(), sel)
+    };
+
+    ui::listview_set_item_count(bin_list, count);
+    ui::listview_refresh(bin_list);
 
     // 选中按 id 恢复;原条目已被恢复/彻底删除时显式清除,
     // 否则虚拟列表会把高亮按索引留在别的行上。
-    ui::listview_clear_selection(s.bin_list);
-    if let Some(id) = selected
-        && let Some(index) = s.bin_rows.iter().position(|r| *r == id)
-    {
-        ui::listview_select(s.bin_list, index as i32);
+    ui::listview_clear_selection(bin_list);
+    if let Some(index) = selected_index {
+        ui::listview_select(bin_list, index as i32);
     }
 
-    let empty = s.bin_rows.is_empty();
-    show_empty_state(s.bin_empty_hint, s.bin_empty_icon, empty);
+    let empty = count == 0;
+    show_empty_state(bin_empty_hint, bin_empty_icon, empty);
     if empty {
-        ui::listview_clean_repaint(s.bin_list);
+        ui::listview_clean_repaint(bin_list);
     }
 
     update_status(hwnd);
@@ -1400,6 +1483,9 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             dlg_generator::show(hwnd, false);
         }
         ID_BIN_BTN if code == BN_CLICKED => {
+            if !app::state().vault.is_unlocked() {
+                return;
+            }
             app::state().mode = Mode::Bin;
             refresh_bin(hwnd);
             apply_mode(hwnd);
@@ -1462,6 +1548,10 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             if let Some(id) = id
                 && ui::confirm(hwnd, "彻底删除后无法恢复，确定继续吗？", "彻底删除")
             {
+                if app::state().mode != Mode::Bin || !app::state().vault.is_unlocked() {
+                    apply_mode(hwnd);
+                    return;
+                }
                 if let Err(e) = app::state().vault.purge(&id) {
                     report_save_failed(hwnd, &e);
                 }
@@ -1473,6 +1563,10 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
                 return;
             }
             if ui::confirm(hwnd, "将彻底删除回收站中的所有条目，确定继续吗？", "清空回收站") {
+                if app::state().mode != Mode::Bin || !app::state().vault.is_unlocked() {
+                    apply_mode(hwnd);
+                    return;
+                }
                 if let Err(e) = app::state().vault.empty_bin() {
                     report_op_failed(hwnd, &e, "清空失败");
                 }
@@ -1480,6 +1574,9 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_BIN_BACK_BTN if code == BN_CLICKED => {
+            if !app::state().vault.is_unlocked() {
+                return;
+            }
             app::state().mode = Mode::Unlocked;
             refresh_all(hwnd);
             apply_mode(hwnd);
@@ -1770,27 +1867,39 @@ pub fn on_notify(hwnd: HWND, lparam: LPARAM) -> isize {
         let info = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
         if info.item.mask.0 & LVIF_TEXT.0 != 0 {
             let s = st(hwnd);
-            let row = info.item.iItem.max(0) as usize;
-            let col = info.item.iSubItem.max(0) as usize;
-            // 一律带界检查:陈旧索引(模态对话框期间库可能变)宁可显示空白,也不能 panic。
-            let text = if header.hwndFrom == bin_list {
-                s.bin_row_cells.get(row).and_then(|cells| cells.get(col))
-            } else if col == TAGS_COLUMN {
-                // 「标签」列整列自绘微标签(见 CDDS_ITEMPOSTPAINT),不提供文本。
-                None
+            let text = if info.item.iItem < 0 || info.item.iSubItem < 0 {
+                ""
             } else {
-                s.row_cells.get(row).and_then(|cells| cells.get(col))
-            }
-            .map(String::as_str)
-            .unwrap_or("");
+                let row = info.item.iItem as usize;
+                let col = info.item.iSubItem as usize;
+                // 一律带界检查:陈旧索引(模态对话框期间库可能变)宁可显示空白,也不能 panic。
+                if header.hwndFrom == bin_list {
+                    s.bin_row_cells.get(row).and_then(|cells| cells.get(col))
+                } else if col == TAGS_COLUMN {
+                    // 「标签」列整列自绘微标签(见 CDDS_ITEMPOSTPAINT),不提供文本。
+                    None
+                } else {
+                    s.row_cells.get(row).and_then(|cells| cells.get(col))
+                }
+                .map(String::as_str)
+                .unwrap_or("")
+            };
 
-            // 文本先抄进复用缓冲(不逐格开 Vec),控件在本条消息返回前复制走。
-            s.disp_buffer.clear();
-            s.disp_buffer.extend(text.encode_utf16());
+            // 轮转复用 4 个缓冲,避免 ListView 连续引用两次返回的 pszText 时互相覆盖。
+            let slot = s.disp_next;
+            s.disp_next = (s.disp_next + 1) % s.disp_buffers.len();
+            let buf = &mut s.disp_buffers[slot];
+            buf.clear();
+            buf.extend(text.encode_utf16());
             let capacity = info.item.cchTextMax.max(1) as usize;
-            s.disp_buffer.truncate(capacity - 1);
-            s.disp_buffer.push(0);
-            info.item.pszText = PWSTR(s.disp_buffer.as_mut_ptr());
+            let mut limit = (capacity - 1).min(buf.len());
+            // 不要把非 BMP 字符的高代理项(0xD800..=0xDBFF)孤立留在末尾。
+            if limit > 0 && (0xD800..=0xDBFF).contains(&buf[limit - 1]) {
+                limit -= 1;
+            }
+            buf.truncate(limit);
+            buf.push(0);
+            info.item.pszText = PWSTR(buf.as_mut_ptr());
         }
         return 0;
     }
@@ -2021,7 +2130,8 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
             .and_then(|id| with_entry(&id, |e| e.category.clone()))
             .unwrap_or_default();
         let mut sub = menu.submenu("移动到分类");
-        for (index, name) in categories.iter().enumerate() {
+        let max_move_items = CMD_MOVE_NONE - CMD_MOVE_BASE;
+        for (index, name) in categories.iter().enumerate().take(max_move_items) {
             if *name == current_category {
                 continue;
             }
@@ -2057,17 +2167,16 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         Some(CMD_EDIT) => edit_selected(hwnd),
         Some(CMD_DELETE) => delete_selected(hwnd),
         Some(id) if id >= CMD_MOVE_BASE => {
-            let name = if id == CMD_MOVE_NONE {
-                String::new()
-            } else {
-                app::state()
-                    .vault
-                    .known_categories()
-                    .get(id - CMD_MOVE_BASE)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            move_selected_to_category(hwnd, name);
+            if id == CMD_MOVE_NONE {
+                move_selected_to_category(hwnd, String::new());
+            } else if let Some(name) = app::state()
+                .vault
+                .known_categories()
+                .get(id - CMD_MOVE_BASE)
+                .cloned()
+            {
+                move_selected_to_category(hwnd, name);
+            }
         }
         _ => {}
     }
@@ -2347,11 +2456,15 @@ fn set_unlock_error(hwnd: HWND, message: &str) {
 ///
 /// 解锁成功与锁定是仅有的两个出口,复位内容必须一致 —— 否则上次「显示密码」
 /// 的勾选会一直留到下一次解锁界面。
-fn reset_unlock_form(s: &MainUi) {
-    ui::set_text(s.unlock_pw, "");
-    ui::set_text(s.unlock_error, "");
-    ui::set_password_char(s.unlock_pw, Some(MASK_CHAR));
-    ui::set_checked(s.unlock_show, false);
+fn reset_unlock_form(hwnd: HWND) {
+    let (unlock_pw, unlock_error, unlock_show) = {
+        let s = st(hwnd);
+        (s.unlock_pw, s.unlock_error, s.unlock_show)
+    };
+    ui::set_text(unlock_pw, "");
+    ui::set_text(unlock_error, "");
+    ui::set_password_char(unlock_pw, Some(MASK_CHAR));
+    ui::set_checked(unlock_show, false);
 }
 
 fn unlock_with_password(hwnd: HWND) {
@@ -2397,6 +2510,10 @@ fn unlock_with_hello(hwnd: HWND) {
         return;
     };
 
+    // 先取消可能挂起的旧 Hello 验证,避免重叠弹窗或定时器继续轮询旧操作。
+    ui::kill_timer(hwnd, TIMER_HELLO);
+    hello::cancel();
+
     // 记下密钥,等验证结果回来再用(验证界面由系统弹出,不阻塞这里)。
     st(hwnd).pending_hello_dek = Some(dek);
     set_unlock_error(hwnd, "等待 Windows Hello 验证…");
@@ -2414,6 +2531,9 @@ fn unlock_with_hello(hwnd: HWND) {
 /// 定时器轮询到验证结果后继续收尾。
 fn finish_hello(hwnd: HWND, verified: bool) {
     let dek = st(hwnd).pending_hello_dek.take();
+    if app::state().mode != Mode::Unlock || app::state().vault.is_unlocked() {
+        return;
+    }
 
     if !verified {
         crate::logging::warn("Windows Hello 验证未通过");
@@ -2524,20 +2644,26 @@ fn after_unlock(hwnd: HWND) {
         }
     }
 
-    let _ = app::state()
+    if let Err(e) = app::state()
         .vault
-        .purge_expired_bin_entries(settings.bin_retention_days);
+        .purge_expired_bin_entries(settings.bin_retention_days)
+    {
+        crate::logging::warn(format!("自动清理过期回收站条目失败：{e}"));
+    }
 
     {
         let state = app::state();
         state.mode = Mode::Unlocked;
     }
 
-    let s = st(hwnd);
-    ui::set_text(s.unlock_btn, "解锁");
-    reset_unlock_form(s);
+    let (unlock_btn, fav_only_btn) = {
+        let s = st(hwnd);
+        (s.unlock_btn, s.fav_only_btn)
+    };
+    ui::set_text(unlock_btn, "解锁");
+    reset_unlock_form(hwnd);
     // 「只看收藏」的上次状态跟着库走;下面的 refresh_list 会按它筛选。
-    ui::set_checked(s.fav_only_btn, settings.favorites_only);
+    ui::set_checked(fav_only_btn, settings.favorites_only);
 
     refresh_all(hwnd);
     apply_mode(hwnd);
@@ -2578,6 +2704,8 @@ fn create_vault(hwnd: HWND) {
 
     if let Err(e) = app::state().vault.open(&target, &password) {
         crate::logging::error(format!("创建后打开密码本失败：{e}"));
+        // 文件已经创建成功,一次性恢复码必须仍展示给用户,不能直接丢弃。
+        dlg_recovery::show_code(hwnd, &recovery_code, true);
         fail(&format!("创建后打开失败（{e}）"));
         return;
     }
@@ -2609,32 +2737,59 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
         return;
     }
     crate::logging::info("锁定密码本");
+    ui::kill_timer(hwnd, TIMER_HELLO);
+    hello::cancel();
     // 锁屏发生在模态对话框打开期间时,先关掉对话框:否则它仍握着明文快照,
     // 回到桌面后还能查看/复制密码,锁定形同虚设。
     dialog::close_all();
+    // 立即清理尚在等待自动清空的敏感剪贴板内容(仅当内容仍是我们写入的那份)。
+    // 若此刻剪贴板被其他程序占用,保留截止时间并重新启动重试定时器。
+    let pending_clip = {
+        let s = st(hwnd);
+        ui::kill_timer(hwnd, TIMER_CLIPBOARD);
+        s.clipboard_retries = 0;
+        s.clipboard_deadline.take()
+    };
+    if let Some((_deadline, expected)) = pending_clip
+        && clipboard::clear_if_equals(expected.as_str()) == ClearOutcome::Unavailable
+    {
+        let s = st(hwnd);
+        s.clipboard_retries = 1;
+        s.clipboard_deadline = Some((Instant::now() + Duration::from_secs(1), expected));
+        ui::set_timer(hwnd, TIMER_CLIPBOARD, 1000);
+    }
     app::state().vault.lock();
     // 要求 Hello 时保留缓存并打标记(下次用指纹进入);否则删掉缓存(下次输密码)。
     dpapi::invalidate_on_lock();
     app::state().mode = Mode::Unlock;
 
-    {
+    let (list, bin_list, search, tag_list, status, unlock_pw) = {
         let s = st(hwnd);
-        reset_unlock_form(s);
+        s.pending_hello_dek = None;
         s.rows.clear();
         s.bin_rows.clear();
         s.row_cells.clear();
         s.row_chips.clear();
         s.bin_row_cells.clear();
-        ui::listview_set_item_count(s.list, 0);
-        ui::listview_set_item_count(s.bin_list, 0);
-        ui::listview_clean_repaint(s.list);
-        ui::listview_clean_repaint(s.bin_list);
-        // 空状态提示不必单独处理:紧接着的 apply_mode 会按新形态统一设置显隐。
-        ui::set_text(s.status, "");
-    }
+        s.category_names.clear();
+        for buf in &mut s.disp_buffers {
+            buf.clear();
+        }
+        (s.list, s.bin_list, s.search, s.tag_list, s.status, s.unlock_pw)
+    };
+
+    reset_unlock_form(hwnd);
+    ui::set_text(search, "");
+    ui::listbox_clear(tag_list);
+    ui::listview_set_item_count(list, 0);
+    ui::listview_set_item_count(bin_list, 0);
+    ui::listview_clean_repaint(list);
+    ui::listview_clean_repaint(bin_list);
+    // 空状态提示不必单独处理:紧接着的 apply_mode 会按新形态统一设置显隐。
+    ui::set_text(status, "");
 
     apply_mode(hwnd);
-    ui::set_focus(st(hwnd).unlock_pw);
+    ui::set_focus(unlock_pw);
 }
 
 // ---------- 条目操作 ----------
@@ -2991,6 +3146,9 @@ pub fn confirm_exit(hwnd: HWND) -> bool {
 /// 而设计目标是「屏保前保持免密」。
 pub fn on_destroy(hwnd: HWND) {
     crate::logging::info("程序退出");
+    ui::kill_timer(hwnd, TIMER_HELLO);
+    hello::cancel();
+    st(hwnd).pending_hello_dek = None;
     // 退出前把没到期的自动清空补上:进程一走 TIMER_CLIPBOARD 就没了,
     // 密码会一直留在剪贴板里。只在内容仍是我们放进的那份时才清,
     // 免得误清用户后来自己复制的东西。

@@ -964,3 +964,45 @@ fn tag_case_only_rename_is_allowed_but_not_conflicting_rename() {
     assert!(vault.rename_tag("WORK", "other").is_err());
     assert_eq!(vault.known_tags(), vec!["Other".to_string(), "WORK".to_string()]);
 }
+
+/// 分类/标签重命名与删除会去空白、拦下条目独有同名项,并对条目内标签去重。
+#[test]
+fn taxonomy_rename_and_remove_handle_untrimmed_and_duplicate_entry_data() {
+    let tv = TempVault::new("taxonomy-trim-dedup");
+    tv.create(PASSWORD);
+
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+    vault.add_entry(entry("C", " Work ", &["Dev", "dev"])).unwrap();
+    vault.add_entry(entry("D", "Other", &["Ops"])).unwrap();
+    assert!(vault.rename_category("Work", "other").is_err());
+    assert!(vault.rename_tag("Dev", "ops").is_err());
+
+    vault.rename_category(" Work ", "Team").unwrap();
+    vault.rename_tag(" Dev ", "Code").unwrap();
+    assert_eq!(vault.known_categories(), vec!["Other".to_string(), "Team".to_string()]);
+    let c = vault
+        .active_entries()
+        .find(|e| e.title == "C")
+        .unwrap();
+    assert_eq!(c.category, "Team");
+    assert_eq!(c.tags, vec!["Code".to_string()]);
+
+    vault.remove_category(" team ").unwrap();
+    vault.remove_tag(" code ").unwrap();
+    let c = vault
+        .active_entries()
+        .find(|e| e.title == "C")
+        .unwrap();
+    assert!(c.category.is_empty());
+    assert!(c.tags.is_empty());
+}
+
+#[test]
+fn create_new_refuses_to_overwrite_existing_vault() {
+    let tv = TempVault::new("create-new-no-overwrite");
+    tv.create(PASSWORD);
+    let before = std::fs::read(&tv.path).unwrap();
+    assert!(VaultService::create_new(&tv.path, "AnotherPass123!").is_err());
+    assert_eq!(std::fs::read(&tv.path).unwrap(), before);
+}

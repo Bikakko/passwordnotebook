@@ -5,7 +5,7 @@
 //! 保存一个 `LoggingEnabled` DWORD,只用于启动期引导;解锁后以库内设置为准重新同步。
 //! 日志开关本身不是秘密,这里也不保存任何敏感信息。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
@@ -31,6 +31,9 @@ const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HANDLING_EXCEPTION: AtomicBool = AtomicBool::new(false);
 static SELFTEST_ISOLATED: AtomicBool = AtomicBool::new(false);
+/// 在正常启动阶段预缓存主模块范围,避免在异常过滤器内调 loader-lock 相关 API。
+static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
+static EXE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// 自检期间禁用真实注册表/日志写入(避免后续自检涉及设置保存时污染用户状态)。
 pub fn set_isolated_for_selftest(isolated: bool) {
@@ -44,6 +47,11 @@ pub fn boot() {
         return;
     }
     logging::set_timestamp_formatter(super::timefmt::local_timestamp);
+    logging::cache_default_path(crate::paths::log_path());
+    if let Some((base, size)) = main_module() {
+        EXE_BASE.store(base, Ordering::Relaxed);
+        EXE_SIZE.store(size, Ordering::Relaxed);
+    }
     let enabled = read_flag();
     logging::set_enabled(enabled);
     install_crash_hooks();
@@ -70,6 +78,11 @@ pub fn apply_enabled(enabled: bool) {
     }
     let was_enabled = logging::enabled();
     if enabled && !was_enabled {
+        logging::cache_default_path(crate::paths::log_path());
+        if let Some((base, size)) = main_module() {
+            EXE_BASE.store(base, Ordering::Relaxed);
+            EXE_SIZE.store(size, Ordering::Relaxed);
+        }
         logging::set_enabled(true);
         log_session_header("日志记录开启");
     } else if !enabled && was_enabled {
@@ -175,22 +188,24 @@ fn install_crash_hooks() {
     // 记录日志后仍调用原 hook:控制台/调试器输出与日志关闭时的 panic 提示不能丢。
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "(非字符串 panic 信息)".to_string()
-        };
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "未知位置".to_string());
-        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
-        let stack = format_stack(2);
-        logging::crash(format!(
-            "panic thread={thread} at {location}: {payload}\n栈:\n{stack}"
-        ));
+        if logging::enabled() {
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "(非字符串 panic 信息)".to_string()
+            };
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "未知位置".to_string());
+            let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+            let stack = format_stack(2);
+            logging::crash(format!(
+                "panic thread={thread} at {location}: {payload}\n栈:\n{stack}"
+            ));
+        }
         previous(info);
     }));
 
@@ -199,20 +214,83 @@ fn install_crash_hooks() {
     }
 }
 
+struct StackBuf {
+    buf: [u8; 2048],
+    len: usize,
+}
+
+impl StackBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 2048],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let mut take = s.len().min(avail);
+        // 回退到 UTF-8 字符边界,避免中文在 2048 字节边界被截成半个多字节字符。
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+fn cached_module() -> Option<(usize, usize)> {
+    let base = EXE_BASE.load(Ordering::Relaxed);
+    let size = EXE_SIZE.load(Ordering::Relaxed);
+    (base != 0 && size != 0).then_some((base, size))
+}
+
+fn write_address(out: &mut StackBuf, address: usize, module: Option<(usize, usize)>) {
+    use std::fmt::Write as _;
+
+    match module {
+        Some((base, size)) if address >= base && address - base < size => {
+            let _ = write!(out, "0x{address:016X} (exe+0x{:X})", address - base);
+        }
+        _ => {
+            let _ = write!(out, "0x{address:016X}");
+        }
+    }
+}
+
 unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
-    if info.is_null() || HANDLING_EXCEPTION.swap(true, Ordering::SeqCst) {
+    use std::fmt::Write as _;
+
+    if !logging::enabled() || info.is_null() || HANDLING_EXCEPTION.swap(true, Ordering::SeqCst) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let pointers = unsafe { &*info };
     if !pointers.ExceptionRecord.is_null() {
         let record = unsafe { &*pointers.ExceptionRecord };
         let code = record.ExceptionCode.0 as u32;
-        let address = record.ExceptionAddress as usize;
-        let mut message = format!(
-            "未处理异常 thread={} code=0x{code:08X} address={}",
-            unsafe { GetCurrentThreadId() },
-            format_address(address)
+        // 栈溢出时栈空间已经耗尽,在原栈上继续格式化和文件 I/O 只会二次崩溃。
+        if code == EXCEPTION_STACK_OVERFLOW {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // 栈缓冲格式化 + 预缓存模块信息 + 最小追加写:避免格式化与栈采集的堆分配、
+        // 不碰 loader lock、不做轮转(Windows 上 OpenOptions::open 内部路径转换仍可能小额分配;
+        // Rust panic hook 路径仍走 logging::crash)。
+        let module = cached_module();
+        let mut out = StackBuf::new();
+        let _ = super::timefmt::write_local_timestamp(&mut out);
+        let _ = write!(
+            out,
+            " [CRASH] 未处理异常 thread={} code=0x{code:08X} address=",
+            unsafe { GetCurrentThreadId() }
         );
+        write_address(&mut out, record.ExceptionAddress as usize, module);
         if code == EXCEPTION_ACCESS_VIOLATION.0 as u32 && record.NumberParameters >= 2 {
             let operation = match record.ExceptionInformation[0] {
                 0 => "读取",
@@ -220,20 +298,33 @@ unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POIN
                 8 => "执行",
                 _ => "其它",
             };
-            message.push_str(&format!(
+            let _ = write!(
+                out,
                 "（访问违规：{operation} 0x{:016X}）",
                 record.ExceptionInformation[1]
-            ));
+            );
         }
-        if let Some((base, size)) = main_module() {
-            message.push_str(&format!(
-                "\nexe_base=0x{base:016X} exe_size=0x{size:X}"
-            ));
+        if let Some((base, size)) = module {
+            let _ = write!(out, "\nexe_base=0x{base:016X} exe_size=0x{size:X}");
         }
-        if code != EXCEPTION_STACK_OVERFLOW {
-            message.push_str(&format!("\n栈:\n{}", format_stack(0)));
+        let _ = writeln!(out, "\n栈:");
+        let mut frames = [std::ptr::null_mut(); 20];
+        let count = unsafe { RtlCaptureStackBackTrace(0, &mut frames, None) } as usize;
+        let mut wrote_frame = false;
+        for (index, frame) in frames.iter().take(count.min(frames.len())).enumerate() {
+            let address = *frame as usize;
+            if address == 0 {
+                continue;
+            }
+            wrote_frame = true;
+            let _ = write!(out, "#{index:02} ");
+            write_address(&mut out, address, module);
+            let _ = writeln!(out);
         }
-        logging::crash(message);
+        if !wrote_frame {
+            let _ = writeln!(out, "(无栈信息)");
+        }
+        logging::crash_bytes(out.as_bytes());
     }
     EXCEPTION_CONTINUE_SEARCH
 }
@@ -277,10 +368,6 @@ fn main_module() -> Option<(usize, usize)> {
         .ok()?;
         Some((info.lpBaseOfDll as usize, info.SizeOfImage as usize))
     }
-}
-
-fn format_address(address: usize) -> String {
-    format_address_with(address, main_module())
 }
 
 fn format_address_with(address: usize, module: Option<(usize, usize)>) -> String {

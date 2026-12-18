@@ -272,6 +272,17 @@ pub fn run() -> i32 {
 
     let code = super::main_window::run_main_inner(Some(900));
     let _ = watcher.join();
+    // 窗口探针已结束,此时再恢复真实免密缓存路径并清理自检临时目录。
+    if let Some(cache_path) = super::dpapi::cache_path() {
+        super::dpapi::set_cache_path_override(None);
+        if let Some(parent) = cache_path.parent()
+            && parent.starts_with(std::env::temp_dir())
+        {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    } else {
+        super::dpapi::set_cache_path_override(None);
+    }
 
     {
         use std::sync::atomic::Ordering;
@@ -817,70 +828,76 @@ fn core_checks() -> usize {
         }
     }
 
-    // 剪贴板:先留住用户原来的文本,自检结束后恢复;若原来没有文本,至少清掉探针内容。
+    // 剪贴板:先留住用户原来的文本,自检结束后恢复;若剪贴板里有非文本内容
+    // (如图片/文件列表),跳过该项探测,避免破坏用户数据。
     let original_clipboard = super::clipboard::get_text();
-    if super::clipboard::set_text("pnb-clipboard-probe") {
-        check!(
-            "剪贴板读写",
-            super::clipboard::get_text().is_some_and(|t| t.as_str() == "pnb-clipboard-probe")
-        );
-        // 复制出去的文本必须带「不进 Win+V 历史、不同步云端」的排除标记。
-        check!(
-            "剪贴板排除标记(Win+V/云同步)",
-            super::clipboard::has_exclusion_markers()
-        );
+    let skip_clipboard = original_clipboard.is_none() && !super::clipboard::is_empty();
+    if skip_clipboard {
+        println!("  SKIP  剪贴板(当前含非文本内容，为避免覆盖已跳过)");
     } else {
-        println!("  SKIP  剪贴板(当前会话不可用)");
-    }
+        if super::clipboard::set_text("pnb-clipboard-probe") {
+            check!(
+                "剪贴板读写",
+                super::clipboard::get_text().is_some_and(|t| t.as_str() == "pnb-clipboard-probe")
+            );
+            // 复制出去的文本必须带「不进 Win+V 历史、不同步云端」的排除标记。
+            check!(
+                "剪贴板排除标记(Win+V/云同步)",
+                super::clipboard::has_exclusion_markers()
+            );
+        } else {
+            println!("  SKIP  剪贴板(当前会话不可用)");
+        }
 
-    // 回归:剪贴板数据可能不带 NUL 结尾(长度由写入方决定)。
-    // 整块填满非零再放上剪贴板 —— 旧代码会越过分配一路扫,新代码必须
-    // 在 GlobalSize 处停下,绝不返回比实际分配更长的内容。
-    {
-        use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
-        use windows::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-        };
-        use windows::Win32::System::Memory::{
-            GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
-        };
+        // 回归:剪贴板数据可能不带 NUL 结尾(长度由写入方决定)。
+        // 整块填满非零再放上剪贴板 —— 旧代码会越过分配一路扫,新代码必须
+        // 在 GlobalSize 处停下,绝不返回比实际分配更长的内容。
+        {
+            use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+            use windows::Win32::System::DataExchange::{
+                CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+            };
+            use windows::Win32::System::Memory::{
+                GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+            };
 
-        const CF_UNICODETEXT: u32 = 13;
+            const CF_UNICODETEXT: u32 = 13;
 
-        unsafe {
-            if let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, 64) {
-                let memory = HGLOBAL(handle.0);
-                let size = GlobalSize(memory);
-                let ptr = GlobalLock(memory) as *mut u8;
+            unsafe {
+                if let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, 64) {
+                    let memory = HGLOBAL(handle.0);
+                    let size = GlobalSize(memory);
+                    let ptr = GlobalLock(memory) as *mut u8;
 
-                let mut placed = false;
-                if !ptr.is_null() && size >= 2 {
-                    std::ptr::write_bytes(ptr, 0x41, size);
-                    let _ = GlobalUnlock(memory);
+                    let mut placed = false;
+                    if !ptr.is_null() && size >= 2 {
+                        std::ptr::write_bytes(ptr, 0x41, size);
+                        let _ = GlobalUnlock(memory);
 
-                    if OpenClipboard(Some(HWND::default())).is_ok() {
-                        let _ = EmptyClipboard();
-                        placed = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(handle.0))).is_ok();
-                        let _ = CloseClipboard();
+                        if OpenClipboard(Some(HWND::default())).is_ok() {
+                            let _ = EmptyClipboard();
+                            placed = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(handle.0))).is_ok();
+                            let _ = CloseClipboard();
+                        }
                     }
-                }
 
-                if placed {
-                    let cap = size / 2;
-                    check!(
-                        "非 NUL 结尾的剪贴板数据按分配大小截断",
-                        super::clipboard::get_text().is_some_and(|s| {
-                            let units: Vec<u16> = s.encode_utf16().collect();
-                            units.len() == cap && units.iter().all(|&u| u == 0x4141)
-                        })
-                    );
-                } else {
-                    let _ = GlobalFree(Some(memory));
+                    if placed {
+                        let cap = size / 2;
+                        check!(
+                            "非 NUL 结尾的剪贴板数据按分配大小截断",
+                            super::clipboard::get_text().is_some_and(|s| {
+                                let units: Vec<u16> = s.encode_utf16().collect();
+                                units.len() == cap && units.iter().all(|&u| u == 0x4141)
+                            })
+                        );
+                    } else {
+                        let _ = GlobalFree(Some(memory));
+                    }
                 }
             }
         }
+        restore_clipboard(original_clipboard.as_ref().map(|s| s.as_str()));
     }
-    restore_clipboard(original_clipboard.as_ref().map(|s| s.as_str()));
 
     // 回归:模态对话框(嵌套消息循环)打开期间必须能被感知到 ——
     // 空闲自动锁定据此让路,否则编辑到一半被锁、保存必然失败、输入白填。
@@ -952,7 +969,7 @@ fn core_checks() -> usize {
 
     check!("系统空闲时间可读取", super::idle::idle_seconds().is_some());
 
-    super::dpapi::set_cache_path_override(None);
+    // 窗口探针也会调用 apply_mode -> has_quick_unlock_cache(),DPAPI 覆盖须保持到窗口探针结束。
     let _ = std::fs::remove_dir_all(&dir);
     failures
 }

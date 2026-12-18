@@ -1,5 +1,7 @@
 //! 密码生成器。
 
+use zeroize::Zeroizing;
+
 use crate::crypto;
 use crate::error::{Result, VaultError};
 
@@ -37,7 +39,7 @@ impl Default for Options {
     }
 }
 
-pub fn generate(options: &Options) -> Result<String> {
+pub fn generate(options: &Options) -> Result<Zeroizing<String>> {
     let mut pools: Vec<String> = Vec::new();
     if options.upper {
         pools.push(UPPER.to_string());
@@ -69,7 +71,7 @@ pub fn generate(options: &Options) -> Result<String> {
     let length = options.length.clamp(MIN_LENGTH, MAX_LENGTH);
     let all: String = pools.concat();
 
-    let mut chars: Vec<char> = Vec::with_capacity(length);
+    let mut chars: Zeroizing<Vec<char>> = Zeroizing::new(Vec::with_capacity(length));
 
     // 先保证每个选中的字符集至少出现一次。
     for pool in &pools {
@@ -83,7 +85,11 @@ pub fn generate(options: &Options) -> Result<String> {
     }
 
     shuffle(&mut chars)?;
-    Ok(chars.into_iter().collect())
+    let mut out = Zeroizing::new(String::with_capacity(length));
+    for ch in chars.iter() {
+        out.push(*ch);
+    }
+    Ok(out)
 }
 
 fn pick(pool: &str) -> Result<char> {

@@ -99,15 +99,21 @@ unsafe extern "system" fn code_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             // 注意:id 相同的不同控件会发不同通知码,必须一起判断。
             // (只读输入框的 id 恰好也是 2,它发的 EN_CHANGE 曾被误当成 IDCANCEL。)
             let (id, code) = dialog::command_params(wparam);
-            let s = st_code(hwnd);
             match (id, code) {
                 (C_COPY, BN_CLICKED) => {
                     // 恢复码与密码同级:走主窗口的自动清空路径。
-                    let code_text = s.code.clone();
+                    let code_text = st_code(hwnd).code.clone();
                     let _ = super::main_ui::copy_text(app::state().main, code_text, "恢复码", true);
                 }
-                (C_SAVE, BN_CLICKED) => save_code(hwnd, &s.code),
-                (C_CONFIRM, BN_CLICKED) => ui::enable(s.ok, ui::is_checked(s.confirm)),
+                (C_SAVE, BN_CLICKED) => {
+                    // 先克隆再调模态文件框/提示框,避免跨消息泵持有 &mut CodeState。
+                    let code_text = st_code(hwnd).code.clone();
+                    save_code(hwnd, &code_text);
+                }
+                (C_CONFIRM, BN_CLICKED) => {
+                    let s = st_code(hwnd);
+                    ui::enable(s.ok, ui::is_checked(s.confirm));
+                }
                 (C_OK, BN_CLICKED) => ui::destroy_window(hwnd),
                 (IDCANCEL, BN_CLICKED) => close_with_warning(hwnd),
                 _ => {}
@@ -150,6 +156,8 @@ fn save_code(hwnd: HWND, code: &str) {
         &[("文本文件", "*.txt"), ("所有文件", "*.*")],
         "密码本恢复码.txt",
     );
+    // 恢复码弹窗在「创建后打开失败」的兜底路径上会在库仍锁定时打开,
+    // 这里只检查窗口是否仍存活,不能用要求已解锁的 dialog::still_open。
     if !ui::is_window_alive(hwnd) {
         return;
     }

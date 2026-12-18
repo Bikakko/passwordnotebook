@@ -338,37 +338,49 @@ fn save(hwnd: HWND) {
     if settings_applied {
         app::state().settings = updated.clone();
     }
-    if let Err(e) = result {
-        // 写盘失败时设置已改在内存里,只是没进文件 —— 这里也要如实说明。
-        // 日志开关必须让失败信息写得进去:正在开启则先开启,正在关闭则先记录再关闭。
-        if settings_applied && updated.logging_enabled {
-            super::diag::apply_enabled(true);
-        }
-        crate::logging::error(format!("保存设置失败：{e}"));
-        if settings_applied && !updated.logging_enabled {
-            super::diag::apply_enabled(false);
-        }
-        ui::set_text(st(hwnd).error, &super::main_ui::save_failure_inline(&e));
-        return;
-    }
+    // 让免密缓存的「是否允许 / 是否要求 Hello」立即生效。
+    // 即使库文件落盘失败(settings_applied == true),内存状态已经生效,
+    // 这里也必须同步更新或清除 quickunlock.dat,避免用户关闭免密或开启 Hello
+    // 后退出程序,下次启动仍被旧缓存无验证放行。
+    let mut cache_error = None;
     if settings_applied {
-        super::diag::apply_enabled(updated.logging_enabled);
+        if updated.quick_unlock_enabled {
+            if let Some((id, generation, dek)) = app::state().vault.quick_unlock_material()
+                && let Err(e) = dpapi::store(id, generation, &dek, updated.require_windows_hello)
+            {
+                cache_error = Some(e);
+            }
+        } else {
+            dpapi::clear();
+        }
     }
 
-    // 让免密缓存的「是否允许 / 是否要求 Hello」立即生效。
-    //
-    // 写入失败必须说出来:缓存没落地却显示「已开启」,下次启动用户会发现
-    // 免密解锁根本没生效,而界面从未提过一个字。失败时**不关闭**对话框,
-    // 让用户看到原因,自己决定是留着还是关掉这个开关。
-    let mut cache_error = None;
-    if updated.quick_unlock_enabled {
-        if let Some((id, generation, dek)) = app::state().vault.quick_unlock_material()
-            && let Err(e) = dpapi::store(id, generation, &dek, updated.require_windows_hello)
-        {
-            cache_error = Some(e);
+    if let Err(e) = result {
+        // 写盘失败时设置已改在内存里,只是没进文件 —— 这里也要如实说明。
+        // 仅同步运行时日志开关,不改注册表启动引导项(磁盘上的库仍保持旧值)。
+        if settings_applied {
+            let prev = crate::logging::enabled();
+            if updated.logging_enabled {
+                crate::logging::set_enabled(true);
+                crate::logging::error(format!("保存设置失败：{e}"));
+            } else {
+                crate::logging::set_enabled(prev);
+                crate::logging::error(format!("保存设置失败：{e}"));
+                crate::logging::set_enabled(false);
+            }
+        } else {
+            crate::logging::error(format!("保存设置失败：{e}"));
         }
-    } else {
-        dpapi::clear();
+        let mut message = super::main_ui::save_failure_inline(&e);
+        if let Some(ce) = cache_error {
+            message.push_str(&format!("；且免密缓存更新失败：{ce}"));
+        }
+        ui::set_text(st(hwnd).error, &message);
+        return;
+    }
+
+    if settings_applied {
+        super::diag::apply_enabled(updated.logging_enabled);
     }
 
     if let Some(e) = cache_error {
@@ -391,7 +403,12 @@ fn refresh_cache() -> Option<String> {
     }
     let (id, generation, dek) = app::state().vault.quick_unlock_material()?;
     let require_hello = app::state().settings.require_windows_hello;
-    dpapi::store(id, generation, &dek, require_hello).err()
+    let err = dpapi::store(id, generation, &dek, require_hello).err();
+    if err.is_some() {
+        // 重写新代数缓存失败时清掉旧代数残留。
+        dpapi::clear();
+    }
+    err
 }
 
 // ============ 二级对话框:登录密码与恢复码 ============

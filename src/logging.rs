@@ -21,6 +21,7 @@ const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 static PATH_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static CACHED_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static IN_CRASH: AtomicBool = AtomicBool::new(false);
 static TIMESTAMP_FORMATTER: OnceLock<fn() -> String> = OnceLock::new();
 
@@ -44,6 +45,13 @@ pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+/// 预先缓存默认日志路径,供异常过滤器在零堆分配路径下直接打开写入。
+pub fn cache_default_path(path: PathBuf) {
+    if let Ok(mut slot) = CACHED_PATH.try_lock() {
+        *slot = Some(path);
+    }
+}
+
 /// 临时把日志路径改到别处(测试用);传 `None` 恢复默认路径。
 pub fn set_path_override(path: Option<PathBuf>) {
     let mut slot = PATH_OVERRIDE
@@ -52,12 +60,20 @@ pub fn set_path_override(path: Option<PathBuf>) {
     *slot = path;
 }
 
-fn current_path() -> PathBuf {
-    let override_path = PATH_OVERRIDE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    override_path.unwrap_or_else(crate::paths::log_path)
+fn current_path(try_only: bool) -> Option<PathBuf> {
+    let override_path = if try_only {
+        match PATH_OVERRIDE.try_lock() {
+            Ok(slot) => slot.clone(),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    } else {
+        PATH_OVERRIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    };
+    Some(override_path.unwrap_or_else(crate::paths::log_path))
 }
 
 pub fn info(message: impl AsRef<str>) {
@@ -81,12 +97,85 @@ pub fn crash(message: impl AsRef<str>) {
     IN_CRASH.store(false, Ordering::SeqCst);
 }
 
+/// 异常过滤器专用最小写入路径:
+/// - 避免格式化/读文件/轮转/临时文件替换,遵守 `MAX_BYTES` 硬上限(超限截断到 UTF-8 边界或跳过);
+/// - 只尝试 `try_lock`,任一锁被占用即直接放弃,防止死锁或二次崩溃。
+///
+/// (注意:Windows 上 `OpenOptions::open(Path)` 内部路径转换仍可能小额堆分配。)
+pub fn crash_bytes(bytes: &[u8]) {
+    if !enabled() || bytes.is_empty() || IN_CRASH.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _write_guard = match WRITE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            IN_CRASH.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+
+    let override_guard = match PATH_OVERRIDE.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let Some(ref guard) = override_guard
+        && let Some(path) = guard.as_deref()
+    {
+        write_crash_raw(path, bytes);
+    } else if override_guard.is_some() {
+        let cached_guard = match CACHED_PATH.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(ref guard) = cached_guard
+            && let Some(path) = guard.as_deref()
+        {
+            write_crash_raw(path, bytes);
+        }
+    }
+    IN_CRASH.store(false, Ordering::SeqCst);
+}
+
+fn write_crash_raw(path: &Path, bytes: &[u8]) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let current_len = match file.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) => return,
+        };
+        if current_len >= MAX_BYTES as u64 {
+            return;
+        }
+        let available = (MAX_BYTES as u64 - current_len) as usize;
+        if bytes.len() <= available {
+            let _ = file.write_all(bytes);
+            return;
+        }
+        // 不做轮转的前提下严守 100 KiB 硬上限:按 UTF-8 边界截取可容纳的前缀并补换行。
+        if available < 2 {
+            return;
+        }
+        let mut cut = available - 1;
+        while cut > 0 && (bytes[cut] & 0xC0) == 0x80 {
+            cut -= 1;
+        }
+        if cut > 0 {
+            let _ = file.write_all(&bytes[..cut]);
+            let _ = file.write_all(b"\n");
+        }
+    }
+}
+
 fn write(level: &str, message: &str, try_only: bool) {
     if !enabled() {
         return;
     }
+    let Some(path) = current_path(try_only) else {
+        return;
+    };
     let line = format_line(level, message);
-    let path = current_path();
     if try_only {
         match WRITE_LOCK.try_lock() {
             Ok(_guard) => {
@@ -97,8 +186,8 @@ fn write(level: &str, message: &str, try_only: bool) {
                 let _ = append_entry(&path, &line);
             }
             Err(std::sync::TryLockError::WouldBlock) => {
-                // 崩溃发生在写日志的临界区内:直接尽力追加一次,宁可冒并发风险。
-                let _ = append_entry(&path, &line);
+                // 崩溃发生在写日志临界区内:不并发碰轮转临时文件,直接放弃避免竞态。
+                return;
             }
         }
         return;
@@ -139,19 +228,20 @@ fn append_entry(path: &Path, line: &str) -> std::io::Result<()> {
     }
 
     let incoming = line.as_bytes();
-    let existing_len = match fs::metadata(path) {
-        Ok(meta) => meta.len() as usize,
+    let existing_len: u64 = match fs::metadata(path) {
+        Ok(meta) => meta.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
 
-    if existing_len == 0 || existing_len.saturating_add(incoming.len()) <= MAX_BYTES {
+    if existing_len == 0 || existing_len.saturating_add(incoming.len() as u64) <= MAX_BYTES as u64 {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(incoming)?;
         return Ok(());
     }
 
-    let mut data = fs::read(path)?;
+    // 有界读取:即使外部把日志撑到数百 MB,轮转也只从末尾读最多 MAX_BYTES 字节。
+    let mut data = read_tail(path, MAX_BYTES)?;
     if data.len().saturating_add(incoming.len()) > MAX_BYTES {
         let keep = MAX_BYTES.saturating_sub(incoming.len());
         let mut cut = data.len().saturating_sub(keep);
@@ -178,13 +268,27 @@ fn append_entry(path: &Path, line: &str) -> std::io::Result<()> {
     write_replaced(path, &data)
 }
 
+fn read_tail(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let read_len = len.min(max_bytes as u64) as usize;
+    if len > max_bytes as u64 {
+        file.seek(SeekFrom::End(-(read_len as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(read_len);
+    file.take(read_len as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// 轮转时用临时文件 + 改名替换,避免截断重写过程中崩溃导致整份日志丢失。
 fn write_replaced(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp_name = path.as_os_str().to_os_string();
     tmp_name.push(".tmp");
     let tmp = Path::new(&tmp_name);
     let result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(tmp)?;
+        let mut file = crate::vaultfile::create_temp_file(tmp)?;
         file.write_all(data)?;
         file.sync_data()?;
         drop(file);
@@ -353,5 +457,20 @@ mod tests {
         assert_eq!(&ts[4..5], "-");
         assert_eq!(&ts[10..11], "T");
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn crash_bytes_respects_max_bytes_and_utf8_boundary() {
+        let path = temp_log("crash-cap");
+        let existing = "a".repeat(MAX_BYTES - 10);
+        fs::write(&path, &existing).unwrap();
+        // 中文每字 3 字节,直接截断会劈开多字节字符。
+        write_crash_raw(&path, "你好世界测试\n".as_bytes());
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.len() <= MAX_BYTES, "len={}", bytes.len());
+        let text = String::from_utf8(bytes).expect("必须是合法 UTF-8");
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("你好世界") || text.contains("你好"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

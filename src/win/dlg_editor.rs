@@ -281,7 +281,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     let mut selected = 0i32;
     for (index, name) in available_categories.iter().enumerate() {
         ui::combo_add(s.category, name);
-        if *name == current_category {
+        if name.trim().eq_ignore_ascii_case(current_category.trim()) {
             selected = index as i32 + 1;
         }
     }
@@ -316,7 +316,12 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
             if !font.is_invalid() {
                 ui::send_msg(check, WM_SETFONT, font.0 as usize, 1);
             }
-            ui::set_checked(check, current_tags.iter().any(|t| t == name));
+            ui::set_checked(
+                check,
+                current_tags
+                    .iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(name.trim())),
+            );
             checks.push((name.clone(), check));
             placed.push((check, x, y, box_w));
             x += box_w + TAG_HGAP;

@@ -20,7 +20,7 @@ use windows::Win32::UI::Controls::{
     LVCOLUMNW_MASK, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVIS_FOCUSED, LVIS_SELECTED,
     LVITEMW,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1620,13 +1620,24 @@ struct CustomButton {
 
 /// 给已存在的按钮挂上自绘外观。
 fn attach_custom_button(hwnd: HWND, accent: bool) {
+    // 幂等:避免重复挂接时泄漏先前的状态。
+    let existing = unsafe { user_data::<CustomButton>(hwnd) };
+    if !existing.is_null() {
+        unsafe { (*existing).accent = accent };
+        invalidate(hwnd);
+        return;
+    }
     let state = Box::into_raw(Box::new(CustomButton {
         hover: false,
         pressed: false,
         accent,
     }));
     set_user_data(hwnd, state as *mut c_void);
-    let _ = unsafe { SetWindowSubclass(hwnd, Some(custom_button_proc), 0, 0) };
+    let ok = unsafe { SetWindowSubclass(hwnd, Some(custom_button_proc), 0, 0) }.as_bool();
+    if !ok {
+        set_user_data(hwnd, std::ptr::null_mut());
+        unsafe { drop(Box::from_raw(state)) };
+    }
 }
 
 /// 推送按钮统一换成自绘样式(白底描边圆角);复选框等其它按钮不动。
@@ -1666,8 +1677,13 @@ pub fn accent_button(
     hwnd
 }
 
-fn custom_state(hwnd: HWND) -> &'static mut CustomButton {
-    unsafe { &mut *user_data::<CustomButton>(hwnd) }
+fn custom_state_opt(hwnd: HWND) -> Option<&'static mut CustomButton> {
+    let ptr = unsafe { user_data::<CustomButton>(hwnd) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *ptr })
+    }
 }
 
 unsafe extern "system" fn custom_button_proc(
@@ -1685,8 +1701,9 @@ unsafe extern "system" fn custom_button_proc(
         }
         WM_ERASEBKGND => LRESULT(1), // 背景全部由 WM_PAINT 负责,避免闪烁
         WM_MOUSEMOVE => {
-            let s = custom_state(hwnd);
-            if !s.hover {
+            if let Some(s) = custom_state_opt(hwnd)
+                && !s.hover
+            {
                 s.hover = true;
                 track_mouse_leave(hwnd);
                 invalidate(hwnd);
@@ -1694,23 +1711,31 @@ unsafe extern "system" fn custom_button_proc(
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSELEAVE => {
-            custom_state(hwnd).hover = false;
+            if let Some(s) = custom_state_opt(hwnd) {
+                s.hover = false;
+            }
             invalidate(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            custom_state(hwnd).pressed = true;
+            if let Some(s) = custom_state_opt(hwnd) {
+                s.pressed = true;
+            }
             invalidate(hwnd);
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         WM_LBUTTONUP => {
-            custom_state(hwnd).pressed = false;
+            if let Some(s) = custom_state_opt(hwnd) {
+                s.pressed = false;
+            }
             invalidate(hwnd);
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN | WM_KEYUP => {
             if wparam.0 as u32 == VK_SPACE {
-                custom_state(hwnd).pressed = msg == WM_KEYDOWN;
+                if let Some(s) = custom_state_opt(hwnd) {
+                    s.pressed = msg == WM_KEYDOWN;
+                }
                 invalidate(hwnd);
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -1722,8 +1747,10 @@ unsafe extern "system" fn custom_button_proc(
         WM_NCDESTROY => {
             let ptr = unsafe { user_data::<CustomButton>(hwnd) };
             if !ptr.is_null() {
+                set_user_data(hwnd, std::ptr::null_mut());
                 unsafe { drop(Box::from_raw(ptr)) };
             }
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(custom_button_proc), 0) };
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
@@ -1746,27 +1773,31 @@ unsafe fn paint_custom_button(hwnd: HWND) {
     let (w, h) = client_size(hwnd);
     let enabled = unsafe { IsWindowEnabled(hwnd).as_bool() };
     let focused = unsafe { GetFocus() == hwnd };
-    let s = custom_state(hwnd);
+    let Some(s) = custom_state_opt(hwnd) else {
+        let _ = unsafe { EndPaint(hwnd, &ps) };
+        return;
+    };
+    let (accent, hover, pressed) = (s.accent, s.hover, s.pressed);
 
     let (fill, fg, border) = if !enabled {
-        if s.accent {
+        if accent {
             (ACCENT_DISABLED_BG, ACCENT_DISABLED_TEXT, ACCENT_DISABLED_BG)
         } else {
             (BTN_DISABLED_BG, BTN_DISABLED_TEXT, FIELD_BORDER)
         }
-    } else if s.accent {
-        let bg = if s.pressed {
+    } else if accent {
+        let bg = if pressed {
             ACCENT_PRESSED
-        } else if s.hover {
+        } else if hover {
             ACCENT_HOVER
         } else {
             ACCENT
         };
         (bg, ACCENT_TEXT, bg)
     } else {
-        let bg = if s.pressed {
+        let bg = if pressed {
             BTN_PRESSED_BG
-        } else if s.hover {
+        } else if hover {
             BTN_HOVER_BG
         } else {
             0x00FF_FFFF
@@ -1803,7 +1834,7 @@ unsafe fn paint_custom_button(hwnd: HWND) {
 
         // WM_GETFONT 拿到的就是统一流程设好的粗体;万一还没设过,退回应用字体。
         let mut font = HFONT(send_msg(hwnd, WM_GETFONT, 0, 0) as *mut c_void);
-        if font.is_invalid() {
+        if font.is_invalid() && super::app::is_ready() {
             font = super::app::state().font_bold;
         }
         let old_font = if font.is_invalid() {
@@ -1849,16 +1880,13 @@ pub fn apply_font_to(parent: HWND, ids: &[usize], font: HFONT) {
 ///
 /// 用枚举子窗口而不是逐对话框列 ID:按钮散落在七个对话框里,手工列表迟早会漏。
 pub fn apply_bold_actions(parent: HWND, bold: HFONT) {
-    if bold.is_invalid() {
-        return;
-    }
+    let handle = if bold.is_invalid() { 0 } else { bold.0 as isize };
     unsafe {
-        let _ = EnumChildWindows(Some(parent), Some(bold_action_proc), LPARAM(bold.0 as isize));
+        let _ = EnumChildWindows(Some(parent), Some(bold_action_proc), LPARAM(handle));
     }
 }
 
 unsafe extern "system" fn bold_action_proc(child: HWND, lparam: LPARAM) -> BOOL {
-    let bold = HFONT(lparam.0 as *mut c_void);
     let mut buf = [0u16; 32];
     let len = unsafe { GetClassNameW(child, &mut buf) }.max(0) as usize;
     let class = String::from_utf16_lossy(&buf[..len]);
@@ -1868,19 +1896,17 @@ unsafe extern "system" fn bold_action_proc(child: HWND, lparam: LPARAM) -> BOOL 
         matches!(style & BS_TYPEMASK, BS_PUSHBUTTON | BS_DEFPUSHBUTTON)
     };
     if push_button || class == "PnbTabStrip" {
-        send_msg(child, WM_SETFONT, bold.0 as usize, 1);
+        send_msg(child, WM_SETFONT, lparam.0 as usize, 1);
     }
     BOOL(1)
 }
 
 /// 列头用粗体:表头是列表的「标题」,与正文拉开层级。
 pub fn listview_bold_header(list: HWND, bold: HFONT) {
-    if bold.is_invalid() {
-        return;
-    }
+    let handle = if bold.is_invalid() { 0 } else { bold.0 as usize };
     let header = HWND(send_msg(list, LVM_GETHEADER, 0, 0) as *mut c_void);
     if !header.is_invalid() {
-        send_msg(header, WM_SETFONT, bold.0 as usize, 1);
+        send_msg(header, WM_SETFONT, handle, 1);
     }
 }
 

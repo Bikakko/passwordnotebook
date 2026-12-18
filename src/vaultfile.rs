@@ -20,7 +20,7 @@ pub struct VaultFile {
     pub payload: Vec<u8>,
 }
 
-const FIXED_LEN: usize = PREFIX_LEN + WRAPPED_KEY_LEN * 2 + 4;
+pub(crate) const FIXED_LEN: usize = PREFIX_LEN + WRAPPED_KEY_LEN * 2 + 4;
 
 /// 载荷大小上限(256 MiB):挡住「魔数合法但声明了天文数字载荷长度」的
 /// 稀疏/损坏文件在读取阶段就分配巨大内存。
@@ -89,6 +89,11 @@ impl VaultFile {
         let password_wrapped = r.bytes(WRAPPED_KEY_LEN)?;
         let recovery_wrapped = r.bytes(WRAPPED_KEY_LEN)?;
         let payload_len = checked_payload_len(r.i32()?)?;
+        let file_len = file.metadata()?.len();
+        let expected_len = (FIXED_LEN as u64).saturating_add(payload_len as u64);
+        if file_len < expected_len {
+            return Err(VaultError::Format("文件已损坏或被截断。".into()));
+        }
 
         let mut payload = vec![0u8; payload_len];
         read_exact_or_truncated(&mut file, &mut payload)?;
@@ -141,6 +146,19 @@ impl VaultFile {
     /// 断电后 NTFS 可能重放了改名、却没写数据 —— 此时文件还在,内容却是
     /// 全零或残缺,AEAD 校验必然失败,老内容也已被顶掉,等于库丢了。
     pub fn write_atomic(&self, path: &Path) -> Result<(), VaultError> {
+        let out = self.encode()?;
+        write_atomic_bytes(path, &out)?;
+        Ok(())
+    }
+
+    /// 原子创建新库文件:若目标已存在则拒绝覆盖(防止初始化期间与同步盘/其它调用竞态丢库)。
+    pub fn write_atomic_create_new(&self, path: &Path) -> Result<(), VaultError> {
+        let out = self.encode()?;
+        write_atomic_create_new_bytes(path, &out)?;
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, VaultError> {
         if self.payload.len() > i32::MAX as usize || self.payload.len() > MAX_PAYLOAD_BYTES {
             return Err(VaultError::Invalid("密码本载荷过大，无法保存。".into()));
         }
@@ -150,9 +168,7 @@ impl VaultFile {
         out.extend_from_slice(&self.recovery_wrapped);
         out.extend_from_slice(&(self.payload.len() as i32).to_le_bytes());
         out.extend_from_slice(&self.payload);
-
-        write_atomic_bytes(path, &out)?;
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -174,13 +190,35 @@ fn read_exact_or_truncated(file: &mut std::fs::File, buf: &mut [u8]) -> Result<(
 /// 保险库落盘、免密缓存与明文导出共用这一套写法;临时文件按「原路径 + .tmp」
 /// 命名(与各处的写盘失败注入测试约定一致)。`sync_all` 的顺序不能省,理由见
 /// [`VaultFile::write_atomic`]。
+/// 创建临时文件:拒绝符号链接(防止被预先放置的链接诱导覆盖任意目标),
+/// 并在 Unix 上限制为仅属主可读写(0o600)。
+pub(crate) fn create_temp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
+    if let Ok(meta) = std::fs::symlink_metadata(tmp)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "临时文件路径是符号链接",
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(tmp)
+}
+
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp_name = path.as_os_str().to_os_string();
     tmp_name.push(".tmp");
     let tmp = Path::new(&tmp_name);
 
     let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(tmp)?;
+        let mut file = create_temp_file(tmp)?;
         file.write_all(bytes)?;
         // 先落盘,再改名 —— 顺序不能反。
         file.sync_all()?;
@@ -193,6 +231,67 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(
         crate::logging::error(format!("原子写失败（{}）：{e}", path.display()));
         let _ = std::fs::remove_file(tmp);
         return Err(e);
+    }
+    Ok(())
+}
+
+/// 同 [`write_atomic_bytes`],但目标文件已存在时失败而不是覆盖。
+pub(crate) fn write_atomic_create_new_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = Path::new(&tmp_name);
+
+    let result = (|| -> std::io::Result<()> {
+        let mut file = create_temp_file(tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        move_file_no_replace(tmp, path)
+    })();
+
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn move_file_no_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let from = wide(tmp);
+    let to = wide(path);
+
+    match unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } {
+        Ok(()) => Ok(()),
+        Err(e) => Err(std::io::Error::other(e.to_string())),
+    }
+}
+
+#[cfg(not(windows))]
+fn move_file_no_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)?;
+    let _ = std::fs::remove_file(tmp);
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(handle) = std::fs::File::open(dir)
+    {
+        let _ = handle.sync_all();
     }
     Ok(())
 }
@@ -429,4 +528,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn short_file_claiming_max_payload_is_rejected_without_allocating() {
+        let file = sample();
+        let bytes = encoded(&file, Some(MAX_PAYLOAD_BYTES as i32));
+        let dir = std::env::temp_dir().join(format!("pnb-rs-short-max-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.pkk");
+        std::fs::write(&path, &bytes).unwrap();
+        let err = VaultFile::read(&path).unwrap_err();
+        assert!(matches!(err, VaultError::Format(_)), "got {err:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_atomic_create_new_refuses_to_overwrite_existing() {
+        let dir = std::env::temp_dir().join(format!("pnb-rs-createnew-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.pkk");
+        std::fs::write(&path, b"existing").unwrap();
+        let err = write_atomic_create_new_bytes(&path, b"replacement");
+        assert!(err.is_err(), "已存在目标文件不能被 create_new 覆盖");
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

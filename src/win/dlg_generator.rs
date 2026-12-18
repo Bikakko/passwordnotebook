@@ -232,7 +232,7 @@ fn regenerate(hwnd: HWND) {
 
     match generator::generate(&options) {
         Ok(password) => {
-            s.password = Zeroizing::new(password);
+            s.password = password;
             ui::set_text(s.output, &s.password);
             ui::set_text(s.error, "");
         }

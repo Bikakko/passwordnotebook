@@ -122,7 +122,7 @@ pub fn load(vault_id: [u8; 16], key_generation: u32) -> Option<(Zeroizing<Vec<u8
     let require_hello = bytes[24] & FLAG_REQUIRE_HELLO != 0;
     let locked = bytes[24] & FLAG_LOCKED != 0;
     let len = u32::from_le_bytes([bytes[25], bytes[26], bytes[27], bytes[28]]) as usize;
-    if bytes.len() < 29 + len {
+    if len > bytes.len().saturating_sub(29) {
         return None;
     }
 
@@ -139,7 +139,15 @@ pub fn load(vault_id: [u8; 16], key_generation: u32) -> Option<(Zeroizing<Vec<u8
 /// - 否则:直接删除缓存 → 下次必须输入登录密码
 pub fn invalidate_on_lock() {
     let Some(path) = cache_path() else { return };
-    let Ok(bytes) = std::fs::read(&path) else { return };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        // 读取失败(如共享冲突/权限异常)时 fail-closed,直接尝试删除缓存。
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+    };
 
     if bytes.len() < 25 || bytes[24] & FLAG_REQUIRE_HELLO == 0 {
         let _ = std::fs::remove_file(&path);
@@ -148,7 +156,10 @@ pub fn invalidate_on_lock() {
 
     let mut marked = bytes;
     marked[24] |= FLAG_LOCKED;
-    let _ = write_atomic(&path, &marked);
+    // 写回锁定标记失败时绝不能把 FLAG_LOCKED == 0 的旧缓存留在盘上。
+    if write_atomic(&path, &marked).is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 pub fn clear() {
@@ -182,8 +193,17 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| e.to_string())?;
 
-        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(output.pbData as *mut _)));
+        let len = output.cbData as usize;
+        let result = if len == 0 {
+            Vec::new()
+        } else if output.pbData.is_null() {
+            return Err("DPAPI 返回空缓冲".to_string());
+        } else {
+            std::slice::from_raw_parts(output.pbData, len).to_vec()
+        };
+        if !output.pbData.is_null() {
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(output.pbData as *mut _)));
+        }
         Ok(result)
     }
 }
@@ -206,13 +226,22 @@ fn unprotect(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
         )
         .map_err(|e| e.to_string())?;
 
-        let result = Zeroizing::new(
-            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec(),
-        );
-        // output.pbData 是系统分配的、装着**明文 DEK** 的缓冲。
-        // LocalFree 只是把内存还给堆,不会清零 —— 不清就会留下可被翻出的副本。
-        std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(output.pbData as *mut _)));
+        let len = output.cbData as usize;
+        let result = if len == 0 {
+            Zeroizing::new(Vec::new())
+        } else if output.pbData.is_null() {
+            return Err("DPAPI 返回空缓冲".to_string());
+        } else {
+            let slice = std::slice::from_raw_parts_mut(output.pbData, len);
+            let copy = Zeroizing::new(slice.to_vec());
+            // output.pbData 是系统分配的、装着**明文 DEK** 的缓冲。
+            // LocalFree 只是把内存还给堆,不会清零;使用 volatile 清零避免被优化掉。
+            zeroize::Zeroize::zeroize(slice);
+            copy
+        };
+        if !output.pbData.is_null() {
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(output.pbData as *mut _)));
+        }
         Ok(result)
     }
 }

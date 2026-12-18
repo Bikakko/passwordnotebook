@@ -14,6 +14,7 @@
 //! 2. **导入是破坏性的**(覆盖策略会改动已有条目)。因此 [`crate::vault::VaultService::import_entries`]
 //!    只做一次落盘,并且调用方应在导入前先备份原文件。
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
@@ -656,10 +657,7 @@ fn parse_csv(text: &str) -> Result<Vec<Entry>> {
 
     let mut out = Vec::new();
     for record in &records[header_index + 1..] {
-        if record.iter().all(|c| c.trim().is_empty()) {
-            continue;
-        }
-        let entry = entry_from_row(&header, record, unguard);
+        let entry = entry_from_row(&header, record, unguard)?;
         if is_blank_entry(&entry) {
             continue;
         }
@@ -690,7 +688,7 @@ fn parse_csv(text: &str) -> Result<Vec<Entry>> {
 /// 代价说清楚:如果一个文件既带 BOM、表头又和我们的(任一代表头)完全一致,就会被当成
 /// 自家文件去前缀。这种文件实际上就是我们的格式家族(本程序、以及本程序导出后用
 /// Excel「CSV UTF-8」另存的),对它们去前缀是必需的 —— 否则 Excel 往返一次就会多出单引号。
-fn is_own_export(text: &str, raw_header: &[String]) -> bool {
+fn is_own_export(text: &str, raw_header: &[Zeroizing<String>]) -> bool {
     if !text.starts_with('\u{feff}') {
         return false;
     }
@@ -699,11 +697,11 @@ fn is_own_export(text: &str, raw_header: &[String]) -> bool {
     const LEGACY_HEADER: [&str; 7] =
         ["Title", "Username", "Password", "Url", "Category", "Tags", "Notes"];
 
-    // Password / ApiKey 两列随导出选项成对省略,是否出现由实际表头决定;
-    // 两个判定彼此独立(不要求同时出现)—— 手工在 Excel 里删掉其中一列的文件
-    // 仍按自家处理,防护前缀照常还原,否则值会静默多出一个单引号。
-    let has_password = raw_header.iter().any(|h| normalize_key(h) == "password");
-    let has_api_key = raw_header.iter().any(|h| normalize_key(h) == "apikey");
+    // 严格按精确表头名匹配(而非 normalize_key):自家导出与 Excel UTF-8 另存都会
+    // 保留精确列名,避免第三方带 BOM CSV(如 `title,user_name,password,...`)被误判
+    // 为自家文件而吃掉密码前导单引号。
+    let has_password = raw_header.iter().any(|h| h.as_str() == "Password");
+    let has_api_key = raw_header.iter().any(|h| h.as_str() == "ApiKey");
 
     [CSV_HEADER.as_slice(), LEGACY_HEADER.as_slice()]
         .iter()
@@ -721,7 +719,7 @@ fn is_own_export(text: &str, raw_header: &[String]) -> bool {
                 && raw_header
                     .iter()
                     .zip(expected)
-                    .all(|(got, want)| normalize_key(got) == normalize_key(want))
+                    .all(|(got, want)| got.as_str() == want)
         })
 }
 
@@ -778,7 +776,11 @@ fn apply_field(entry: &mut Entry, field: Field, value: FieldValue) {
         Field::ApiKey => entry.api_key = Zeroizing::new(value.text()),
         Field::ApiEndpoint => entry.api_endpoint = value.text(),
         Field::Category => entry.category = value.text().trim().to_string(),
-        Field::Tags => push_tags(&mut entry.tags, &value.text()),
+        Field::Tags => {
+            let mut seen = HashSet::new();
+            let mut count = 0usize;
+            let _ = push_tags_bounded(&mut entry.tags, &mut seen, &mut count, &value.text());
+        }
         Field::Favorite => entry.favorite = value.truthy(),
         Field::Notes => entry.notes = value.text(),
         Field::Created => entry.created = parse_timestamp(&value.text()),
@@ -786,42 +788,69 @@ fn apply_field(entry: &mut Entry, field: Field, value: FieldValue) {
     }
 }
 
-/// 拆分一段标签文本,去重地并入列表(跨数组元素、跨同名列之间都去重)。
-fn push_tags(out: &mut Vec<String>, value: &str) {
-    for tag in split_tags(value) {
-        if !out.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-            out.push(tag);
+/// 拆分一段标签文本,去重且有界地并入列表(跨数组元素、跨同名列/键之间共享计数与去重集)。
+fn push_tags_bounded(
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    count: &mut usize,
+    value: &str,
+) -> std::result::Result<(), &'static str> {
+    for part in value.split([TAG_SEPARATOR, '|', '\n']) {
+        let tag = part.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        *count += 1;
+        if *count > MAX_TAGS_PER_FIELD {
+            return Err("单个条目的标签数量太多。");
+        }
+        let key = tag.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(tag.to_string());
         }
     }
+    Ok(())
 }
 
-fn entry_from_row(header: &[Option<Field>], record: &[String], unguard: bool) -> Entry {
+fn entry_from_row(
+    header: &[Option<Field>],
+    record: &[Zeroizing<String>],
+    unguard: bool,
+) -> Result<Entry> {
     let mut entry = Entry::default();
+    let mut tag_seen = HashSet::new();
+    let mut tag_count = 0usize;
 
     for (index, field) in header.iter().enumerate() {
         let Some(field) = field else { continue };
-        let raw = record.get(index).map(String::as_str).unwrap_or("");
+        let raw = record.get(index).map(|s| s.as_str()).unwrap_or("");
         // 只有自家导出的文件才去前缀:第三方文件里的单引号是数据本身。
         let value = if unguard {
             unguard_formula(raw)
         } else {
             raw.to_string()
         };
-        apply_field(&mut entry, *field, FieldValue::Text(value));
+        if *field == Field::Tags {
+            push_tags_bounded(&mut entry.tags, &mut tag_seen, &mut tag_count, &value)
+                .map_err(|msg| VaultError::Invalid(msg.into()))?;
+        } else {
+            apply_field(&mut entry, *field, FieldValue::Text(value));
+        }
     }
 
-    entry
+    Ok(entry)
 }
 
-/// 标签字符串 → 标签列表(去空、去重,保留首次出现的写法)。
+/// 标签字符串 → 标签列表(去空、O(N) ASCII 大小写不敏感去重,保留首次出现的写法)。
 pub fn split_tags(value: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for part in value.split([TAG_SEPARATOR, '|', '\n']) {
         let tag = part.trim();
         if tag.is_empty() {
             continue;
         }
-        if !out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+        if seen.insert(tag.to_ascii_lowercase()) {
             out.push(tag.to_string());
         }
     }
@@ -856,10 +885,10 @@ pub(crate) fn is_blank_entry(entry: &Entry) -> bool {
 /// 那是导入链路上最占内存的一步(之后才逐行转成 `Entry`)。这里同时卡住行数、
 /// 单行字段数与总字段数;引号规则也收紧为「只有字段开头的引号才是引号字段」,
 /// 字段中间的字面引号原样保留;未闭合引号直接报格式错误。
-fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>> {
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut record: Vec<String> = Vec::new();
-    let mut field = String::new();
+fn parse_csv_records(text: &str) -> Result<Vec<Vec<Zeroizing<String>>>> {
+    let mut records: Vec<Vec<Zeroizing<String>>> = Vec::new();
+    let mut record: Vec<Zeroizing<String>> = Vec::new();
+    let mut field = Zeroizing::new(String::new());
     let mut in_quotes = false;
     let mut after_quote = false;
     let mut field_start = true;
@@ -868,18 +897,22 @@ fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>> {
     let mut total_fields = 0usize;
     let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
 
-    let take_row =
-        |records: &mut Vec<Vec<String>>, record: &mut Vec<String>, rows: &mut usize| -> Result<()> {
-            *rows += 1;
-            // 第 1 行当表头不计,所以实际放行的是「上限 + 表头」这么多行。
-            if *rows > MAX_IMPORT_ENTRIES + 1 {
-                return Err(too_many_entries(*rows - 1));
-            }
-            records.push(std::mem::take(record));
-            Ok(())
-        };
+    let take_row = |records: &mut Vec<Vec<Zeroizing<String>>>,
+                    record: &mut Vec<Zeroizing<String>>,
+                    rows: &mut usize|
+     -> Result<()> {
+        *rows += 1;
+        // 第 1 行当表头不计,所以实际放行的是「上限 + 表头」这么多行。
+        if *rows > MAX_IMPORT_ENTRIES + 1 {
+            return Err(too_many_entries(*rows - 1));
+        }
+        records.push(std::mem::take(record));
+        Ok(())
+    };
 
-    let mut push_field = |record: &mut Vec<String>, field: &mut String| -> Result<()> {
+    let mut push_field = |record: &mut Vec<Zeroizing<String>>,
+                          field: &mut Zeroizing<String>|
+     -> Result<()> {
         total_fields += 1;
         // 单行字段数 / 全文件字段总数都要设限:否则「合法表头 + 一行几千万个逗号」
         // 会在「条目数」检查之前就把 Vec<String> 撑到上 GB。
@@ -1021,6 +1054,8 @@ impl<'de> Visitor<'de> for JsonImportVisitor {
         let mut data = ImportData::default();
         let mut saw_entries = false;
         let mut seen = 0usize;
+        let mut categories_seen = 0usize;
+        let mut tags_seen = 0usize;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "entries" => {
@@ -1032,11 +1067,13 @@ impl<'de> Visitor<'de> for JsonImportVisitor {
                 }
                 "categories" => {
                     map.next_value_seed(TaxonomySeed {
+                        seen: &mut categories_seen,
                         out: &mut data.categories,
                     })?;
                 }
                 "tags" => {
                     map.next_value_seed(TaxonomySeed {
+                        seen: &mut tags_seen,
                         out: &mut data.tags,
                     })?;
                 }
@@ -1140,6 +1177,9 @@ impl<'de> Visitor<'de> for EntryVisitor {
         A: MapAccess<'de>,
     {
         let mut entry = Entry::default();
+        let mut tag_seen = HashSet::new();
+        let mut tag_items = 0usize;
+        let mut tag_values = 0usize;
         while let Some(key) = map.next_key::<String>()? {
             let Some(field) = field_from_key(&key) else {
                 let _: IgnoredAny = map.next_value()?;
@@ -1148,6 +1188,9 @@ impl<'de> Visitor<'de> for EntryVisitor {
             if field == Field::Tags {
                 map.next_value_seed(TagsSeed {
                     out: &mut entry.tags,
+                    seen: &mut tag_seen,
+                    items: &mut tag_items,
+                    values: &mut tag_values,
                 })?;
             } else {
                 let scalar: JsonScalar = map.next_value()?;
@@ -1309,6 +1352,9 @@ impl<'de> Visitor<'de> for JsonScalarVisitor {
 
 struct TagsSeed<'a> {
     out: &'a mut Vec<String>,
+    seen: &'a mut HashSet<String>,
+    items: &'a mut usize,
+    values: &'a mut usize,
 }
 
 impl<'de> DeserializeSeed<'de> for TagsSeed<'_> {
@@ -1318,12 +1364,20 @@ impl<'de> DeserializeSeed<'de> for TagsSeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(TagsVisitor { out: self.out })
+        deserializer.deserialize_any(TagsVisitor {
+            out: self.out,
+            seen: self.seen,
+            items: self.items,
+            values: self.values,
+        })
     }
 }
 
 struct TagsVisitor<'a> {
     out: &'a mut Vec<String>,
+    seen: &'a mut HashSet<String>,
+    items: &'a mut usize,
+    values: &'a mut usize,
 }
 
 impl<'de> Visitor<'de> for TagsVisitor<'_> {
@@ -1333,34 +1387,55 @@ impl<'de> Visitor<'de> for TagsVisitor<'_> {
         formatter.write_str("标签值")
     }
 
-    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
-        push_tags(self.out, v);
-        Ok(())
+    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
+        push_tags_bounded(self.out, self.seen, self.values, v).map_err(de::Error::custom)
     }
 
-    fn visit_string<E>(self, v: String) -> std::result::Result<(), E> {
-        push_tags(self.out, &v);
-        Ok(())
+    fn visit_string<E>(self, v: String) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
+        push_tags_bounded(self.out, self.seen, self.values, &v).map_err(de::Error::custom)
     }
 
-    fn visit_bool<E>(self, v: bool) -> std::result::Result<(), E> {
-        push_tags(self.out, if v { "true" } else { "false" });
-        Ok(())
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
+        push_tags_bounded(
+            self.out,
+            self.seen,
+            self.values,
+            if v { "true" } else { "false" },
+        )
+        .map_err(de::Error::custom)
     }
 
-    fn visit_i64<E>(self, v: i64) -> std::result::Result<(), E> {
-        push_tags(self.out, &v.to_string());
-        Ok(())
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
+        push_tags_bounded(self.out, self.seen, self.values, &v.to_string())
+            .map_err(de::Error::custom)
     }
 
-    fn visit_u64<E>(self, v: u64) -> std::result::Result<(), E> {
-        push_tags(self.out, &v.to_string());
-        Ok(())
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
+        push_tags_bounded(self.out, self.seen, self.values, &v.to_string())
+            .map_err(de::Error::custom)
     }
 
-    fn visit_f64<E>(self, v: f64) -> std::result::Result<(), E> {
-        push_tags(self.out, &v.to_string());
-        Ok(())
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
+        push_tags_bounded(self.out, self.seen, self.values, &v.to_string())
+            .map_err(de::Error::custom)
     }
 
     fn visit_unit<E>(self) -> std::result::Result<(), E> {
@@ -1382,15 +1457,15 @@ impl<'de> Visitor<'de> for TagsVisitor<'_> {
     where
         A: SeqAccess<'de>,
     {
-        let mut count = 0usize;
         while let Some(scalar) = seq.next_element::<JsonScalar>()? {
-            count += 1;
-            if count > MAX_TAGS_PER_FIELD {
+            *self.items += 1;
+            if *self.items > MAX_TAGS_PER_FIELD {
                 return Err(de::Error::custom("单个条目的标签数量太多。"));
             }
             let text = scalar.text();
             if !text.is_empty() {
-                push_tags(self.out, &text);
+                push_tags_bounded(self.out, self.seen, self.values, &text)
+                    .map_err(de::Error::custom)?;
             }
         }
         Ok(())
@@ -1408,6 +1483,7 @@ impl<'de> Visitor<'de> for TagsVisitor<'_> {
 }
 
 struct TaxonomySeed<'a> {
+    seen: &'a mut usize,
     out: &'a mut Vec<String>,
 }
 
@@ -1418,11 +1494,15 @@ impl<'de> DeserializeSeed<'de> for TaxonomySeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(TaxonomyVisitor { out: self.out })
+        deserializer.deserialize_any(TaxonomyVisitor {
+            seen: self.seen,
+            out: self.out,
+        })
     }
 }
 
 struct TaxonomyVisitor<'a> {
+    seen: &'a mut usize,
     out: &'a mut Vec<String>,
 }
 
@@ -1437,10 +1517,9 @@ impl<'de> Visitor<'de> for TaxonomyVisitor<'_> {
     where
         A: SeqAccess<'de>,
     {
-        let mut count = 0usize;
         while let Some(scalar) = seq.next_element::<JsonScalar>()? {
-            count += 1;
-            if count > MAX_TAXONOMY_ITEMS {
+            *self.seen += 1;
+            if *self.seen > MAX_TAXONOMY_ITEMS {
                 return Err(de::Error::custom("JSON 里的分类或标签数量太多。"));
             }
             let text = scalar.text();
@@ -1452,17 +1531,31 @@ impl<'de> Visitor<'de> for TaxonomyVisitor<'_> {
         Ok(())
     }
 
-    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
+    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
+            *self.seen += 1;
+            if *self.seen > MAX_TAXONOMY_ITEMS {
+                return Err(de::Error::custom("JSON 里的分类或标签数量太多。"));
+            }
             self.out.push(trimmed.to_string());
         }
         Ok(())
     }
 
-    fn visit_string<E>(self, v: String) -> std::result::Result<(), E> {
+    fn visit_string<E>(self, v: String) -> std::result::Result<(), E>
+    where
+        E: de::Error,
+    {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
+            *self.seen += 1;
+            if *self.seen > MAX_TAXONOMY_ITEMS {
+                return Err(de::Error::custom("JSON 里的分类或标签数量太多。"));
+            }
             self.out.push(trimmed.to_string());
         }
         Ok(())
@@ -2202,8 +2295,8 @@ mod tests {
         let text = "Title,Notes\n\"多行\",\"第一行\n第二行\"\n\"引号\"\"内部\",x\n";
         let records = parse_csv_records(text).unwrap();
         assert_eq!(records.len(), 3);
-        assert_eq!(records[1][1], "第一行\n第二行");
-        assert_eq!(records[2][0], "引号\"内部");
+        assert_eq!(records[1][1].as_str(), "第一行\n第二行");
+        assert_eq!(records[2][0].as_str(), "引号\"内部");
     }
 
     /// 字段中间的引号是字面量:第三方 CSV 里的 `He said "hi"` 不能被当成引号字段。
@@ -2399,5 +2492,42 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn non_exact_bom_header_is_not_treated_as_own_export() {
+        let text = "\u{feff}title,user_name,password,url,category,tags,notes\r\n\
+                    T,u,'=keep,https://x.example,工作,,\r\n";
+        let parsed = parse_csv(text).unwrap();
+        assert_eq!(parsed[0].password.as_str(), "'=keep");
+    }
+
+    #[test]
+    fn json_duplicate_taxonomy_and_tags_keys_share_limits() {
+        let half = MAX_TAXONOMY_ITEMS / 2 + 1;
+        let cats: String = (0..half)
+            .map(|i| format!("\"c{i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let dup_cats = format!("{{\"entries\":[],\"categories\":[{cats}],\"categories\":[{cats}]}}");
+        assert!(parse(&dup_cats, Some(Format::Json)).is_err(), "重复 categories 键不能绕过上限");
+
+        let expanded: String = (0..=MAX_TAGS_PER_FIELD)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let json_expanded = format!("{{\"entries\":[{{\"title\":\"A\",\"tags\":\"{expanded}\"}}]}}");
+        assert!(parse(&json_expanded, Some(Format::Json)).is_err(), "字符串拆分不能绕过标签上限");
+
+        let csv_expanded = format!("Title,Tags\nA,\"{expanded}\"\n");
+        assert!(parse(&csv_expanded, Some(Format::Csv)).is_err(), "CSV 标签拆分不能绕过标签上限");
+    }
+
+    #[test]
+    fn csv_whitespace_only_password_row_is_preserved() {
+        let text = "Title,Username,Password,Url,Category,Tags,Notes\n,,   ,,,,\n";
+        let parsed = parse_csv(text).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].password.as_str(), "   ");
     }
 }

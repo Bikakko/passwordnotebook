@@ -282,10 +282,27 @@ fn export_to_file(hwnd: HWND) {
         return;
     };
 
+    // 防止明文导出覆盖当前加密库或其备份文件。
+    let target = Path::new(&path);
+    let same_path = |a: &Path, b: &Path| {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    };
+    if let Some(vault_path) = app::state().vault.path() {
+        let backup_path = vault_path.with_extension(format!("{}.bak", crate::paths::VAULT_EXTENSION));
+        if same_path(target, vault_path) || same_path(target, &backup_path) {
+            ui::set_text(
+                st(hwnd).status,
+                "不能将明文导出覆盖到当前密码本文件或其备份文件，请另选路径。",
+            );
+            return;
+        }
+    }
+
     // 之后再取状态,不要跨过它复用旧引用。
     let options = ExportOptions { include_secrets };
     let result = match app::state().vault.document() {
-        Some(document) => export_import::export_to_path(document, Path::new(&path), format, options),
+        Some(document) => export_import::export_to_path(document, target, format, options),
         None => {
             ui::set_text(st(hwnd).status, "密码本尚未解锁。");
             return;

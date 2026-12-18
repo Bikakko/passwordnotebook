@@ -111,7 +111,9 @@ pub fn run() -> i32 {
 fn already_running() -> bool {
     let name = Wz::new(SINGLE_INSTANCE_MUTEX);
     let Ok(handle) = (unsafe { CreateMutexW(None, true, name.pcwstr()) }) else {
-        return false;
+        // 无法取得互斥量(如被更高权限或异常 ACL 拒绝)时 fail-closed,
+        // 避免两个实例同时打开并覆盖同一个 data.pkk。
+        return true;
     };
 
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {

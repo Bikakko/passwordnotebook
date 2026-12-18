@@ -66,13 +66,27 @@ fn set_dword(format: u32, value: u32) -> bool {
     }
 }
 
+fn owner_hwnd() -> HWND {
+    if super::app::is_ready() {
+        super::app::state().main
+    } else {
+        HWND::default()
+    }
+}
+
+/// 剪贴板当前是否完全为空（不含任何格式，包括图片、文件列表等）。
+pub fn is_empty() -> bool {
+    use windows::Win32::System::DataExchange::CountClipboardFormats;
+    unsafe { CountClipboardFormats() == 0 }
+}
+
 /// 当前剪贴板内容是否带了全部排除标记(自检用):格式在,且值是 DWORD 0。
 ///
 /// 只验「格式存在」不够 —— 值若写成 1 恰好是相反含义(明确要求加入历史 /
 /// 云同步),那会得到「自检绿着、密码照样进 Win+V」的假绿。
 pub fn has_exclusion_markers() -> bool {
     unsafe {
-        if OpenClipboard(Some(HWND::default())).is_err() {
+        if OpenClipboard(Some(owner_hwnd())).is_err() {
             return false;
         }
         let marked = exclusion_formats().iter().all(|format| {
@@ -112,7 +126,7 @@ pub fn set_text(text: &str) -> bool {
     let bytes = wide.len() * 2;
 
     unsafe {
-        if OpenClipboard(Some(HWND::default())).is_err() {
+        if OpenClipboard(Some(owner_hwnd())).is_err() {
             return false;
         }
 
@@ -144,7 +158,12 @@ pub fn set_text(text: &str) -> bool {
                 }
                 true
             } else {
-                // 失败时系统没有接管这块内存,同样要自己释放。
+                // 失败时系统没有接管这块内存:先清零明文再释放。
+                let wipe_ptr = GlobalLock(memory) as *mut u8;
+                if !wipe_ptr.is_null() {
+                    zeroize::Zeroize::zeroize(std::slice::from_raw_parts_mut(wipe_ptr, bytes));
+                    let _ = GlobalUnlock(memory);
+                }
                 let _ = GlobalFree(Some(memory));
                 false
             }
@@ -158,7 +177,7 @@ pub fn set_text(text: &str) -> bool {
 /// 清空剪贴板。
 pub fn clear() {
     unsafe {
-        if OpenClipboard(Some(HWND::default())).is_err() {
+        if OpenClipboard(Some(owner_hwnd())).is_err() {
             return;
         }
         let _ = EmptyClipboard();
@@ -210,7 +229,7 @@ fn read_text_open() -> Option<Zeroizing<String>> {
 /// 比对完不该在堆上留副本。
 pub fn get_text() -> Option<Zeroizing<String>> {
     unsafe {
-        if OpenClipboard(Some(HWND::default())).is_err() {
+        if OpenClipboard(Some(owner_hwnd())).is_err() {
             return None;
         }
         let result = read_text_open();
@@ -225,7 +244,7 @@ pub fn get_text() -> Option<Zeroizing<String>> {
 /// 把用户刚复制的东西误清掉。
 pub fn clear_if_equals(expected: &str) -> ClearOutcome {
     unsafe {
-        if OpenClipboard(Some(HWND::default())).is_err() {
+        if OpenClipboard(Some(owner_hwnd())).is_err() {
             return ClearOutcome::Unavailable;
         }
         let outcome = match read_text_open() {
