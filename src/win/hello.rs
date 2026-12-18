@@ -65,6 +65,11 @@ pub fn availability() -> Option<bool> {
     }
 }
 
+/// 检测是否已经**超时**(状态 4)——超时可以重探;仍在探测中(0/3)则继续等。
+pub fn probe_timed_out() -> bool {
+    AVAILABILITY.load(Ordering::Relaxed) == 4
+}
+
 /// 在后台线程上真正去问系统(不弹界面)。返回 `None` 表示超时。
 fn check_availability() -> Option<bool> {
     unsafe {

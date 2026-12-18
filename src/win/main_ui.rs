@@ -139,6 +139,11 @@ const TIMER_IDLE_PERIOD: u32 = 5000;
 /// `OpenClipboard` 被占用时,到期清空最多再重试这么多拍(每秒一拍)。
 const MAX_CLIPBOARD_CLEAR_RETRIES: u32 = 30;
 
+/// Hello 可用性探测超时(单次 30 秒)后最多再重探几次。
+/// 冷启动时 WinRT 组件偶尔慢到超时,一次超时就让 Hello 整会话不可用太苛刻;
+/// 但也不能无限重探 —— 到上限就停掉探测定时器,本会话按「不可用」收尾。
+const MAX_HELLO_PROBE_RETRIES: u32 = 3;
+
 /// 自检用的临时窗口:关闭时不保存窗口位置/大小,避免覆盖用户真实的 WindowPlacement。
 static EPHEMERAL_WINDOW: AtomicBool = AtomicBool::new(false);
 
@@ -248,6 +253,8 @@ pub struct MainUi {
     clipboard_retries: u32,
     /// 设备是否支持 Windows Hello(启动时探测一次)。
     hello_available: bool,
+    /// Hello 可用性探测超时后的重探次数(到上限就停掉探测定时器)。
+    hello_probe_retries: u32,
     /// 正在等待指纹验证的数据密钥(验证通过后才用它解锁)。
     /// 用 `Zeroizing`:验证失败或界面切走时会被抹掉,而不是留在堆上。
     pending_hello_dek: Option<Zeroizing<Vec<u8>>>,
@@ -322,6 +329,7 @@ impl MainUi {
             clipboard_deadline: None,
             clipboard_retries: 0,
             hello_available: false,
+            hello_probe_retries: 0,
             pending_hello_dek: None,
         }
     }
@@ -349,23 +357,33 @@ const ALL_CONTROL_IDS: &[usize] = &[
 
 /// 给所有控件套用当前字体(DPI 变化时重新调用)。
 pub fn apply_fonts(hwnd: HWND) {
-    let font = app::state().font;
-    let bold = app::state().font_bold;
-    ui::apply_font_to(hwnd, ALL_CONTROL_IDS, font);
+    let (font, bold, font_icon_lg, font_icon_sm) = {
+        let state = app::state();
+        (
+            state.font,
+            state.font_bold,
+            state.font_icon_lg,
+            state.font_icon_sm,
+        )
+    };
+    let (title_controls, list, bin_list) = {
+        let s = st(hwnd);
+        ([s.unlock_title, s.create_title, s.bin_title], s.list, s.bin_list)
+    };
 
-    let s = st(hwnd);
-    for control in [s.unlock_title, s.create_title, s.bin_title] {
+    ui::apply_font_to(hwnd, ALL_CONTROL_IDS, font);
+    for control in title_controls {
         ui::send_msg(control, WM_SETFONT, bold.0 as usize, 1);
     }
     // 图标控件用专门的图标字体;字体不可用时图标由显示逻辑统一跳过。
-    ui::apply_font_to(hwnd, &[ID_EMPTY_ICON, ID_BIN_EMPTY_ICON], app::state().font_icon_lg);
-    ui::apply_font_to(hwnd, &[ID_SEARCH_ICON], app::state().font_icon_sm);
+    ui::apply_font_to(hwnd, &[ID_EMPTY_ICON, ID_BIN_EMPTY_ICON], font_icon_lg);
+    ui::apply_font_to(hwnd, &[ID_SEARCH_ICON], font_icon_sm);
     // 按钮与分类页签用粗体,列表列头也加粗:动作/标题类信息与正文拉开层级。
     ui::apply_bold_actions(hwnd, bold);
-    ui::listview_bold_header(s.list, bold);
-    ui::listview_bold_header(s.bin_list, bold);
+    ui::listview_bold_header(list, bold);
+    ui::listview_bold_header(bin_list, bold);
 
-    for list in [s.list, s.bin_list] {
+    for list in [list, bin_list] {
         if !list.0.is_null() {
             ui::listview_set_row_height(list, scale(LIST_ROW_H));
         }
@@ -488,7 +506,7 @@ fn init_list(list: HWND, columns: &[ListColDef]) {
 /// `WM_CREATE`:创建全部控件。
 pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     unsafe { ui::attach_state::<MainUi>(hwnd, lparam) };
-    {
+    let (list, bin_list, sort_combo) = {
         let s = st(hwnd);
 
         s.unlock_title = text(hwnd, "解锁密码本", ID_UNLOCK_TITLE);
@@ -590,8 +608,6 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.empty_hint = center_text(hwnd, "还没有条目。点「新建」开始记录。", ID_EMPTY_HINT);
     s.empty_icon = center_text(hwnd, GLYPH_KEY, ID_EMPTY_ICON);
 
-    init_list(s.list, MAIN_LIST_COLUMNS);
-
     s.bin_title = text(hwnd, "回收站", ID_BIN_TITLE);
     s.bin_list = listview(hwnd, ID_BIN_LIST);
     s.bin_restore_btn = button(hwnd, "恢复", BS_PUSHBUTTON, ID_BIN_RESTORE_BTN);
@@ -602,21 +618,25 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.bin_empty_hint = center_text(hwnd, "回收站是空的。", ID_BIN_EMPTY_HINT);
     s.bin_empty_icon = center_text(hwnd, GLYPH_TRASH, ID_BIN_EMPTY_ICON);
 
-    init_list(s.bin_list, BIN_LIST_COLUMNS);
-
         // 网格线与列头画刷是固定色的 GDI 对象:建一次用到底。
         s.grid_brush = ui::create_solid_brush(GRIDLINE);
         s.header_brush = ui::create_solid_brush(HEADER_BG);
 
-        // 列头套一层子类化:系统主题的列头接近白色,整块自绘成浅灰底。
-        ui::subclass_header(ui::listview_get_header(s.list), header_proc);
-        ui::subclass_header(ui::listview_get_header(s.bin_list), header_proc);
+        (s.list, s.bin_list, s.sort_combo)
+    };
 
-        ui::combo_add(s.sort_combo, "更新时间");
-        ui::combo_add(s.sort_combo, "标题");
-        ui::combo_add(s.sort_combo, "分类");
-        ui::combo_set_index(s.sort_combo, 0);
-    }
+    // 插列会像设列宽一样同步向父窗口回发 WM_NOTIFY → on_notify 取 st(hwnd),
+    // 列头子类化与下拉框填充也放到借用结束后。
+    init_list(list, MAIN_LIST_COLUMNS);
+    init_list(bin_list, BIN_LIST_COLUMNS);
+    // 列头套一层子类化:系统主题的列头接近白色,整块自绘成浅灰底。
+    ui::subclass_header(ui::listview_get_header(list), header_proc);
+    ui::subclass_header(ui::listview_get_header(bin_list), header_proc);
+
+    ui::combo_add(sort_combo, "更新时间");
+    ui::combo_add(sort_combo, "标题");
+    ui::combo_add(sort_combo, "分类");
+    ui::combo_set_index(sort_combo, 0);
 
     // 统一套用界面字体(标题用半粗体)。
     apply_fonts(hwnd);
@@ -772,57 +792,193 @@ pub fn layout(hwnd: HWND) {
     ui::redraw_all(hwnd);
 }
 
+/// 表单形态排版所需的控件句柄快照(先拷出、结束 `st(hwnd)` 借用再排版)。
+struct FormControls {
+    title: HWND,
+    hint: HWND,
+    path_label: HWND,
+    path: HWND,
+    pw_label: HWND,
+    pw: HWND,
+    show: HWND,
+    btn: HWND,
+    error: HWND,
+    hello_btn: HWND,
+    forgot_btn: HWND,
+    goto_create_btn: HWND,
+    strength: HWND,
+    pw2_label: HWND,
+    pw2: HWND,
+}
+
 fn layout_inner(hwnd: HWND) {
-    let s = st(hwnd);
     let (cw, ch) = ui::client_size(hwnd);
 
-    let mode = app::state().mode;
+    let (mode, font, font_icon_sm, column_widths) = {
+        let state = app::state();
+        (
+            state.mode,
+            state.font,
+            state.font_icon_sm,
+            state.settings.column_widths.clone(),
+        )
+    };
 
-    // 表单形态:面板限宽并居中,避免最大化后控件被拉得又扁又长。
+    // 先拷出句柄并结束 st(hwnd) 借用再排版:ui::move_to 会同步重绘可见控件,
+    // STATIC 的 WM_PAINT 会向父窗口发 WM_CTLCOLORSTATIC → on_ctlcolor_static
+    // 再次 st(hwnd);设列宽也会同步回发 WM_NOTIFY。持有 &mut MainUi 跨过这些
+    // 调用会形成别名,所以统一先完成快照。
     if mode == Mode::Unlock || mode == Mode::Create {
+        let create = mode == Mode::Create;
+        let controls = {
+            let s = st(hwnd);
+            if create {
+                FormControls {
+                    title: s.create_title,
+                    hint: s.create_hint,
+                    path_label: s.create_path_label,
+                    path: s.create_path,
+                    pw_label: s.create_pw_label,
+                    pw: s.create_pw,
+                    show: s.create_show,
+                    btn: s.create_btn,
+                    error: s.create_error,
+                    hello_btn: HWND::default(),
+                    forgot_btn: HWND::default(),
+                    goto_create_btn: HWND::default(),
+                    strength: s.create_strength,
+                    pw2_label: s.create_pw2_label,
+                    pw2: s.create_pw2,
+                }
+            } else {
+                FormControls {
+                    title: s.unlock_title,
+                    hint: s.unlock_hint,
+                    path_label: s.unlock_path_label,
+                    path: s.unlock_path,
+                    pw_label: s.unlock_pw_label,
+                    pw: s.unlock_pw,
+                    show: s.unlock_show,
+                    btn: s.unlock_btn,
+                    error: s.unlock_error,
+                    hello_btn: s.hello_btn,
+                    forgot_btn: s.forgot_btn,
+                    goto_create_btn: s.goto_create_btn,
+                    strength: HWND::default(),
+                    pw2_label: HWND::default(),
+                    pw2: HWND::default(),
+                }
+            }
+        };
+        // 表单形态:面板限宽并居中,避免最大化后控件被拉得又扁又长。
         let content_h = if mode == Mode::Unlock { 500 } else { 560 };
         let panel_w = scale(560).min((cw - scale(48)).max(scale(320)));
         let x = ((cw - panel_w) / 2).max(scale(16));
         let top = ((ch - scale(content_h)) / 2).clamp(scale(16), scale(140));
-        layout_form(s, x, top, panel_w, mode == Mode::Create);
+        layout_form(&controls, x, top, panel_w, create);
         return;
     }
 
     let pad = scale(20);
 
     if mode == Mode::Bin {
+        let (
+            bin_title,
+            bin_restore_btn,
+            bin_purge_btn,
+            bin_empty_btn,
+            bin_back_btn,
+            bin_list,
+            bin_empty_hint,
+            bin_empty_icon,
+        ) = {
+            let s = st(hwnd);
+            (
+                s.bin_title,
+                s.bin_restore_btn,
+                s.bin_purge_btn,
+                s.bin_empty_btn,
+                s.bin_back_btn,
+                s.bin_list,
+                s.bin_empty_hint,
+                s.bin_empty_icon,
+            )
+        };
         let w = cw - pad * 2;
-        ui::move_to(s.bin_title, pad, pad, w, scale(30));
+        ui::move_to(bin_title, pad, pad, w, scale(30));
         // 操作按钮上移到原来说明文字的位置,列表随之向上扩展。
         let by = pad + scale(36);
-        ui::move_to(s.bin_restore_btn, pad, by, scale(110), scale(34));
-        ui::move_to(s.bin_purge_btn, pad + scale(122), by, scale(120), scale(34));
-        ui::move_to(s.bin_empty_btn, pad + scale(254), by, scale(130), scale(34));
-        ui::move_to(s.bin_back_btn, pad + scale(396), by, scale(120), scale(34));
+        ui::move_to(bin_restore_btn, pad, by, scale(110), scale(34));
+        ui::move_to(bin_purge_btn, pad + scale(122), by, scale(120), scale(34));
+        ui::move_to(bin_empty_btn, pad + scale(254), by, scale(130), scale(34));
+        ui::move_to(bin_back_btn, pad + scale(396), by, scale(120), scale(34));
         let list_y = pad + scale(78);
         let list_h = (ch - list_y - pad).max(scale(80));
-        ui::move_to(s.bin_list, pad, list_y, w, list_h);
+        ui::move_to(bin_list, pad, list_y, w, list_h);
         // 同主列表:空状态提示内缩,避免盖住列表边框(见上面的注释)。
         let overlay_x = pad + scale(3);
         let overlay_w = (w - scale(6)).max(scale(40));
         ui::move_to(
-            s.bin_empty_hint,
+            bin_empty_hint,
             overlay_x,
             list_y + list_h / 2 - scale(12),
             overlay_w,
             scale(24),
         );
         ui::move_to(
-            s.bin_empty_icon,
+            bin_empty_icon,
             overlay_x,
             list_y + list_h / 2 - scale(60),
             overlay_w,
             scale(40),
         );
         let bin_percents: Vec<i32> = BIN_LIST_COLUMNS.iter().map(|c| c.2).collect();
-        set_list_columns(s.bin_list, w, &bin_percents);
+        set_list_columns(bin_list, w, &bin_percents);
         return;
     }
+
+    let (
+        new_btn,
+        gen_btn,
+        bin_btn,
+        taxonomy_btn,
+        transfer_btn,
+        lock_btn,
+        settings_btn,
+        sort_combo,
+        search_icon,
+        search,
+        tag_label,
+        tag_list,
+        cat_tabs,
+        fav_only_btn,
+        list,
+        empty_hint,
+        empty_icon,
+        status,
+    ) = {
+        let s = st(hwnd);
+        (
+            s.new_btn,
+            s.gen_btn,
+            s.bin_btn,
+            s.taxonomy_btn,
+            s.transfer_btn,
+            s.lock_btn,
+            s.settings_btn,
+            s.sort_combo,
+            s.search_icon,
+            s.search,
+            s.tag_label,
+            s.tag_list,
+            s.cat_tabs,
+            s.fav_only_btn,
+            s.list,
+            s.empty_hint,
+            s.empty_icon,
+            s.status,
+        )
+    };
 
     // 已解锁形态
     let margin = scale(10);
@@ -830,18 +986,18 @@ fn layout_inner(hwnd: HWND) {
     let btn_h = scale(30);
     let gap = scale(6);
     let mut x = margin;
-    for b in [s.new_btn, s.gen_btn, s.bin_btn, s.taxonomy_btn, s.transfer_btn] {
+    for b in [new_btn, gen_btn, bin_btn, taxonomy_btn, transfer_btn] {
         ui::move_to(b, x, margin, btn_w, btn_h);
         x += btn_w + gap;
     }
     let right = cw - margin - btn_w;
-    ui::move_to(s.lock_btn, right, margin, btn_w, btn_h);
-    ui::move_to(s.settings_btn, right - btn_w - gap, margin, btn_w, btn_h);
+    ui::move_to(lock_btn, right, margin, btn_w, btn_h);
+    ui::move_to(settings_btn, right - btn_w - gap, margin, btn_w, btn_h);
 
     // 排序下拉移入工具栏(左下角那排操作按钮已删除)
     let sort_w = scale(140);
     ui::move_to(
-        s.sort_combo,
+        sort_combo,
         right - btn_w - gap - sort_w - scale(16),
         margin,
         sort_w,
@@ -852,11 +1008,11 @@ fn layout_inner(hwnd: HWND) {
     // 放大镜放在搜索框**外**的左侧:叠在框内会挡住占位文字。
     // 没有图标字体时不显示放大镜,搜索框贴回左缘。
     let search_icon_w = scale(20);
-    let icon_ok = !app::state().font_icon_sm.is_invalid();
+    let icon_ok = !font_icon_sm.is_invalid();
     let lead = if icon_ok { search_icon_w + scale(6) } else { 0 };
-    ui::move_to(s.search_icon, margin, search_y + scale(4), search_icon_w, search_icon_w);
+    ui::move_to(search_icon, margin, search_y + scale(4), search_icon_w, search_icon_w);
     ui::move_to(
-        s.search,
+        search,
         margin + lead,
         search_y,
         cw - margin * 2 - lead,
@@ -869,9 +1025,9 @@ fn layout_inner(hwnd: HWND) {
 
     // 左侧:标签
     let pane_w = scale(190);
-    ui::move_to(s.tag_label, margin, top, pane_w, scale(20));
+    ui::move_to(tag_label, margin, top, pane_w, scale(20));
     ui::move_to(
-        s.tag_list,
+        tag_list,
         margin,
         top + scale(22),
         pane_w,
@@ -887,13 +1043,13 @@ fn layout_inner(hwnd: HWND) {
     // 「只看收藏」开关贴在页签条右侧,单独占一块:页签条是自绘的、只排一行,放不下时
     // 会把多余的页签直接裁掉,所以这个开关**不能**做成页签。
     // 文字宽度按当前字号量;字体还没就绪时量出 0,用下限兜住,免得标题被裁。
-    let fav_text_w = ui::text_width(hwnd, app::state().font, FAV_ONLY_LABEL).max(scale(56));
+    let fav_text_w = ui::text_width(hwnd, font, FAV_ONLY_LABEL).max(scale(56));
     let fav_h = scale(30);
     let fav_w = (scale(24) + fav_text_w + scale(12)).min(tabs_w / 3);
     let strip_w = (tabs_w - fav_w - scale(10)).max(scale(120));
-    ui::move_to(s.cat_tabs, tabs_x, top, strip_w, tabs_h);
+    ui::move_to(cat_tabs, tabs_x, top, strip_w, tabs_h);
     ui::move_to(
-        s.fav_only_btn,
+        fav_only_btn,
         tabs_x + tabs_w - fav_w,
         top + (tabs_h - fav_h) / 2,
         fav_w,
@@ -903,91 +1059,91 @@ fn layout_inner(hwnd: HWND) {
     let list_y = top + tabs_h + scale(4);
     let list_h = (body_h - tabs_h - scale(4)).max(scale(60));
     // 列表占满整行宽度(开关只占页签那一行,不与列表抢位置)。
-    ui::move_to(s.list, tabs_x, list_y, tabs_w, list_h);
+    ui::move_to(list, tabs_x, list_y, tabs_w, list_h);
     // 空状态提示内缩几像素:它是漂浮在列表之上的,铺满整宽会把它盖在
     // 列表自绘边框上的那一段擦成缺口(「边缘断裂」的根源)。
     let overlay_x = tabs_x + scale(3);
     let overlay_w = (tabs_w - scale(6)).max(scale(40));
     ui::move_to(
-        s.empty_hint,
+        empty_hint,
         overlay_x,
         list_y + list_h / 2 - scale(12),
         overlay_w,
         scale(24),
     );
     ui::move_to(
-        s.empty_icon,
+        empty_icon,
         overlay_x,
         list_y + list_h / 2 - scale(60),
         overlay_w,
         scale(40),
     );
-    if app::state().settings.column_widths.len() == MAIN_LIST_COLUMNS.len() {
-        for (index, &logical_w) in app::state().settings.column_widths.iter().enumerate() {
+    ui::move_to(status, margin, ch - status_h, cw - margin * 2, status_h);
+
+    if column_widths.len() == MAIN_LIST_COLUMNS.len() {
+        for (index, &logical_w) in column_widths.iter().enumerate() {
             let target_w = scale(logical_w).max(scale(20));
-            if ui::listview_get_column_width(s.list, index as i32) != target_w {
-                ui::listview_set_column_width(s.list, index as i32, target_w);
+            if ui::listview_get_column_width(list, index as i32) != target_w {
+                ui::listview_set_column_width(list, index as i32, target_w);
             }
         }
     } else {
         let percents: Vec<i32> = MAIN_LIST_COLUMNS.iter().map(|c| c.2).collect();
-        set_list_columns(s.list, tabs_w, &percents);
+        set_list_columns(list, tabs_w, &percents);
     }
-
-    ui::move_to(s.status, margin, ch - status_h, cw - margin * 2, status_h);
 }
 
 /// 表单形态的排版:一个限宽的竖直列。
-fn layout_form(s: &MainUi, x: i32, mut y: i32, w: i32, create: bool) {
+fn layout_form(s: &FormControls, x: i32, mut y: i32, w: i32, create: bool) {
     let label_h = scale(20);
     let field_h = scale(30);
 
     if !create {
-        ui::move_to(s.unlock_title, x, y, w, scale(32));
+        ui::move_to(s.title, x, y, w, scale(32));
         y += scale(42);
-        ui::move_to(s.unlock_hint, x, y, w, scale(44));
+        ui::move_to(s.hint, x, y, w, scale(44));
         y += scale(54);
-        ui::move_to(s.unlock_path_label, x, y, w, label_h);
+        ui::move_to(s.path_label, x, y, w, label_h);
         y += label_h + scale(4);
-        ui::move_to(s.unlock_path, x, y, w, scale(22));
+        ui::move_to(s.path, x, y, w, scale(22));
         y += scale(36);
-        ui::move_to(s.unlock_pw_label, x, y, w, label_h);
+        ui::move_to(s.pw_label, x, y, w, label_h);
         y += label_h + scale(4);
-        ui::move_to(s.unlock_pw, x, y, w, field_h);
+        ui::move_to(s.pw, x, y, w, field_h);
         y += field_h + scale(8);
-        ui::move_to(s.unlock_show, x, y, scale(140), scale(24));
+        ui::move_to(s.show, x, y, scale(140), scale(24));
         y += scale(42);
-        ui::move_to(s.unlock_btn, x, y, scale(150), scale(36));
+        ui::move_to(s.btn, x, y, scale(150), scale(36));
         ui::move_to(s.hello_btn, x + scale(166), y, scale(250), scale(36));
         y += scale(50);
         ui::move_to(s.forgot_btn, x, y, scale(150), scale(30));
         ui::move_to(s.goto_create_btn, x + scale(166), y, scale(160), scale(30));
         y += scale(44);
-        ui::move_to(s.unlock_error, x, y, w, scale(48));
+        ui::move_to(s.error, x, y, w, scale(48));
     } else {
-        ui::move_to(s.create_title, x, y, w, scale(32));
+        ui::move_to(s.title, x, y, w, scale(32));
         y += scale(42);
-        ui::move_to(s.create_hint, x, y, w, scale(44));
+        ui::move_to(s.hint, x, y, w, scale(44));
         y += scale(54);
-        ui::move_to(s.create_path_label, x, y, w, label_h);
+        ui::move_to(s.path_label, x, y, w, label_h);
         y += label_h + scale(4);
-        ui::move_to(s.create_path, x, y, w, scale(22));
+        ui::move_to(s.path, x, y, w, scale(22));
         y += scale(36);
-        ui::move_to(s.create_pw_label, x, y, w, label_h);
+        ui::move_to(s.pw_label, x, y, w, label_h);
         y += label_h + scale(4);
-        ui::move_to(s.create_pw, x, y, w, field_h);
+        ui::move_to(s.pw, x, y, w, field_h);
         y += field_h + scale(8);
-        ui::move_to(s.create_show, x, y, scale(140), scale(24));
+        ui::move_to(s.show, x, y, scale(140), scale(24));
         y += scale(32);
-        ui::move_to(s.create_strength, x, y, w, scale(22));
+        ui::move_to(s.strength, x, y, w, scale(22));
         y += scale(32);
-        ui::move_to(s.create_pw2_label, x, y, w, label_h);
+        ui::move_to(s.pw2_label, x, y, w, label_h);
         y += label_h + scale(4);
-        ui::move_to(s.create_pw2, x, y, w, field_h);
+        ui::move_to(s.pw2, x, y, w, field_h);
         y += field_h + scale(18);
-        ui::move_to(s.create_btn, x, y, scale(180), scale(36));
+        ui::move_to(s.btn, x, y, scale(180), scale(36));
         y += scale(50);
-        ui::move_to(s.create_error, x, y, w, scale(48));
+        ui::move_to(s.error, x, y, w, scale(48));
     }
 }
 
@@ -2375,6 +2531,21 @@ pub fn on_timer(hwnd: HWND, id: usize) {
         TIMER_HELLO_PROBE => {
             // 后台可用性检测出结果了就刷新一次,然后停掉这个短命定时器。
             let Some(available) = hello::availability() else {
+                // 还没出结果:仍在探测中就继续等;已经超时则限次重探,
+                // 重探几次都超时就停表 —— 否则这个 200ms 定时器会整会话空转,
+                // 而 Hello 也会因为一次慢启动整会话不可用。
+                if hello::probe_timed_out() {
+                    let retries = {
+                        let s = st(hwnd);
+                        s.hello_probe_retries = s.hello_probe_retries.saturating_add(1);
+                        s.hello_probe_retries
+                    };
+                    if retries > MAX_HELLO_PROBE_RETRIES {
+                        ui::kill_timer(hwnd, TIMER_HELLO_PROBE);
+                    } else {
+                        hello::probe_availability();
+                    }
+                }
                 return;
             };
             // 有模态对话框开着就先不动主窗口(apply_mode 会重排布局、还可能抢焦
@@ -2717,14 +2888,17 @@ fn create_vault(hwnd: HWND) {
         apply_mode(hwnd);
     }
     // 创建成功后清掉隐藏创建表单里的主密码副本并恢复遮蔽。
-    {
+    // 清空密码框会同步触发 EN_CHANGE(ID_CREATE_PW) → on_command 再取一次
+    // st(hwnd),所以先拷出句柄、结束借用再动控件。
+    let (create_pw, create_pw2, create_show) = {
         let s = st(hwnd);
-        ui::set_text(s.create_pw, "");
-        ui::set_text(s.create_pw2, "");
-        ui::set_password_char(s.create_pw, Some(MASK_CHAR));
-        ui::set_password_char(s.create_pw2, Some(MASK_CHAR));
-        ui::set_checked(s.create_show, false);
-    }
+        (s.create_pw, s.create_pw2, s.create_show)
+    };
+    ui::set_text(create_pw, "");
+    ui::set_text(create_pw2, "");
+    ui::set_password_char(create_pw, Some(MASK_CHAR));
+    ui::set_password_char(create_pw2, Some(MASK_CHAR));
+    ui::set_checked(create_show, false);
 }
 
 /// 锁定密码本。
@@ -2763,7 +2937,7 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
     dpapi::invalidate_on_lock();
     app::state().mode = Mode::Unlock;
 
-    let (list, bin_list, search, tag_list, status, unlock_pw) = {
+    let (list, bin_list, search, status, unlock_pw) = {
         let s = st(hwnd);
         s.pending_hello_dek = None;
         s.rows.clear();
@@ -2771,16 +2945,21 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
         s.row_cells.clear();
         s.row_chips.clear();
         s.bin_row_cells.clear();
-        s.category_names.clear();
         for buf in &mut s.disp_buffers {
             buf.clear();
         }
-        (s.list, s.bin_list, s.search, s.tag_list, s.status, s.unlock_pw)
+        // 分类页签与标签列表**不清**:`refresh_filters` 按名字恢复上次的选中,
+        // 清掉影子副本只会让解锁后退回「全部」,而「只看收藏」却照常恢复。
+        // 代价:锁定期间分类名与标签名仍留在隐藏控件的文本和进程内存里
+        // (页签控件本来就一直留着分类名,清副本并没有擦掉任何东西)。
+        // 需要「锁定即抹掉筛选上下文」的更强口径时,得改成只记选中名再清控件。
+        (s.list, s.bin_list, s.search, s.status, s.unlock_pw)
     };
 
     reset_unlock_form(hwnd);
+    // 搜索框是自由文本(用户可能顺手粘过敏感内容),锁定时清掉;
+    // 它清空后不会让列表看起来「莫名其妙少了一半」,因为本来就是空的。
     ui::set_text(search, "");
-    ui::listbox_clear(tag_list);
     ui::listview_set_item_count(list, 0);
     ui::listview_set_item_count(bin_list, 0);
     ui::listview_clean_repaint(list);

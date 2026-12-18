@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 日志文件名(放在数据库/程序所在目录)。
 pub const FILE_NAME: &str = "pnb.log";
@@ -24,6 +24,14 @@ static PATH_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static CACHED_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static IN_CRASH: AtomicBool = AtomicBool::new(false);
 static TIMESTAMP_FORMATTER: OnceLock<fn() -> String> = OnceLock::new();
+/// 轮转被外部程序挡住(编辑器/同步盘占着日志文件,改名被拒)时的退避:
+/// 记下 (被挡住的路径, 下次允许再试轮转的时刻)。退避期内直接追加,
+/// 宁可短暂超限也不让日志静默停摆;占用解除后下一次轮转会把它修剪回上限。
+///
+/// 用 `Instant` 而不是墙上时间:后者被 NTP 校时或手动回拨后,`now < until` 会一直
+/// 成立到时钟追平为止,退避就会被拉得远超 5 秒,日志文件跟着一直涨。
+static ROTATION_BACKOFF: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
+const ROTATION_BACKOFF_DURATION: Duration = Duration::from_secs(5);
 
 /// 安装时间戳格式化函数(Windows 层安装本地时间;未安装时退回 UTC)。
 pub fn set_timestamp_formatter(formatter: fn() -> String) {
@@ -115,28 +123,37 @@ pub fn crash_bytes(bytes: &[u8]) {
         }
     };
 
-    let override_guard = match PATH_OVERRIDE.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    };
-    if let Some(ref guard) = override_guard
-        && let Some(path) = guard.as_deref()
-    {
-        write_crash_raw(path, bytes);
-    } else if override_guard.is_some() {
-        let cached_guard = match CACHED_PATH.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        };
-        if let Some(ref guard) = cached_guard
-            && let Some(path) = guard.as_deref()
-        {
-            write_crash_raw(path, bytes);
+    // 全程只借引用、不 clone 路径:这条路径要在堆已损坏 / OOM 触发的异常里也能跑完,
+    // 多一次分配就多一次二次崩溃的机会。
+    match PATH_OVERRIDE.try_lock() {
+        Ok(guard) => write_crash_with_override(&guard, bytes),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let guard = poisoned.into_inner();
+            write_crash_with_override(&guard, bytes);
         }
+        // 覆盖锁被占用时无从判断有没有覆盖路径,但宁可写到缓存路径也不能把崩溃记录
+        // 丢掉 —— 拿不到锁就放弃等于静默丢日志。(覆盖路径只在测试里设,线上恒为 None。)
+        Err(std::sync::TryLockError::WouldBlock) => write_crash_to_cached(bytes),
     }
     IN_CRASH.store(false, Ordering::SeqCst);
+}
+
+fn write_crash_with_override(override_path: &Option<PathBuf>, bytes: &[u8]) {
+    match override_path.as_deref() {
+        Some(path) => write_crash_raw(path, bytes),
+        None => write_crash_to_cached(bytes),
+    }
+}
+
+fn write_crash_to_cached(bytes: &[u8]) {
+    let guard = match CACHED_PATH.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(path) = guard.as_deref() {
+        write_crash_raw(path, bytes);
+    }
 }
 
 fn write_crash_raw(path: &Path, bytes: &[u8]) {
@@ -234,10 +251,14 @@ fn append_entry(path: &Path, line: &str) -> std::io::Result<()> {
         Err(e) => return Err(e),
     };
 
-    if existing_len == 0 || existing_len.saturating_add(incoming.len() as u64) <= MAX_BYTES as u64 {
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(incoming)?;
-        return Ok(());
+    if existing_len == 0 || existing_len.saturating_add(incoming.len() as u64) <= MAX_BYTES as u64
+    {
+        return append_raw(path, incoming);
+    }
+
+    // 轮转需要改名顶替原文件;文件正被别的程序占用时改不了,先看退避期。
+    if rotation_deferred(path) {
+        return append_raw(path, incoming);
     }
 
     // 有界读取:即使外部把日志撑到数百 MB,轮转也只从末尾读最多 MAX_BYTES 字节。
@@ -265,7 +286,45 @@ fn append_entry(path: &Path, line: &str) -> std::io::Result<()> {
         data.drain(..cut);
     }
 
-    write_replaced(path, &data)
+    if write_replaced(path, &data).is_err() {
+        // 轮转失败(典型是日志正被编辑器/同步盘占用,改名被拒):原文件没被动过,
+        // 退回直接追加。日志是排障工具,宁可短暂超限也不能在用户最需要它的时候
+        // 静默停摆;退避期内不再重试,免得每条日志都白读白写一遍 100 KiB。
+        defer_rotation(path);
+        return append_raw(path, incoming);
+    }
+    clear_rotation_deferral(path);
+    Ok(())
+}
+
+fn append_raw(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(bytes)
+}
+
+fn rotation_deferred(path: &Path) -> bool {
+    let slot = ROTATION_BACKOFF
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.as_ref()
+        .is_some_and(|(blocked, until)| blocked == path && Instant::now() < *until)
+}
+
+fn defer_rotation(path: &Path) {
+    let until = Instant::now() + ROTATION_BACKOFF_DURATION;
+    let mut slot = ROTATION_BACKOFF
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some((path.to_path_buf(), until));
+}
+
+fn clear_rotation_deferral(path: &Path) {
+    let mut slot = ROTATION_BACKOFF
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref().is_some_and(|(blocked, _)| blocked == path) {
+        *slot = None;
+    }
 }
 
 fn read_tail(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
@@ -338,6 +397,16 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
+    /// 动到 `PATH_OVERRIDE` / `CACHED_PATH` / `ENABLED` 这几个全局量的用例必须串行:
+    /// 测试是并行跑的,两个用例同时改覆盖路径会互相看到对方的状态。
+    static GLOBAL_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn global_state_lock() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn temp_log(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "pnb-log-{tag}-{}-{}",
@@ -409,6 +478,7 @@ mod tests {
 
     #[test]
     fn disabled_switch_writes_nothing_even_if_path_override_set() {
+        let _serial = global_state_lock();
         let dir = std::env::temp_dir().join(format!(
             "pnb-log-disabled-{}-{}",
             std::process::id(),
@@ -472,5 +542,54 @@ mod tests {
         assert!(text.ends_with('\n'));
         assert!(text.contains("你好世界") || text.contains("你好"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn blocked_rotation_appends_instead_of_dropping_and_recovers() {
+        let path = temp_log("blocked-rotate");
+        fs::write(&path, "a".repeat(MAX_BYTES)).unwrap();
+
+        // 模拟「日志正被外部程序占用,轮转改名被拒」之后的退避期。
+        defer_rotation(&path);
+        append_entry(&path, "轮转被挡住\n").unwrap();
+        let len = fs::metadata(&path).unwrap().len() as usize;
+        assert!(len > MAX_BYTES, "退避期内应直接追加,而不是丢掉这条日志");
+        assert!(fs::read_to_string(&path).unwrap().ends_with("轮转被挡住\n"));
+
+        // 占用解除后下一次写入照常轮转,把超限的部分修剪回上限。
+        clear_rotation_deferral(&path);
+        append_entry(&path, "恢复后\n").unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.len() <= MAX_BYTES);
+        assert!(String::from_utf8(bytes).unwrap().contains("恢复后"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn crash_bytes_falls_back_to_cached_path_when_override_lock_is_busy() {
+        let _serial = global_state_lock();
+        let path = temp_log("crash-fallback");
+        let dir = path.parent().unwrap().to_path_buf();
+        let cached = dir.join("cached.log");
+        let overridden = dir.join("override.log");
+        cache_default_path(cached.clone());
+        set_path_override(Some(overridden.clone()));
+        set_enabled(true);
+
+        // 同一线程先占住锁:try_lock 会返回 WouldBlock,不会自死锁。
+        let guard = PATH_OVERRIDE.lock().unwrap();
+        crash_bytes(b"crash-line\n");
+        drop(guard);
+
+        assert!(
+            fs::read_to_string(&cached).unwrap().contains("crash-line"),
+            "覆盖锁被占用时应回落缓存路径,而不是丢弃崩溃记录"
+        );
+        assert!(!overridden.exists(), "不该写到拿不到锁的覆盖路径");
+
+        set_enabled(false);
+        set_path_override(None);
+        *CACHED_PATH.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -264,16 +264,6 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
     ui::accent_button(hwnd, "保存", BS_DEFPUSHBUTTON, ID_SAVE, (572, 420, BUTTON_W, 36));
     ctl("BUTTON", "取消", WS_TABSTOP | BS_PUSHBUTTON, 0, hwnd, ID_CANCEL, (680, 420, BUTTON_W, 36));
 
-    // 填入现有数据。
-    let result = s.result.clone();
-    ui::set_text(s.title, &result.title);
-    ui::set_text(s.username, &result.username);
-    ui::set_text(s.password, &result.password);
-    ui::set_text(s.url, &result.url);
-    ui::set_text(s.api_key, &result.api_key);
-    ui::set_text(s.api_endpoint, &result.api_endpoint);
-    ui::set_text(s.notes, &result.notes);
-
     // 分类:只能从已创建的里面选,第一项是「未分类」。
     let current_category = s.result.category.clone();
     let available_categories = s.categories.clone();
@@ -342,7 +332,22 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         font,
     );
 
-    // update_strength 会重新 st(hwnd),放到最后调用:上面的 s 到这里已不再使用。
+    // 填入现有数据。给密码框赋值会同步触发 EN_CHANGE(ID_PW) → update_strength
+    // 再取一次 st(hwnd),所以必须等 s 不再使用之后才做:句柄先拷出来。
+    let result = s.result.clone();
+    let (title, username, password, url, api_key, api_endpoint, notes) = (
+        s.title, s.username, s.password, s.url, s.api_key, s.api_endpoint, s.notes,
+    );
+    ui::set_text(title, &result.title);
+    ui::set_text(username, &result.username);
+    ui::set_text(password, &result.password);
+    ui::set_text(url, &result.url);
+    ui::set_text(api_key, &result.api_key);
+    ui::set_text(api_endpoint, &result.api_endpoint);
+    ui::set_text(notes, &result.notes);
+
+    // EN_CHANGE 已经顺带跑过一次 update_strength;这里再显式跑一次,
+    // 保证「新建条目」这条没有触发 EN_CHANGE 的路径也刷新强度行。
     update_strength(hwnd);
     ui::set_focus(st(hwnd).title);
 }

@@ -613,6 +613,9 @@ fn core_checks() -> usize {
         let csv_path = dir.join("selftest-export.csv");
         let json_path = dir.join("selftest-export.json");
         let target_path = dir.join("selftest-import.pkk");
+        // 上次自检被中断时可能留下残留,而 create_new 现在是「存在即失败」的原子创建:
+        // 不先清掉的话,导入相关检查会静默变成 SKIP 而不是 FAIL。
+        let _ = std::fs::remove_file(&target_path);
         let chrome_path = dir.join("selftest-chrome.csv");
         let gbk_path = dir.join("selftest-gbk.csv");
 

@@ -8,7 +8,7 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, GetDlgCtrlID, GetMessageW, GetWindowLongPtrW,
+    DispatchMessageW, EnumChildWindows, GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, IsChild,
     IsDialogMessageW, IsWindow, IsWindowVisible, MSG, PostQuitMessage, SendMessageW,
     TranslateMessage, WINDOW_LONG_PTR_INDEX,
 };
@@ -81,15 +81,21 @@ fn default_enter(hwnd: HWND, msg: &MSG) -> bool {
         return false;
     }
 
-    // 多行编辑框(备注)里回车留给控件自行换行,不触发默认按钮。
-    // 焦点落在按钮/复选框上时,回车应当点击当前控件而不是误触默认按钮。
     let focus = unsafe { GetFocus() };
-    if !focus.is_invalid() {
-        if focus != hwnd && ui::is_button(focus) {
+    // 焦点必须属于本对话框:否则回车会点中别的窗口(例如被禁用的属主)上的按钮。
+    if !focus.is_invalid() && unsafe { IsChild(hwnd, focus) }.as_bool() {
+        let style = unsafe { GetWindowLongPtrW(focus, WINDOW_LONG_PTR_INDEX(GWL_STYLE)) } as u32;
+        // 只有**推送按钮**才吃掉回车(Win32 惯例)。复选框/单选框/分组框同样是
+        // Button 类,但回车点它们只是翻转勾选,会让「回车确认」永远按不到默认按钮
+        // —— 恢复码弹窗的初始焦点就在「我已妥善保存」复选框上,回车只会反复勾选。
+        if ui::is_button(focus)
+            && matches!(style & BS_TYPEMASK, BS_PUSHBUTTON | BS_DEFPUSHBUTTON)
+            && unsafe { IsWindowEnabled(focus) }.as_bool()
+        {
             ui::send_msg(focus, BM_CLICK, 0, 0);
             return true;
         }
-        let style = unsafe { GetWindowLongPtrW(focus, WINDOW_LONG_PTR_INDEX(GWL_STYLE)) } as u32;
+        // 多行编辑框(备注)里回车留给控件自行换行,不触发默认按钮。
         if style & ES_MULTILINE != 0 && style & ES_WANTRETURN != 0 {
             return false;
         }

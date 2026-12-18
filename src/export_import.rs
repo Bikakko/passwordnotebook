@@ -305,7 +305,7 @@ impl ImportOutcome {
 /// 把整库导出成文本。返回 `Zeroizing<String>`:内容是明文,离开作用域即被抹掉。
 pub fn export(document: &Document, format: Format, options: ExportOptions) -> Result<Zeroizing<String>> {
     match format {
-        Format::Csv => Ok(export_csv(document, options)),
+        Format::Csv => export_csv(document, options),
         Format::Json => export_json(document, options),
     }
 }
@@ -403,10 +403,35 @@ fn lower(value: &str) -> String {
     value.trim().to_lowercase()
 }
 
+/// 标签名里是否含有「导出成 CSV 再导入会被拆开」的字符。
+///
+/// 导出把一个条目的标签用 [`TAG_SEPARATOR`] 拼进一个单元格,导入再按
+/// `;` / `|` / 换行拆开;含这些字符的标签往返一次会悄悄变成两个标签。
+/// 其余控制字符(回车、制表符等)会被 CSV 引号原样带过去,不需要拦。
+pub fn tag_name_breaks_csv(name: &str) -> bool {
+    name.contains([TAG_SEPARATOR, '|', '\n'])
+}
+
 /// CSV 不承载收藏状态,表头固定为 [`CSV_HEADER`];`Password` 与 `ApiKey` 两列
 /// 随导出选项成对省略——不含凭据的导出不该漏出任何一种。要连收藏一起备份,
 /// 用 JSON 或加密的 `.pkk` 副本。
-fn export_csv(document: &Document, options: ExportOptions) -> Zeroizing<String> {
+fn export_csv(document: &Document, options: ExportOptions) -> Result<Zeroizing<String>> {
+    // active_entries 会分配一份 Vec 并做全量排序(带 to_lowercase):只取一次,校验与输出共用。
+    let entries = active_entries(document);
+
+    // 标签含分隔符时宁可不导出:悄悄把它们拆散比让用户重做一遍更糟。
+    // 错误文案只给条数,不带标签名 —— 它会进运行日志,不能带上条目内容。
+    let broken = entries
+        .iter()
+        .filter(|entry| entry.tags.iter().any(|tag| tag_name_breaks_csv(tag)))
+        .count();
+    if broken > 0 {
+        return Err(VaultError::Invalid(format!(
+            "有 {broken} 个条目的标签含有 ; | 或换行，导出为 CSV 会把这些标签拆散。\
+             请先改名，或改用 JSON 导出（JSON 不受影响）。"
+        )));
+    }
+
     // 带 BOM:否则 Excel 会把中文按本地代码页解读成乱码。
     // 整个输出缓冲纳入 Zeroizing,单元格直接追加,不再为每个字段/cells/line
     // 生成一批未清零的明文副本(密码与 API 密钥也在其中)。
@@ -420,7 +445,7 @@ fn export_csv(document: &Document, options: ExportOptions) -> Zeroizing<String> 
     out.push_str("\r\n");
     let tag_separator = TAG_SEPARATOR.to_string();
 
-    for entry in active_entries(document) {
+    for entry in &entries {
         let tags_joined = entry.tags.join(&tag_separator);
         let mut cells: Vec<&str> = vec![entry.title.as_str(), entry.username.as_str()];
         if options.include_secrets {
@@ -443,7 +468,7 @@ fn export_csv(document: &Document, options: ExportOptions) -> Zeroizing<String> 
         }
         out.push_str("\r\n");
     }
-    out
+    Ok(out)
 }
 
 /// 单个 CSV 单元格:先做公式注入防护,再按 RFC 4180 决定是否加引号;
@@ -788,7 +813,8 @@ fn apply_field(entry: &mut Entry, field: Field, value: FieldValue) {
     }
 }
 
-/// 拆分一段标签文本,去重且有界地并入列表(跨数组元素、跨同名列/键之间共享计数与去重集)。
+/// 拆分一段标签文本(CSV 单元格与 JSON 字符串形式),去重且有界地并入列表
+/// (跨同名字段/键之间共享计数与去重集)。
 fn push_tags_bounded(
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
@@ -796,18 +822,32 @@ fn push_tags_bounded(
     value: &str,
 ) -> std::result::Result<(), &'static str> {
     for part in value.split([TAG_SEPARATOR, '|', '\n']) {
-        let tag = part.trim();
-        if tag.is_empty() {
-            continue;
-        }
-        *count += 1;
-        if *count > MAX_TAGS_PER_FIELD {
-            return Err("单个条目的标签数量太多。");
-        }
-        let key = tag.to_ascii_lowercase();
-        if seen.insert(key) {
-            out.push(tag.to_string());
-        }
+        push_literal_tag_bounded(out, seen, count, part)?;
+    }
+    Ok(())
+}
+
+/// 把单个标签按字面量并入:只去首尾空白、去重、计上限,不再按分隔符拆分。
+///
+/// JSON 用数组承载标签,数组元素里的 `;` / `|` / 换行属于标签本身。旧版本允许
+/// 建出含这些字符的标签,JSON 备份必须能原样还原(CSV 导出会明确拒绝并提示改名)。
+fn push_literal_tag_bounded(
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    count: &mut usize,
+    value: &str,
+) -> std::result::Result<(), &'static str> {
+    let tag = value.trim();
+    if tag.is_empty() {
+        return Ok(());
+    }
+    *count += 1;
+    if *count > MAX_TAGS_PER_FIELD {
+        return Err("单个条目的标签数量太多。");
+    }
+    let key = tag.to_ascii_lowercase();
+    if seen.insert(key) {
+        out.push(tag.to_string());
     }
     Ok(())
 }
@@ -1464,7 +1504,8 @@ impl<'de> Visitor<'de> for TagsVisitor<'_> {
             }
             let text = scalar.text();
             if !text.is_empty() {
-                push_tags_bounded(self.out, self.seen, self.values, &text)
+                // 数组元素是独立标签:保留其中的 `;` / `|` / 换行,不拆成多个。
+                push_literal_tag_bounded(self.out, self.seen, self.values, &text)
                     .map_err(de::Error::custom)?;
             }
         }
@@ -1710,7 +1751,7 @@ mod tests {
     #[test]
     fn csv_round_trips_all_fields() {
         let document = sample_document();
-        let text = export_csv(&document, ExportOptions::default());
+        let text = export_csv(&document, ExportOptions::default()).unwrap();
         let parsed = parse_csv(&text).unwrap();
 
         assert_eq!(parsed.len(), 2, "回收站条目不应被导出");
@@ -1726,7 +1767,7 @@ mod tests {
 
     #[test]
     fn csv_has_bom_and_crlf() {
-        let text = export_csv(&sample_document(), ExportOptions::default());
+        let text = export_csv(&sample_document(), ExportOptions::default()).unwrap();
         assert!(text.starts_with('\u{feff}'));
         assert!(text.contains("\r\n"));
         assert!(text.starts_with(
@@ -1742,7 +1783,8 @@ mod tests {
             ExportOptions {
                 include_secrets: false,
             },
-        );
+        )
+        .unwrap();
         assert!(!text.contains("secret"), "密码不该写出");
         assert!(!text.contains("sk-abc"), "API 密钥不该写出");
         assert!(text.starts_with(
@@ -1774,7 +1816,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = export_csv(&document, ExportOptions::default());
+        let text = export_csv(&document, ExportOptions::default()).unwrap();
         assert!(text.contains("'=cmd"));
         assert!(text.contains("'@SUM"));
 
@@ -1798,7 +1840,7 @@ mod tests {
             });
         }
 
-        let text = export_csv(&document, ExportOptions::default());
+        let text = export_csv(&document, ExportOptions::default()).unwrap();
         let parsed = parse_csv(&text).unwrap();
         for (entry, value) in parsed.iter().zip(values.iter()) {
             assert_eq!(&entry.username, value);
@@ -1921,7 +1963,7 @@ mod tests {
             ..Default::default()
         });
 
-        let text = export_csv(&document, ExportOptions::default());
+        let text = export_csv(&document, ExportOptions::default()).unwrap();
         let via_parse = parse(&text, None).unwrap();
         assert_eq!(via_parse[0].username, "'=user");
         assert_eq!(via_parse[0].password.as_str(), "'=pw");
@@ -1963,13 +2005,15 @@ mod tests {
                 api_key: Zeroizing::new((*value).to_string()),
                 api_endpoint: (*value).to_string(),
                 category: (*value).to_string(),
-                tags: vec![(*value).to_string()],
+                // 标签本身不能含分隔符(见 tag_name_breaks_csv):先按导入的口径拆好,
+                // 导出再拼回去才恒等。含分隔符的原始标签由下面的拒绝导出用例覆盖。
+                tags: split_tags(value),
                 notes: (*value).to_string(),
                 ..Default::default()
             });
         }
 
-        let text = export_csv(&document, ExportOptions::default());
+        let text = export_csv(&document, ExportOptions::default()).unwrap();
         let parsed = parse_csv(&text).unwrap();
         assert_eq!(parsed.len(), NASTY.len());
 
@@ -2045,13 +2089,13 @@ mod tests {
                 api_key: Zeroizing::new(api_key),
                 api_endpoint,
                 category,
-                tags: vec![tags],
+                tags: split_tags(&tags),
                 notes,
                 ..Default::default()
             });
         }
 
-        let text = export_csv(&document, ExportOptions::default());
+        let text = export_csv(&document, ExportOptions::default()).unwrap();
         let parsed = parse_csv(&text).unwrap();
         assert_eq!(parsed.len(), expected.len(), "行数应保持不变");
 
@@ -2210,7 +2254,7 @@ mod tests {
     fn csv_export_has_no_favorite_column() {
         let mut document = sample_document();
         document.entries[0].favorite = true;
-        let text = export_csv(&document, ExportOptions::default());
+        let text = export_csv(&document, ExportOptions::default()).unwrap();
         assert!(!text.to_lowercase().contains("favorite"), "CSV 表头固定 9 列,不含收藏");
         let parsed = parse_csv(&text).unwrap();
         assert!(parsed.iter().all(|e| !e.favorite), "CSV 不承载收藏");
@@ -2529,5 +2573,86 @@ mod tests {
         let parsed = parse_csv(text).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].password.as_str(), "   ");
+    }
+
+    #[test]
+    fn csv_export_refuses_tags_that_would_be_split_on_reimport() {
+        let mut document = Document::default();
+        document.entries.push(Entry {
+            title: "正常".into(),
+            tags: vec!["a".into(), "b".into()],
+            ..Default::default()
+        });
+        assert!(export_csv(&document, ExportOptions::default()).is_ok());
+
+        for bad in ["a;b", "a|b", "换行\n内"] {
+            let mut document = Document::default();
+            document.entries.push(Entry {
+                title: "含分隔符".into(),
+                tags: vec![bad.to_string()],
+                ..Default::default()
+            });
+            let err = export_csv(&document, ExportOptions::default())
+                .expect_err("含分隔符的标签导出为 CSV 会丢标签,必须拒绝");
+            let message = err.to_string();
+            assert!(message.contains("1 个条目"), "{message}");
+            // 错误文案会进运行日志,不能带上标签名。
+            assert!(!message.contains(bad), "错误文案不该带上标签内容:{message}");
+            // JSON 用数组承载标签,导出与回导都应原样保留。
+            let json = export_json(&document, ExportOptions::default()).unwrap();
+            let reparsed = parse_json(&json).unwrap();
+            assert_eq!(
+                reparsed[0].tags,
+                vec![bad.to_string()],
+                "JSON 应原样还原标签:{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_array_tags_keep_separators_while_string_form_still_splits() {
+        let array = parse_json(r#"[{"title":"A","tags":["a;b","x|y","换行\n内"]}]"#).unwrap();
+        assert_eq!(
+            array[0].tags,
+            vec!["a;b".to_string(), "x|y".to_string(), "换行\n内".to_string()]
+        );
+
+        // 旧式字符串标签仍按分隔符拆开,保持既有兼容行为。
+        let string_form = parse_json(r#"[{"title":"A","tags":"a|b;c"}]"#).unwrap();
+        assert_eq!(
+            string_form[0].tags,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn json_round_trip_preserves_legacy_tags_with_separators() {
+        let mut document = Document {
+            tags: vec!["a;b".into(), "正常".into()],
+            ..Default::default()
+        };
+        document.entries.push(Entry {
+            title: "旧条目".into(),
+            tags: vec!["a;b".into(), "正常".into()],
+            ..Default::default()
+        });
+
+        let json = export_json(&document, ExportOptions::default()).unwrap();
+        let parsed = parse(&json, Some(Format::Json)).unwrap();
+        assert_eq!(parsed.entries[0].tags, vec!["a;b".to_string(), "正常".to_string()]);
+        assert!(parsed.tags.contains(&"a;b".to_string()));
+    }
+
+    #[test]
+    fn tag_name_breaks_csv_covers_the_import_separators() {
+        assert!(tag_name_breaks_csv("a;b"));
+        assert!(tag_name_breaks_csv("a|b"));
+        assert!(tag_name_breaks_csv("a\nb"));
+        assert!(!tag_name_breaks_csv("普通标签"));
+        assert!(!tag_name_breaks_csv("a,b"));
+        assert!(!tag_name_breaks_csv("a b"));
+        // 回车与制表符会被 CSV 引号原样带过去,导入也不拆,不必拦。
+        assert!(!tag_name_breaks_csv("a\rb"));
+        assert!(!tag_name_breaks_csv("a\tb"));
     }
 }

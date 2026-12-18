@@ -802,6 +802,7 @@ impl VaultService {
 
     pub fn add_tag(&mut self, name: &str) -> Result<()> {
         let name = trimmed_name(name)?;
+        reject_tag_separators(name)?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         reject_duplicate(&document.tags, name, "该标签已存在。")?;
         document.tags.push(name.to_string());
@@ -811,6 +812,7 @@ impl VaultService {
     pub fn rename_tag(&mut self, old: &str, new: &str) -> Result<()> {
         let old = old.trim();
         let new = trimmed_name(new)?;
+        reject_tag_separators(new)?;
         if old == new {
             return Ok(());
         }
@@ -989,6 +991,26 @@ fn trimmed_name(name: &str) -> Result<&str> {
         return Err(VaultError::Invalid("名称不能为空。".into()));
     }
     Ok(name)
+}
+
+/// 标签名不允许含 CSV 往返会拆开它的字符(`;` / `|` / 换行)。
+///
+/// 导出 CSV 时一个条目的标签是用 `;` 拼进一个单元格的,导入再按 `;` `|` 换行拆开;
+/// 含这些字符的标签往返一次会悄悄变成两个。
+///
+/// 只在**分类/标签管理入口**(`add_tag` / `rename_tag`)拦,其余路径刻意放行:
+/// - `import_entries`:旧 JSON 备份必须能原样恢复,否则用户会丢数据;
+/// - `add_entry` / `update_entry`:条目只能引用已有标签,而已有标签可能正是从旧备份
+///   导入进来的;在这里拦会让这类条目**完全无法保存**,比留着坏标签更糟。
+///
+/// 兜底在导出侧:含这种标签时 CSV 导出直接报错,不会悄悄把它们拆散。
+fn reject_tag_separators(name: &str) -> Result<()> {
+    if crate::export_import::tag_name_breaks_csv(name) {
+        return Err(VaultError::Invalid(
+            "标签名不能包含 ; | 或换行（导出为 CSV 时会被拆成多个标签）。".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 列表里已有同名项(ASCII 大小写不敏感)则按调用方给的文案报错。

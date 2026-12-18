@@ -1006,3 +1006,27 @@ fn create_new_refuses_to_overwrite_existing_vault() {
     assert!(VaultService::create_new(&tv.path, "AnotherPass123!").is_err());
     assert_eq!(std::fs::read(&tv.path).unwrap(), before);
 }
+
+#[test]
+fn tag_names_reject_csv_separators() {
+    let tv = TempVault::new("tag-separators");
+    tv.create(PASSWORD);
+
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+
+    vault.add_tag("正常").unwrap();
+    for bad in ["a;b", "a|b", "换行\n内"] {
+        assert!(
+            vault.add_tag(bad).is_err(),
+            "含分隔符的标签名应被拒绝:{bad:?}"
+        );
+        assert!(
+            vault.rename_tag("正常", bad).is_err(),
+            "改名成含分隔符的标签应被拒绝:{bad:?}"
+        );
+    }
+    // 分类是单个单元格,不受标签拼接/拆分影响。
+    vault.add_category("a;b").unwrap();
+    assert_eq!(vault.known_tags(), vec!["正常".to_string()]);
+}
