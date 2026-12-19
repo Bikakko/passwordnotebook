@@ -1030,3 +1030,180 @@ fn tag_names_reject_csv_separators() {
     vault.add_category("a;b").unwrap();
     assert_eq!(vault.known_tags(), vec!["正常".to_string()]);
 }
+
+#[test]
+fn batch_entry_operations_work_atomically_and_enforce_invariants() {
+    let tv = TempVault::new("batch-ops");
+    tv.create(PASSWORD);
+
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+    vault.add_category("Work").unwrap();
+    vault.add_entry(entry("A", "", &[])).unwrap();
+    vault.add_entry(entry("B", "", &[])).unwrap();
+    vault.add_entry(entry("C", "Work", &[])).unwrap();
+
+    let id_of = |v: &VaultService, title: &str| -> String {
+        v.document()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.title == title)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let a = id_of(&vault, "A");
+    let b = id_of(&vault, "B");
+    let c = id_of(&vault, "C");
+
+    // 空列表与未知 id 不触发改动也不污染分类表。
+    assert_eq!(vault.set_favorites(&[], true).unwrap(), 0);
+    assert_eq!(
+        vault
+            .move_entries_to_category(&["missing".to_string()], "Ghost")
+            .unwrap(),
+        0
+    );
+    assert_eq!(vault.known_categories(), vec!["Work".to_string()]);
+
+    // 批量收藏与取消收藏。
+    assert_eq!(vault.set_favorites(&[a.clone(), b.clone()], true).unwrap(), 2);
+    assert_eq!(vault.set_favorites(&[a.clone(), b.clone()], true).unwrap(), 0);
+    assert_eq!(vault.active_entries().filter(|e| e.favorite).count(), 2);
+    assert_eq!(vault.set_favorites(std::slice::from_ref(&a), false).unwrap(), 1);
+    assert_eq!(vault.active_entries().filter(|e| e.favorite).count(), 1);
+
+    // 批量移动分类(ASCII 大小写规范化,已经在目标分类里的不计入 changed)。
+    assert_eq!(
+        vault
+            .move_entries_to_category(&[a.clone(), c.clone()], "work")
+            .unwrap(),
+        1
+    );
+    assert_eq!(vault.known_categories(), vec!["Work".to_string()]);
+    assert!(
+        vault
+            .active_entries()
+            .filter(|e| e.id == a || e.id == c)
+            .all(|e| e.category == "Work")
+    );
+
+    // 批量移入回收站。
+    assert_eq!(
+        vault
+            .move_entries_to_bin(&[a.clone(), b.clone(), a.clone()])
+            .unwrap(),
+        2
+    );
+    assert_eq!(vault.entry_count(), 1);
+    assert_eq!(vault.deleted_count(), 2);
+
+    // 批量彻底删除拒绝混入活跃条目,且不删掉已进回收站的那条。
+    assert!(vault.purge_entries(&[a.clone(), c.clone()]).is_err());
+    assert_eq!(vault.deleted_count(), 2);
+    assert_eq!(vault.entry_count(), 1);
+
+    // 批量恢复。
+    assert_eq!(vault.restore_entries_from_bin(std::slice::from_ref(&a)).unwrap(), 1);
+    assert_eq!(vault.entry_count(), 2);
+    assert_eq!(vault.deleted_count(), 1);
+
+    // 批量彻底删除回收站中的条目并验证重新打开后状态一致。
+    assert_eq!(vault.purge_entries(std::slice::from_ref(&b)).unwrap(), 1);
+    assert_eq!(vault.deleted_count(), 0);
+
+    let mut reopened = VaultService::new();
+    reopened.open(&tv.path, PASSWORD).unwrap();
+    let titles: Vec<String> = reopened
+        .active_entries()
+        .map(|e| e.title.clone())
+        .collect();
+    assert_eq!(titles, vec!["A".to_string(), "C".to_string()]);
+    assert_eq!(reopened.deleted_count(), 0);
+}
+
+#[test]
+fn batch_entry_operations_reject_locked_vault_even_when_empty() {
+    let mut locked = VaultService::new();
+    assert!(matches!(locked.move_entries_to_bin(&[]), Err(VaultError::Locked)));
+    assert!(matches!(
+        locked.restore_entries_from_bin(&[]),
+        Err(VaultError::Locked)
+    ));
+    assert!(matches!(locked.purge_entries(&[]), Err(VaultError::Locked)));
+    assert!(matches!(
+        locked.move_entries_to_category(&[], "Work"),
+        Err(VaultError::Locked)
+    ));
+    assert!(matches!(locked.set_favorites(&[], true), Err(VaultError::Locked)));
+}
+
+#[test]
+fn move_entries_to_category_persists_when_only_categories_list_changes() {
+    use password_notebook::crypto::{derive_key, open, random_array, seal};
+    use password_notebook::model::Document;
+    use password_notebook::vaultfile::VaultFile;
+
+    let tv = TempVault::new("batch-move-cat-sync");
+    tv.create(PASSWORD);
+
+    // 构造真实历史库:条目的 category 为 "Orphan",但顶层 document.categories 为空。
+    let mut file = VaultFile::read(&tv.path).unwrap();
+    let kek = derive_key(
+        PASSWORD.as_bytes(),
+        &file.header.password_salt,
+        file.header.m_cost_kib,
+        file.header.t_cost,
+        file.header.p_cost,
+    )
+    .unwrap();
+    let dek = open(
+        &kek[..],
+        &file.header.password_nonce,
+        &file.password_wrapped,
+        &file.header.password_slot_aad(),
+    )
+    .unwrap();
+    let plain = open(
+        &dek,
+        &file.header.payload_nonce,
+        &file.payload,
+        &file.header.payload_aad(),
+    )
+    .unwrap();
+    let mut doc: Document = serde_json::from_slice(&plain).unwrap();
+    let mut orphan = entry("Legacy", "Orphan", &[]);
+    let id = orphan.id.clone();
+    orphan.deleted = None;
+    doc.categories.clear();
+    doc.entries.push(orphan);
+    let new_nonce: [u8; 12] = random_array().unwrap();
+    file.header.payload_nonce = new_nonce;
+    let new_plain = serde_json::to_vec(&doc).unwrap();
+    file.payload = seal(&dek, &new_nonce, &new_plain, &file.header.payload_aad()).unwrap();
+    file.write_atomic(&tv.path).unwrap();
+
+    // 此时 document.categories 为空,条目分类已是 "Orphan"。
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+    assert!(vault.document().unwrap().categories.is_empty());
+
+    // 移动到 " Orphan ":条目本身 changed == 0,但顶层 categories 新增了 "Orphan"。
+    assert_eq!(
+        vault
+            .move_entries_to_category(std::slice::from_ref(&id), " Orphan ")
+            .unwrap(),
+        0
+    );
+    assert!(!vault.has_unsaved_changes());
+    assert_eq!(vault.document().unwrap().categories, vec!["Orphan".to_string()]);
+
+    // 重新打开后磁盘上必须也已经落盘了 "Orphan"。
+    let mut reopened = VaultService::new();
+    reopened.open(&tv.path, PASSWORD).unwrap();
+    assert_eq!(
+        reopened.document().unwrap().categories,
+        vec!["Orphan".to_string()]
+    );
+}

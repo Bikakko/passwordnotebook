@@ -1,5 +1,6 @@
 //! 主窗口:锁定 / 创建 / 已解锁 / 回收站 四种形态共用同一个顶层窗口。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ use super::ui;
 use super::ui::{scale, unscale};
 use super::{
     clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_recovery, dlg_settings,
-    dlg_taxonomy, dlg_transfer, dpapi, hello, idle,
+    dlg_taxonomy, dlg_transfer, dpapi, hello, idle, listview_select,
 };
 
 /// 列表列定义:(列标题, 96 DPI 基准逻辑像素宽度, 默认百分比分配)
@@ -258,6 +259,8 @@ pub struct MainUi {
     /// 正在等待指纹验证的数据密钥(验证通过后才用它解锁)。
     /// 用 `Zeroizing`:验证失败或界面切走时会被抹掉,而不是留在堆上。
     pending_hello_dek: Option<Zeroizing<Vec<u8>>>,
+    /// 双击时同步捕获的待打开详情条目 id(避免异步消息期间列表重排错开)。
+    pending_activate_id: Option<String>,
 }
 
 impl MainUi {
@@ -331,6 +334,7 @@ impl MainUi {
             hello_available: false,
             hello_probe_retries: 0,
             pending_hello_dek: None,
+            pending_activate_id: None,
         }
     }
 }
@@ -483,7 +487,7 @@ fn listview(parent: HWND, id: usize) -> HWND {
         "SysListView32",
         "",
         WS_CHILD | WS_BORDER | WS_VSCROLL | WS_TABSTOP | WS_CLIPSIBLINGS | LVS_REPORT
-            | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA,
+            | LVS_SHOWSELALWAYS | LVS_OWNERDATA,
         WS_EX_CLIENTEDGE,
         parent,
         id,
@@ -497,7 +501,7 @@ fn listview(parent: HWND, id: usize) -> HWND {
 /// 列表控件初始化:整行选中;网格线全部由自绘负责(LVS_EX_GRIDLINES 关掉 ——
 /// 控件自带的那条与自绘线错位,会在边缘出现「断裂」)。
 fn init_list(list: HWND, columns: &[ListColDef]) {
-    ui::listview_set_extended_style(list, LVS_EX_FULLROWSELECT);
+    ui::listview_set_extended_style(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     for (i, &(title, width, _)) in columns.iter().enumerate() {
         ui::listview_add_column(list, i as i32, scale(width), title);
     }
@@ -632,6 +636,9 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     // 列头套一层子类化:系统主题的列头接近白色,整块自绘成浅灰底。
     ui::subclass_header(ui::listview_get_header(list), header_proc);
     ui::subclass_header(ui::listview_get_header(bin_list), header_proc);
+    // 列表套一层多选与框选子类:保留整行高亮的同时支持任意位置拖拽拉出复选框。
+    listview_select::install(list);
+    listview_select::install(bin_list);
 
     ui::combo_add(sort_combo, "更新时间");
     ui::combo_add(sort_combo, "标题");
@@ -1197,6 +1204,9 @@ fn display_category(entry: &Entry) -> String {
 }
 
 fn refresh_filters(hwnd: HWND) {
+    if !app::state().vault.is_unlocked() {
+        return;
+    }
     // 先拷出控件句柄并结束 st(hwnd) 借用,避免跨 tabs_*/listbox_*/send_msg 持有 &mut MainUi。
     let (cat_tabs, tag_list) = {
         let s = st(hwnd);
@@ -1228,18 +1238,19 @@ fn refresh_filters(hwnd: HWND) {
     // 缓存给 refresh_list 用:页签与它一一对应,搜索时不必每次按键都重算。
     st(hwnd).category_names = categories;
 
-    // 标签 → 左侧列表
-    let previous_tag = ui::listbox_text(tag_list, ui::listbox_index(tag_list));
+    // 标签 → 左侧列表(第 0 项为哨兵「全部标签」,仅下标 >= 1 按真实标签名恢复)。
+    let previous_tag_index = ui::listbox_index(tag_list);
+    let previous_tag = (previous_tag_index >= 1)
+        .then(|| ui::listbox_text(tag_list, previous_tag_index));
     let tags = app::state().vault.known_tags();
     ui::listbox_clear(tag_list);
     ui::listbox_add(tag_list, ALL_TAGS);
     for name in &tags {
         ui::listbox_add(tag_list, name);
     }
-    // 精确匹配恢复:listbox_find 是大小写不敏感的,遇到大小写变体会选错项。
-    let tag_index = std::iter::once(ALL_TAGS)
-        .chain(tags.iter().map(String::as_str))
-        .position(|name| name == previous_tag)
+    // 精确匹配且跳过哨兵下标 0:即使存在名为「全部标签」的真实标签也不会误跳回全部。
+    let tag_index = previous_tag
+        .and_then(|prev| tags.iter().position(|t| t == &prev).map(|i| i + 1))
         .unwrap_or(0);
     ui::send_msg(tag_list, LB_SETCURSEL, tag_index, 0);
 
@@ -1263,11 +1274,28 @@ fn refresh_all(hwnd: HWND) {
 }
 
 fn refresh_list(hwnd: HWND) {
+    refresh_list_inner(hwnd, true);
+}
+
+/// 切换筛选视图(分类页签/标签/搜索/只看收藏)时统一清空选中与锚点,
+/// 避免出现「切到有交集的视图保留旧框选、切到无交集视图又消失」的不一致。
+fn refresh_list_clearing_selection(hwnd: HWND) {
+    refresh_list_inner(hwnd, false);
+}
+
+fn refresh_list_inner(hwnd: HWND, keep_selection: bool) {
     if !app::state().vault.is_unlocked() {
         return;
     }
-    // 先问"当前选中是哪条"并拷出控件句柄,避免跨 Win32 同步消息重入持有 &mut MainUi。
-    let selected = selected_entry_id(hwnd);
+    // 先问"当前选中是哪些条目"并拷出控件句柄,避免跨 Win32 同步消息重入持有 &mut MainUi。
+    let (selected_ids, focused_id): (HashSet<String>, Option<String>) = if keep_selection {
+        (
+            selected_entry_ids(hwnd).into_iter().collect(),
+            focused_entry_id(hwnd),
+        )
+    } else {
+        (HashSet::new(), None)
+    };
     let (cat_tabs, tag_list, search, sort_combo, fav_only_btn, list, empty_hint, empty_icon) = {
         let s = st(hwnd);
         (
@@ -1283,7 +1311,8 @@ fn refresh_list(hwnd: HWND) {
     };
 
     let tab = ui::tabs_index(cat_tabs);
-    let tag = ui::listbox_text(tag_list, ui::listbox_index(tag_list));
+    let tag_index = ui::listbox_index(tag_list);
+    let tag = (tag_index >= 1).then(|| ui::listbox_text(tag_list, tag_index));
     let query = ui::get_text(search).trim().to_lowercase();
     let sort = ui::combo_index(sort_combo);
     let favorites_only = ui::is_checked(fav_only_btn);
@@ -1302,7 +1331,7 @@ fn refresh_list(hwnd: HWND) {
     // 判定规则放在可移植核心 `search` 里,单测覆盖叠加语义。
     let filter = crate::search::ListFilter {
         category: category_filter.as_deref(),
-        tag: (!tag.is_empty() && tag != ALL_TAGS).then_some(tag.as_str()),
+        tag: tag.as_deref().filter(|t| !t.is_empty()),
         query: &query,
         favorites_only,
     };
@@ -1319,12 +1348,20 @@ fn refresh_list(hwnd: HWND) {
     // 界面只负责把下拉框下标翻译成排序方式。
     crate::search::sort_scored(&mut items, crate::search::SortMode::from_combo(sort));
 
-    let (count, selected_index) = {
+    let (count, selected_indices, focused_index) = {
         let s = st(hwnd);
         s.rows.clear();
         s.row_cells.clear();
         s.row_chips.clear();
-        for &(entry, _) in &items {
+        let mut sel = Vec::new();
+        let mut foc = None;
+        for (idx, &(entry, _)) in items.iter().enumerate() {
+            if selected_ids.contains(&entry.id) {
+                sel.push(idx as i32);
+            }
+            if focused_id.as_deref() == Some(entry.id.as_str()) {
+                foc = Some(idx as i32);
+            }
             s.rows.push(entry.id.clone());
             s.row_cells.push([
                 display_title(entry),
@@ -1336,10 +1373,7 @@ fn refresh_list(hwnd: HWND) {
             ]);
             s.row_chips.push(entry.tags.clone());
         }
-        let sel = selected
-            .as_ref()
-            .and_then(|id| s.rows.iter().position(|r| r == id));
-        (s.rows.len(), sel)
+        (s.rows.len(), sel, foc)
     };
 
     ui::listview_set_item_count(list, count);
@@ -1347,10 +1381,25 @@ fn refresh_list(hwnd: HWND) {
     ui::listview_refresh(list);
 
     // 先清掉旧选中:虚拟列表按索引保留控件的选中状态,原条目已被筛掉/删除时,
-    // 高亮会留在别的行上;清除之后再按 id 恢复(等价于旧「删光重插」的语义)。
+    // 高亮会留在别的行上;仅在同视图数据刷新/排序时按 id 恢复选中与焦点。
+    if !keep_selection {
+        listview_select::cancel_drag(list);
+    }
     ui::listview_clear_selection(list);
-    if let Some(index) = selected_index {
-        ui::listview_select(list, index as i32);
+    if keep_selection {
+        if count > 0 && selected_indices.len() == count {
+            ui::listview_select_all(list);
+        } else {
+            for index in selected_indices {
+                ui::listview_set_selected(list, index, true);
+            }
+        }
+        if let Some(index) = focused_index {
+            ui::listview_set_focused(list, index);
+        }
+        listview_select::sync_anchor(list, count, focused_index);
+    } else {
+        listview_select::sync_anchor(list, count, None);
     }
 
     // 空状态:提示要说清"为什么空"。库是空的才引导新建;
@@ -1380,8 +1429,9 @@ fn refresh_bin(hwnd: HWND) {
     if !app::state().vault.is_unlocked() {
         return;
     }
-    // 同 refresh_list:先取当前选中并拷出句柄(st 引用不能跨 Win32 重入调用)。
-    let selected = selected_bin_entry_id(hwnd);
+    // 同 refresh_list:先取当前全部选中并拷出句柄(st 引用不能跨 Win32 重入调用)。
+    let selected_ids: HashSet<String> = selected_bin_entry_ids(hwnd).into_iter().collect();
+    let focused_id = focused_bin_entry_id(hwnd);
     let (bin_list, bin_empty_hint, bin_empty_icon) = {
         let s = st(hwnd);
         (s.bin_list, s.bin_empty_hint, s.bin_empty_icon)
@@ -1393,11 +1443,19 @@ fn refresh_bin(hwnd: HWND) {
     let mut items: Vec<&Entry> = app::state().vault.deleted_entries().collect();
     items.sort_by_key(|a| std::cmp::Reverse(a.deleted));
 
-    let (count, selected_index) = {
+    let (count, selected_indices, focused_index) = {
         let s = st(hwnd);
         s.bin_rows.clear();
         s.bin_row_cells.clear();
-        for &entry in &items {
+        let mut sel = Vec::new();
+        let mut foc = None;
+        for (idx, &entry) in items.iter().enumerate() {
+            if selected_ids.contains(&entry.id) {
+                sel.push(idx as i32);
+            }
+            if focused_id.as_deref() == Some(entry.id.as_str()) {
+                foc = Some(idx as i32);
+            }
             let deleted = entry.deleted.unwrap_or(now);
             let remaining = if retention <= 0 {
                 "永久保留".to_string()
@@ -1420,10 +1478,7 @@ fn refresh_bin(hwnd: HWND) {
                 remaining,
             ]);
         }
-        let sel = selected
-            .as_ref()
-            .and_then(|id| s.bin_rows.iter().position(|r| r == id));
-        (s.bin_rows.len(), sel)
+        (s.bin_rows.len(), sel, foc)
     };
 
     ui::listview_set_item_count(bin_list, count);
@@ -1432,9 +1487,17 @@ fn refresh_bin(hwnd: HWND) {
     // 选中按 id 恢复;原条目已被恢复/彻底删除时显式清除,
     // 否则虚拟列表会把高亮按索引留在别的行上。
     ui::listview_clear_selection(bin_list);
-    if let Some(index) = selected_index {
-        ui::listview_select(bin_list, index as i32);
+    if count > 0 && selected_indices.len() == count {
+        ui::listview_select_all(bin_list);
+    } else {
+        for index in selected_indices {
+            ui::listview_set_selected(bin_list, index, true);
+        }
     }
+    if let Some(index) = focused_index {
+        ui::listview_set_focused(bin_list, index);
+    }
+    listview_select::sync_anchor(bin_list, count, focused_index);
 
     let empty = count == 0;
     show_empty_state(bin_empty_hint, bin_empty_icon, empty);
@@ -1466,13 +1529,23 @@ fn update_status(hwnd: HWND) {
     } else {
         String::new()
     };
+    let selected_count = if app::state().mode == Mode::Bin {
+        ui::listview_selected_count(s.bin_list)
+    } else {
+        ui::listview_selected_count(s.list)
+    };
+    let sel_part = if selected_count >= 2 {
+        format!(" · 已选中 {selected_count} 条")
+    } else {
+        String::new()
+    };
     // 有改动没能落盘:必须一直挂在状态栏上,不能只在出错那一下弹个框。
     // 这些改动**不丢数据**(下次任何一次成功保存都会一并写出),但会随锁定消失,
     // 也不能说成「已保存」——两边都不能骗用户。
     ui::set_text(
         s.status,
         &format!(
-            "共 {total} 条，显示 {}{bin_part}{fav_part}\r\n{}{}",
+            "共 {total} 条，显示 {}{bin_part}{fav_part}{sel_part}\r\n{}{}",
             s.rows.len(),
             vault_path_text(),
             unsaved_note(),
@@ -1530,23 +1603,130 @@ fn confirm_discard_unsaved(hwnd: HWND, what: &str) -> bool {
     }
 }
 
-fn selected_entry_id(hwnd: HWND) -> Option<String> {
+fn selected_entry_ids(hwnd: HWND) -> Vec<String> {
     let s = st(hwnd);
-    let index = ui::listview_selected_index(s.list);
+    ui::listview_selected_indices(s.list)
+        .into_iter()
+        .filter_map(|index| s.rows.get(index as usize).cloned())
+        .collect()
+}
+
+fn selected_entry_id(hwnd: HWND) -> Option<String> {
+    let ids = selected_entry_ids(hwnd);
+    if ids.len() == 1 {
+        ids.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn focused_entry_id(hwnd: HWND) -> Option<String> {
+    let s = st(hwnd);
+    let index = ui::listview_focused_index(s.list);
     if index < 0 {
         return None;
     }
     s.rows.get(index as usize).cloned()
 }
 
-/// 回收站列表当前选中的条目 id(同 [`selected_entry_id`],换列表)。
-fn selected_bin_entry_id(hwnd: HWND) -> Option<String> {
+/// 回收站列表当前选中的全部条目 id。
+fn selected_bin_entry_ids(hwnd: HWND) -> Vec<String> {
     let s = st(hwnd);
-    let index = ui::listview_selected_index(s.bin_list);
+    ui::listview_selected_indices(s.bin_list)
+        .into_iter()
+        .filter_map(|index| s.bin_rows.get(index as usize).cloned())
+        .collect()
+}
+
+fn focused_bin_entry_id(hwnd: HWND) -> Option<String> {
+    let s = st(hwnd);
+    let index = ui::listview_focused_index(s.bin_list);
     if index < 0 {
         return None;
     }
     s.bin_rows.get(index as usize).cloned()
+}
+
+/// 列表选中集合变化通知:刷新状态栏的「已选中 N 条」计数。
+pub fn on_list_selection_changed(hwnd: HWND) {
+    if !app::state().vault.is_unlocked() {
+        return;
+    }
+    update_status(hwnd);
+}
+
+/// 双击某行时由列表子类**同步**调用:立刻把当前行号对应的条目 id 存下来,
+/// 再投递 `TSM_LIST_ACTIVATE` 异步弹出详情(既不在鼠标 handler 里跑模态,又避免重排竞态)。
+pub(crate) fn queue_list_activate(hwnd: HWND, list: HWND, row: usize) {
+    if app::state().mode != Mode::Unlocked || !app::state().vault.is_unlocked() {
+        return;
+    }
+    let s = st(hwnd);
+    if list != s.list {
+        return;
+    }
+    let Some(id) = s.rows.get(row).cloned() else {
+        return;
+    };
+    s.pending_activate_id = Some(id);
+    ui::post_message(hwnd, TSM_LIST_ACTIVATE, 0, 0);
+}
+
+/// 异步消费双击捕获的条目 id 并打开只读详情。
+pub fn on_list_activate(hwnd: HWND) {
+    let id = st(hwnd).pending_activate_id.take();
+    if app::state().mode != Mode::Unlocked || !app::state().vault.is_unlocked() {
+        return;
+    }
+    if let Some(id) = id {
+        show_detail_by_id(hwnd, &id);
+    }
+}
+
+/// 单次扫描条目表,计算选中集合的 `(all_fav, common_category)`。
+///
+/// 避免右键批量菜单和批量收藏对每个选中 id 反复线性扫描全部条目(O(N×M))。
+fn summarize_selected(ids: &[String]) -> (bool, Option<String>) {
+    if ids.is_empty() {
+        return (false, None);
+    }
+    let Some(doc) = app::state().vault.document() else {
+        return (false, None);
+    };
+    let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut matched = 0usize;
+    let mut all_fav = true;
+    let mut common_cat: Option<&str> = None;
+    let mut mixed_cat = false;
+
+    for entry in &doc.entries {
+        if !targets.contains(entry.id.as_str()) {
+            continue;
+        }
+        matched += 1;
+        if !entry.favorite {
+            all_fav = false;
+        }
+        if !mixed_cat {
+            match common_cat {
+                None => common_cat = Some(entry.category.as_str()),
+                Some(prev) if prev != entry.category.as_str() => {
+                    mixed_cat = true;
+                    common_cat = None;
+                }
+                Some(_) => {}
+            }
+        }
+        if matched >= targets.len() {
+            break;
+        }
+    }
+
+    if matched < targets.len() {
+        all_fav = false;
+        common_cat = None;
+    }
+    (all_fav, common_cat.map(str::to_string))
 }
 
 pub(crate) fn with_entry<R>(id: &str, f: impl FnOnce(&Entry) -> R) -> Option<R> {
@@ -1626,14 +1806,14 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
 
         // --- 列表 ---
         ID_NEW_BTN if code == BN_CLICKED => new_entry(hwnd),
-        ID_SEARCH if code == EN_CHANGE => refresh_list(hwnd),
+        ID_SEARCH if code == EN_CHANGE => refresh_list_clearing_selection(hwnd),
         // 点在放大镜上等同于点搜索框。
         ID_SEARCH_ICON => ui::set_focus(st(hwnd).search),
         ID_FAV_ONLY_BTN if code == BN_CLICKED => {
             save_favorites_only(hwnd);
-            refresh_list(hwnd);
+            refresh_list_clearing_selection(hwnd);
         }
-        ID_TAG_LIST if code == LBN_SELCHANGE => refresh_list(hwnd),
+        ID_TAG_LIST if code == LBN_SELCHANGE => refresh_list_clearing_selection(hwnd),
         ID_SORT_COMBO if code == CBN_SELCHANGE => refresh_list(hwnd),
         ID_GEN_BTN if code == BN_CLICKED => {
             dlg_generator::show(hwnd, false);
@@ -1678,15 +1858,9 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
 
         // --- 回收站 ---
         ID_BIN_RESTORE_BTN if code == BN_CLICKED => {
-            let s = st(hwnd);
-            let index = ui::listview_selected_index(s.bin_list);
-            let id = if index >= 0 {
-                s.bin_rows.get(index as usize).cloned()
-            } else {
-                None
-            };
-            if let Some(id) = id {
-                if let Err(e) = app::state().vault.restore_from_bin(&id) {
+            let ids = selected_bin_entry_ids(hwnd);
+            if !ids.is_empty() {
+                if let Err(e) = app::state().vault.restore_entries_from_bin(&ids) {
                     report_op_failed(hwnd, &e, "恢复失败");
                 }
                 refresh_filters(hwnd);
@@ -1694,21 +1868,18 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_BIN_PURGE_BTN if code == BN_CLICKED => {
-            let s = st(hwnd);
-            let index = ui::listview_selected_index(s.bin_list);
-            let id = if index >= 0 {
-                s.bin_rows.get(index as usize).cloned()
+            let ids = selected_bin_entry_ids(hwnd);
+            let prompt = if ids.len() == 1 {
+                "彻底删除后无法恢复，确定继续吗？".to_string()
             } else {
-                None
+                format!("彻底删除选中的 {} 个条目后无法恢复，确定继续吗？", ids.len())
             };
-            if let Some(id) = id
-                && ui::confirm(hwnd, "彻底删除后无法恢复，确定继续吗？", "彻底删除")
-            {
+            if !ids.is_empty() && ui::confirm(hwnd, &prompt, "彻底删除") {
                 if app::state().mode != Mode::Bin || !app::state().vault.is_unlocked() {
                     apply_mode(hwnd);
                     return;
                 }
-                if let Err(e) = app::state().vault.purge(&id) {
+                if let Err(e) = app::state().vault.purge_entries(&ids) {
                     report_save_failed(hwnd, &e);
                 }
                 refresh_bin(hwnd);
@@ -1940,7 +2111,7 @@ pub fn on_notify(hwnd: HWND, lparam: LPARAM) -> isize {
     if code == NM_CUSTOMDRAW && (header.hwndFrom == list || header.hwndFrom == bin_list) {
         use windows::Win32::Graphics::Gdi::FillRect;
         use windows::Win32::UI::Controls::{
-            CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT,
+            CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT,
             CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, NMLVCUSTOMDRAW,
         };
 
@@ -1960,7 +2131,13 @@ pub fn on_notify(hwnd: HWND, lparam: LPARAM) -> isize {
             for col in 0..col_count {
                 s.grid_columns.push(ui::listview_get_column_width(header.hwndFrom, col as i32));
             }
-            return CDRF_NOTIFYITEMDRAW as isize;
+            return (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize;
+        }
+        if stage == CDDS_POSTPAINT {
+            if let Some((rc, clip_top)) = listview_select::active_marquee(header.hwndFrom) {
+                listview_select::paint_marquee(lvcd.nmcd.hdc, &rc, clip_top);
+            }
+            return CDRF_DODEFAULT as isize;
         }
         if stage == CDDS_ITEMPREPAINT {
             return CDRF_NOTIFYPOSTPAINT as isize;
@@ -2057,11 +2234,6 @@ pub fn on_notify(hwnd: HWND, lparam: LPARAM) -> isize {
             buf.push(0);
             info.item.pszText = PWSTR(buf.as_mut_ptr());
         }
-        return 0;
-    }
-
-    if list == header.hwndFrom && code == NM_DBLCLK {
-        show_detail_from_double_click(hwnd);
         return 0;
     }
 
@@ -2171,9 +2343,9 @@ fn save_favorites_only(hwnd: HWND) {
 
 // ---------- 自绘标签页 ----------
 
-/// 标签条通知:用户点了另一个分类标签,重新筛选列表。
+/// 标签条通知:用户点了另一个分类标签,清空选中并重新筛选列表。
 pub fn on_tab_changed(hwnd: HWND) {
-    refresh_list(hwnd);
+    refresh_list_clearing_selection(hwnd);
 }
 
 // ---------- 右键菜单 ----------
@@ -2198,16 +2370,21 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
     }
 
     let cursor = ui::cursor_pos();
-    let list = st(hwnd).list;
-    let tabs = st(hwnd).cat_tabs;
+    let (list, tabs, tag_list, tag_label) = {
+        let s = st(hwnd);
+        (s.list, s.cat_tabs, s.tag_list, s.tag_label)
+    };
 
     // 1) 分类标签页条上右键 → 分类的增删改
     if ui::point_in_window(tabs, cursor) {
         let hit = ui::tabs_hit_test(tabs, cursor);
         let is_category = hit >= TAB_CATEGORY_BASE;
         if is_category {
+            let changed = ui::tabs_index(tabs) != hit;
             ui::tabs_set_index(tabs, hit);
-            refresh_list(hwnd);
+            if changed {
+                refresh_list_clearing_selection(hwnd);
+            }
         }
 
         let mut menu = ui::PopupMenu::new();
@@ -2228,8 +2405,40 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         return true;
     }
 
-    // 只有右键落在**条目列表**范围内才响应;在工具栏、搜索框、左侧分类栏上
-    // 右键一律不弹菜单。
+    // 2) 左侧标签列表(及「标签」标题)上右键 → 标签的增删改
+    let on_tag_list = ui::point_in_window(tag_list, cursor);
+    if on_tag_list || ui::point_in_window(tag_label, cursor) {
+        let hit = if on_tag_list {
+            ui::listbox_item_at(tag_list, cursor)
+        } else {
+            -1
+        };
+        // 第 0 项是「全部」,只有下标 >= 1 才是真实标签。
+        let is_tag = hit >= 1;
+        if is_tag && ui::listbox_index(tag_list) != hit {
+            ui::send_msg(tag_list, LB_SETCURSEL, hit as usize, 0);
+            refresh_list_clearing_selection(hwnd);
+        }
+
+        let mut menu = ui::PopupMenu::new();
+        menu.add(CMD_TAG_NEW, "新建标签…");
+        menu.add_item(CMD_TAG_RENAME, "重命名当前标签…", is_tag);
+        menu.add_item(CMD_TAG_DELETE, "删除当前标签", is_tag);
+        let choice = menu.track(hwnd);
+        if !is_unlocked_mode() {
+            apply_mode(hwnd);
+            return true;
+        }
+        match choice {
+            Some(CMD_TAG_NEW) => tag_add(hwnd),
+            Some(CMD_TAG_RENAME) => tag_rename(hwnd),
+            Some(CMD_TAG_DELETE) => tag_delete(hwnd),
+            _ => {}
+        }
+        return true;
+    }
+
+    // 只有右键落在**条目列表**范围内才响应;在工具栏、搜索框等区域右键一律不弹菜单。
     if !ui::point_in_window(list, cursor) {
         return true;
     }
@@ -2239,71 +2448,122 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
     let mut menu = ui::PopupMenu::new();
 
     if index < 0 {
+        // 原生空白区右键可能已清空多选,也可能未清空(如键盘呼出菜单时鼠标停在空白处);
+        // 按控件实际选中态同步锚点与状态栏。
+        if ui::listview_selected_count(list) == 0 {
+            listview_select::set_anchor(list, None);
+        }
+        update_status(hwnd);
         // 空白处:只在没有针对具体条目时才给「新建」。
         menu.add(CMD_NEW, "新建");
     } else {
-        // 条目上:先选中它,菜单里不再出现「新建」。
-        ui::listview_select(list, index);
+        // 若右键的行已在当前多选中,保留多选弹批量菜单;
+        // 否则清空旧选中,仅选中当前行并同步锚点/selection mark,弹单条菜单。
+        if !ui::listview_is_selected(list, index) {
+            ui::listview_select_only(list, index);
+        }
 
-        let (has_password, has_username, has_url, has_api_key, has_api_endpoint, is_favorite) =
-            selected_entry_id(hwnd)
-                .and_then(|id| {
-                    with_entry(&id, |e| {
-                        (
-                            !e.password.is_empty(),
-                            !e.username.trim().is_empty(),
-                            !e.url.trim().is_empty(),
-                            !e.api_key.is_empty(),
-                            !e.api_endpoint.trim().is_empty(),
-                            e.favorite,
-                        )
-                    })
-                })
-                .unwrap_or((false, false, false, false, false, false));
+        let selected_ids = selected_entry_ids(hwnd);
+        if selected_ids.len() == 1 {
+            // 原生 WM_RBUTTONDOWN 在 WM_CONTEXTMENU 前就可能已改选并清掉原多选,
+            // 这里无条件同步锚点/selection mark 并刷新状态栏。
+            listview_select::set_anchor(list, Some(index));
+            update_status(hwnd);
+        }
+        if selected_ids.len() >= 2 {
+            let count = selected_ids.len();
+            let (all_fav, common_category) = summarize_selected(&selected_ids);
+            menu.add(
+                CMD_FAVORITE,
+                &if all_fav {
+                    format!("取消收藏（{count} 条）")
+                } else {
+                    format!("收藏（{count} 条）")
+                },
+            );
+            menu.add_separator();
 
-        // 没有内容的复制项灰显,点不动。打开网址只按「有没有填」来灰显:
-        // 填了但不是 http(s) 的话,点了会给出具体原因,而不是灰着不给解释。
-        menu.add_item(CMD_COPY_PW, "复制密码", has_password);
-        menu.add_item(CMD_COPY_USER, "复制用户名", has_username);
-        menu.add_item(CMD_OPEN_BROWSER, "打开网址", has_url);
-        menu.add_item(CMD_OPEN_URL, "复制网址", has_url);
-        menu.add_item(CMD_COPY_KEY, "复制 API 密钥", has_api_key);
-        menu.add_item(CMD_COPY_ENDPOINT, "复制 API 端点", has_api_endpoint);
-        menu.add_separator();
-        menu.add(
-            CMD_FAVORITE,
-            if is_favorite {
-                "取消收藏"
-            } else {
-                "收藏"
-            },
-        );
-        menu.add_separator();
-
-        // 移动到分类
-        let categories = app::state().vault.known_categories();
-        let current_category = selected_entry_id(hwnd)
-            .and_then(|id| with_entry(&id, |e| e.category.clone()))
-            .unwrap_or_default();
-        let mut sub = menu.submenu("移动到分类");
-        let max_move_items = CMD_MOVE_NONE - CMD_MOVE_BASE;
-        for (index, name) in categories.iter().enumerate().take(max_move_items) {
-            if *name == current_category {
-                continue;
+            // 仅当所有选中项同属一个分类时才隐藏该分类;混合分类时保留全部以便一键归拢。
+            let categories = app::state().vault.known_categories();
+            let mut sub = menu.submenu("移动到分类");
+            let max_move_items = CMD_MOVE_NONE - CMD_MOVE_BASE;
+            for (cat_index, name) in categories.iter().enumerate().take(max_move_items) {
+                if common_category.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                sub.add(CMD_MOVE_BASE + cat_index, name);
             }
-            sub.add(CMD_MOVE_BASE + index, name);
-        }
-        if !current_category.is_empty() {
-            sub.add(CMD_MOVE_NONE, UNCATEGORIZED);
-        }
+            if common_category.as_deref() != Some("") {
+                sub.add(CMD_MOVE_NONE, UNCATEGORIZED);
+            }
 
-        menu.add_separator();
-        menu.add(CMD_EDIT, "编辑");
-        menu.add(CMD_DELETE, "删除");
-        // 条目上也给「新建」:列表铺满视口时下方没有空白可点,只靠空白区右键
-        // 会让新建彻底没有入口。
-        menu.add_separator();
-        menu.add(CMD_NEW, "新建");
+            menu.add_separator();
+            menu.add(CMD_DELETE, &format!("删除（{count} 条）"));
+            menu.add_separator();
+            menu.add(CMD_NEW, "新建");
+        } else {
+            let (has_password, has_username, has_url, has_api_key, has_api_endpoint, is_favorite) =
+                selected_ids
+                    .first()
+                    .and_then(|id| {
+                        with_entry(id, |e| {
+                            (
+                                !e.password.is_empty(),
+                                !e.username.trim().is_empty(),
+                                !e.url.trim().is_empty(),
+                                !e.api_key.is_empty(),
+                                !e.api_endpoint.trim().is_empty(),
+                                e.favorite,
+                            )
+                        })
+                    })
+                    .unwrap_or((false, false, false, false, false, false));
+
+            // 没有内容的复制项灰显,点不动。打开网址只按「有没有填」来灰显:
+            // 填了但不是 http(s) 的话,点了会给出具体原因,而不是灰着不给解释。
+            menu.add_item(CMD_COPY_PW, "复制密码", has_password);
+            menu.add_item(CMD_COPY_USER, "复制用户名", has_username);
+            menu.add_item(CMD_OPEN_BROWSER, "打开网址", has_url);
+            menu.add_item(CMD_OPEN_URL, "复制网址", has_url);
+            menu.add_item(CMD_COPY_KEY, "复制 API 密钥", has_api_key);
+            menu.add_item(CMD_COPY_ENDPOINT, "复制 API 端点", has_api_endpoint);
+            menu.add_separator();
+            menu.add(
+                CMD_FAVORITE,
+                if is_favorite {
+                    "取消收藏"
+                } else {
+                    "收藏"
+                },
+            );
+            menu.add_separator();
+
+            // 移动到分类
+            let categories = app::state().vault.known_categories();
+            let current_category = selected_ids
+                .first()
+                .and_then(|id| with_entry(id, |e| e.category.clone()))
+                .unwrap_or_default();
+            let mut sub = menu.submenu("移动到分类");
+            let max_move_items = CMD_MOVE_NONE - CMD_MOVE_BASE;
+            for (cat_index, name) in categories.iter().enumerate().take(max_move_items) {
+                if *name == current_category {
+                    continue;
+                }
+                sub.add(CMD_MOVE_BASE + cat_index, name);
+            }
+            if !current_category.is_empty() {
+                sub.add(CMD_MOVE_NONE, UNCATEGORIZED);
+            }
+
+            menu.add_separator();
+            menu.add(CMD_EDIT, "编辑");
+            menu.add(CMD_DELETE, "删除");
+            // 条目上也给「新建」:列表铺满视口时下方没有空白可点,只靠空白区右键
+            // 会让新建彻底没有入口。
+            menu.add_separator();
+            menu.add(CMD_NEW, "新建");
+        }
     }
 
     let choice = menu.track(hwnd);
@@ -2344,9 +2604,27 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
 const CMD_CAT_NEW: usize = 3010;
 const CMD_CAT_RENAME: usize = 3011;
 const CMD_CAT_DELETE: usize = 3012;
+const CMD_TAG_NEW: usize = 3030;
+const CMD_TAG_RENAME: usize = 3031;
+const CMD_TAG_DELETE: usize = 3032;
 /// 「移动到分类」子菜单项:4000 起是各分类,CMD_MOVE_NONE 表示「未分类」。
 const CMD_MOVE_BASE: usize = 4000;
 const CMD_MOVE_NONE: usize = 4999;
+
+/// 判断分类/标签修改是否在「内存已改、仅落盘失败」的情况下报错。
+///
+/// 校验/未找到/锁定等错误不会修改内存;即使库内**此前**已有未保存改动,
+/// 也不应据此刷新或跳转选中项。
+fn taxonomy_mutated_before_save_error(err: &crate::error::VaultError) -> bool {
+    app::state().vault.has_unsaved_changes()
+        && !matches!(
+            err,
+            crate::error::VaultError::Invalid(_)
+                | crate::error::VaultError::NotFound
+                | crate::error::VaultError::Locked
+                | crate::error::VaultError::WrongSecret(_)
+        )
+}
 
 fn category_add(hwnd: HWND) {
     let Some(name) = dlg_input::show(hwnd, "新建分类", "请输入分类名称：", "") else {
@@ -2357,10 +2635,13 @@ fn category_add(hwnd: HWND) {
         return;
     }
     match app::state().vault.add_category(&name) {
-        Ok(()) => {
-            refresh_all(hwnd);
+        Ok(()) => refresh_all(hwnd),
+        Err(e) => {
+            report_op_failed(hwnd, &e, "新建分类失败");
+            if taxonomy_mutated_before_save_error(&e) {
+                refresh_all(hwnd);
+            }
         }
-        Err(e) => report_op_failed(hwnd, &e, "新建分类失败"),
     }
 }
 
@@ -2390,10 +2671,13 @@ fn category_rename(hwnd: HWND) {
         return;
     }
     match app::state().vault.rename_category(&old, &new) {
-        Ok(()) => {
-            refresh_all(hwnd);
+        Ok(()) => refresh_all(hwnd),
+        Err(e) => {
+            report_op_failed(hwnd, &e, "重命名失败");
+            if taxonomy_mutated_before_save_error(&e) {
+                refresh_all(hwnd);
+            }
         }
-        Err(e) => report_op_failed(hwnd, &e, "重命名失败"),
     }
 }
 
@@ -2434,14 +2718,95 @@ fn category_delete(hwnd: HWND) {
     }
 }
 
-fn move_selected_to_category(hwnd: HWND, category: String) {
-    let Some(id) = selected_entry_id(hwnd) else {
+// ---------- 标签的增删改 ----------
+
+fn tag_add(hwnd: HWND) {
+    let Some(name) = dlg_input::show(hwnd, "新建标签", "请输入标签名称：", "") else {
         return;
     };
-    let Some(mut entry) = with_entry(&id, |e| e.clone()) else {
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return;
+    }
+    match app::state().vault.add_tag(&name) {
+        Ok(()) => refresh_all(hwnd),
+        Err(e) => {
+            report_op_failed(hwnd, &e, "新建标签失败");
+            if taxonomy_mutated_before_save_error(&e) {
+                refresh_all(hwnd);
+            }
+        }
+    }
+}
+
+/// 当前选中的列表项对应的标签名(不是真实标签则返回 `None`)。
+fn current_tag(hwnd: HWND) -> Option<String> {
+    let tag_list = st(hwnd).tag_list;
+    let index = ui::listbox_index(tag_list);
+    if index < 1 {
+        return None;
+    }
+    let name = ui::listbox_text(tag_list, index);
+    (!name.is_empty()).then_some(name)
+}
+
+fn refresh_and_select_tag(hwnd: HWND, target: &str) {
+    // 重命名后尽量跟住新名字,而不是退回「全部」。
+    refresh_filters(hwnd);
+    if let Some(pos) = app::state()
+        .vault
+        .known_tags()
+        .iter()
+        .position(|t| t == target)
+    {
+        let tag_list = st(hwnd).tag_list;
+        ui::send_msg(tag_list, LB_SETCURSEL, pos + 1, 0);
+    }
+    refresh_list(hwnd);
+}
+
+fn tag_rename(hwnd: HWND) {
+    let Some(old) = current_tag(hwnd) else {
+        ui::info(hwnd, "请先选中一个标签。", "提示");
         return;
     };
-    if entry.category == category {
+    let Some(new) = dlg_input::show(hwnd, "重命名标签", "新的标签名称：", &old) else {
+        return;
+    };
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return;
+    }
+    match app::state().vault.rename_tag(&old, &new) {
+        Ok(()) => refresh_and_select_tag(hwnd, new.trim()),
+        Err(e) => {
+            report_op_failed(hwnd, &e, "重命名失败");
+            if taxonomy_mutated_before_save_error(&e) {
+                refresh_and_select_tag(hwnd, new.trim());
+            }
+        }
+    }
+}
+
+fn tag_delete(hwnd: HWND) {
+    let Some(name) = current_tag(hwnd) else {
+        ui::info(hwnd, "请先选中一个标签。", "提示");
+        return;
+    };
+
+    let trimmed = name.trim();
+    let affected = app::state()
+        .vault
+        .active_entries()
+        .filter(|e| e.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(trimmed)))
+        .count();
+
+    let message = if affected == 0 {
+        format!("确定删除标签「{name}」吗？")
+    } else {
+        format!("确定删除标签「{name}」吗？会从 {affected} 个条目中移除该标签。")
+    };
+    if !ui::confirm(hwnd, &message, "删除标签") {
         return;
     }
     if !is_unlocked_mode() {
@@ -2449,10 +2814,35 @@ fn move_selected_to_category(hwnd: HWND, category: String) {
         return;
     }
 
-    entry.category = category;
-    match app::state().vault.update_entry(entry) {
+    match app::state().vault.remove_tag(&name) {
         Ok(()) => {
-            refresh_all(hwnd);
+            refresh_filters(hwnd);
+            refresh_list_clearing_selection(hwnd);
+        }
+        Err(e) => {
+            // 失败时标签其实已从内存里移除,要重绘才能与提示一致。
+            report_op_failed(hwnd, &e, "删除失败");
+            refresh_filters(hwnd);
+            refresh_list_clearing_selection(hwnd);
+        }
+    }
+}
+
+fn move_selected_to_category(hwnd: HWND, category: String) {
+    let ids = selected_entry_ids(hwnd);
+    if ids.is_empty() {
+        return;
+    }
+    if !is_unlocked_mode() {
+        apply_mode(hwnd);
+        return;
+    }
+
+    match app::state().vault.move_entries_to_category(&ids, &category) {
+        Ok(changed) => {
+            if changed > 0 {
+                refresh_all(hwnd);
+            }
         }
         Err(e) => {
             // 内存里的分类已经改了,重绘一次才能与提示一致。
@@ -2599,10 +2989,39 @@ pub fn on_session_locked(hwnd: HWND) {
 /// 按钮,`BS_DEFPUSHBUTTON` 那套「回车确认」对它就失效了,回车会直接落到获得
 /// 焦点的控件上(密码框对回车无反应)。所以在派发前接住,按形态执行确认动作。
 pub fn intercept_key(msg: &MSG) -> bool {
-    if msg.message != WM_KEYDOWN || msg.wParam.0 as u32 != VK_RETURN {
+    if msg.message != WM_KEYDOWN {
         return false;
     }
     let hwnd = app::state().main;
+    let vk = msg.wParam.0 as u32;
+    // Ctrl+A 全选当前聚焦的列表(主列表或回收站);排除 Alt/AltGr(如欧洲键盘布局)。
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU};
+        if vk == b'A' as u32
+            && ui::key_down(VK_CONTROL.0 as u32)
+            && !ui::key_down(VK_MENU.0 as u32)
+        {
+            let focus = ui::focused_window();
+            let (list, bin_list) = {
+                let s = st(hwnd);
+                (s.list, s.bin_list)
+            };
+            match app::state().mode {
+                Mode::Unlocked if focus == list => {
+                    listview_select::select_all_and_notify(list);
+                    return true;
+                }
+                Mode::Bin if focus == bin_list => {
+                    listview_select::select_all_and_notify(bin_list);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if vk != VK_RETURN {
+        return false;
+    }
     // 焦点在按钮/复选框上时,回车应当点击它,而不是无条件执行解锁/创建。
     let focus = ui::focused_window();
     if !focus.is_invalid() && focus != hwnd && ui::is_button(focus) {
@@ -2913,6 +3332,15 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
     crate::logging::info("锁定密码本");
     ui::kill_timer(hwnd, TIMER_HELLO);
     hello::cancel();
+    // 锁屏/空闲锁定时若正在拉选框,先取消拖拽并释放鼠标捕获。
+    {
+        let (list, bin_list) = {
+            let s = st(hwnd);
+            (s.list, s.bin_list)
+        };
+        listview_select::cancel_drag(list);
+        listview_select::cancel_drag(bin_list);
+    }
     // 锁屏发生在模态对话框打开期间时,先关掉对话框:否则它仍握着明文快照,
     // 回到桌面后还能查看/复制密码,锁定形同虚设。
     dialog::close_all();
@@ -2940,6 +3368,7 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
     let (list, bin_list, search, status, unlock_pw) = {
         let s = st(hwnd);
         s.pending_hello_dek = None;
+        s.pending_activate_id = None;
         s.rows.clear();
         s.bin_rows.clear();
         s.row_cells.clear();
@@ -3100,39 +3529,54 @@ fn edit_selected(hwnd: HWND) {
 }
 
 fn delete_selected(hwnd: HWND) {
-    let Some(id) = selected_entry_id(hwnd) else {
+    let ids = selected_entry_ids(hwnd);
+    if ids.is_empty() {
         return;
+    }
+    let prompt = if ids.len() == 1 {
+        let title = with_entry(&ids[0], display_title).unwrap_or_default();
+        format!("确定要把「{title}」移到回收站吗？")
+    } else {
+        format!("确定要把选中的 {} 个条目移到回收站吗？", ids.len())
     };
-    let title = with_entry(&id, display_title).unwrap_or_default();
-    if !ui::confirm(
-        hwnd,
-        &format!("确定要把「{title}」移到回收站吗？"),
-        "删除",
-    ) {
+    if !ui::confirm(hwnd, &prompt, "删除") {
         return;
     }
     if !is_unlocked_mode() {
         apply_mode(hwnd);
         return;
     }
-    if let Err(e) = app::state().vault.move_to_bin(&id) {
+    if let Err(e) = app::state().vault.move_entries_to_bin(&ids) {
         report_save_failed(hwnd, &e);
     }
     refresh_all(hwnd);
 }
 
 fn toggle_favorite_selected(hwnd: HWND) {
-    let Some(id) = selected_entry_id(hwnd) else {
+    let ids = selected_entry_ids(hwnd);
+    if ids.is_empty() {
         return;
-    };
-    match app::state().vault.toggle_favorite(&id) {
-        Ok(true) => {
+    }
+    let (all_fav, _) = summarize_selected(&ids);
+    let target = !all_fav;
+    match app::state().vault.set_favorites(&ids, target) {
+        Ok(changed) => {
             refresh_list(hwnd);
-            flash_status(hwnd, "已收藏，列表中置顶显示");
-        }
-        Ok(false) => {
-            refresh_list(hwnd);
-            flash_status(hwnd, "已取消收藏");
+            if ids.len() == 1 {
+                flash_status(
+                    hwnd,
+                    if target {
+                        "已收藏，列表中置顶显示"
+                    } else {
+                        "已取消收藏"
+                    },
+                );
+            } else {
+                flash_status(
+                    hwnd,
+                    &format!("已处理 {} 条（更新 {changed} 条）", ids.len()),
+                );
+            }
         }
         Err(e) => {
             // 收藏状态已在内存里翻转,refresh_list 会重绘星标并同时刷新状态栏警告。
@@ -3142,20 +3586,9 @@ fn toggle_favorite_selected(hwnd: HWND) {
     }
 }
 
-/// 双击条目 → 打开「条目详情」。只有双击确实命中某一行才响应,空白区不动。
-fn show_detail_from_double_click(hwnd: HWND) {
-    if ui::listview_item_at(st(hwnd).list, ui::cursor_pos()) < 0 {
-        return;
-    }
-    show_detail(hwnd);
-}
-
-/// 打开选中条目的只读详情(双击条目触发)。
-fn show_detail(hwnd: HWND) {
-    let Some(id) = selected_entry_id(hwnd) else {
-        return;
-    };
-    let Some(entry) = with_entry(&id, |e| e.clone()) else {
+/// 打开指定条目的只读详情(双击条目触发)。
+fn show_detail_by_id(hwnd: HWND, id: &str) {
+    let Some(entry) = with_entry(id, |e| e.clone()) else {
         return;
     };
     let changed = dlg_detail::show(hwnd, &entry);

@@ -256,6 +256,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             main_ui::on_column_resized(hwnd);
             LRESULT(0)
         }
+        TSM_LIST_ACTIVATE => {
+            main_ui::on_list_activate(hwnd);
+            LRESULT(0)
+        }
+        TSM_LIST_SELECTION_CHANGED => {
+            main_ui::on_list_selection_changed(hwnd);
+            LRESULT(0)
+        }
         WM_CONTEXTMENU => {
             if !main_ui::on_context_menu(hwnd) {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };

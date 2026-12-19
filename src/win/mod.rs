@@ -26,6 +26,7 @@ mod dlg_recovery;
 mod dlg_settings;
 mod dlg_taxonomy;
 mod dlg_transfer;
+mod listview_select;
 mod main_ui;
 mod main_window;
 mod selftest;

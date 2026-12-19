@@ -540,6 +540,28 @@ impl VaultService {
         self.commit_in_place()
     }
 
+    /// 批量移入回收站(仅处理活跃条目,单次落盘),返回实际移动的条数。
+    /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
+    pub fn move_entries_to_bin(&mut self, ids: &[String]) -> Result<usize> {
+        let now = now_secs();
+        let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut changed = 0usize;
+        for entry in &mut document.entries {
+            if !entry.is_deleted() && targets.contains(entry.id.as_str()) {
+                entry.deleted = Some(now);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.commit_in_place()?;
+        }
+        Ok(changed)
+    }
+
     pub fn restore_from_bin(&mut self, id: &str) -> Result<()> {
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         let target = document
@@ -549,6 +571,27 @@ impl VaultService {
             .ok_or(VaultError::NotFound)?;
         target.deleted = None;
         self.commit_in_place()
+    }
+
+    /// 批量从回收站恢复(仅处理回收站条目,单次落盘),返回实际恢复的条数。
+    /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
+    pub fn restore_entries_from_bin(&mut self, ids: &[String]) -> Result<usize> {
+        let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut changed = 0usize;
+        for entry in &mut document.entries {
+            if entry.is_deleted() && targets.contains(entry.id.as_str()) {
+                entry.deleted = None;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.commit_in_place()?;
+        }
+        Ok(changed)
     }
 
     /// 彻底删除一条**回收站中**的条目。
@@ -563,6 +606,71 @@ impl VaultService {
         }
         document.entries.retain(|e| e.id != id);
         self.commit_in_place()
+    }
+
+    /// 批量彻底删除**回收站中**的条目(单次落盘)。
+    ///
+    /// 若传入 id 中包含任意活跃条目,整体拒绝且不做任何修改。
+    /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
+    pub fn purge_entries(&mut self, ids: &[String]) -> Result<usize> {
+        let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        if document
+            .entries
+            .iter()
+            .any(|e| !e.is_deleted() && targets.contains(e.id.as_str()))
+        {
+            return Err(VaultError::Invalid("彻底删除只对回收站中的条目生效。".into()));
+        }
+        let before = document.entries.len();
+        document
+            .entries
+            .retain(|e| !targets.contains(e.id.as_str()));
+        let removed = before - document.entries.len();
+        if removed > 0 {
+            self.commit_in_place()?;
+        }
+        Ok(removed)
+    }
+
+    /// 批量将活跃条目移动到指定分类(空串表示未分类,单次落盘),
+    /// 不复制条目密码/API 密钥。未解锁时(含空列表)统一返回 `VaultError::Locked`。
+    pub fn move_entries_to_category(&mut self, ids: &[String], category: &str) -> Result<usize> {
+        let now = now_secs();
+        let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let has_match = document
+            .entries
+            .iter()
+            .any(|e| !e.is_deleted() && targets.contains(e.id.as_str()));
+        if !has_match {
+            return Ok(0);
+        }
+        let categories_before = document.categories.len();
+        let mut target_category = category.to_string();
+        normalize_category(&mut document.categories, &mut target_category);
+        let categories_changed = document.categories.len() != categories_before;
+        let mut changed = 0usize;
+        for entry in &mut document.entries {
+            if !entry.is_deleted()
+                && targets.contains(entry.id.as_str())
+                && entry.category != target_category
+            {
+                entry.category = target_category.clone();
+                entry.updated = now;
+                changed += 1;
+            }
+        }
+        if changed > 0 || categories_changed {
+            self.commit_in_place()?;
+        }
+        Ok(changed)
     }
 
     pub fn empty_bin(&mut self) -> Result<()> {
@@ -912,6 +1020,32 @@ impl VaultService {
         let favorite = target.favorite;
         self.commit_in_place()?;
         Ok(favorite)
+    }
+
+    /// 批量设置活跃条目的收藏状态(单次落盘),返回实际改变状态的条数。
+    /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
+    pub fn set_favorites(&mut self, ids: &[String], favorite: bool) -> Result<usize> {
+        let now = now_secs();
+        let document = self.document.as_mut().ok_or(VaultError::Locked)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut changed = 0usize;
+        for entry in &mut document.entries {
+            if !entry.is_deleted()
+                && targets.contains(entry.id.as_str())
+                && entry.favorite != favorite
+            {
+                entry.favorite = favorite;
+                entry.updated = now;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.commit_in_place()?;
+        }
+        Ok(changed)
     }
 }
 

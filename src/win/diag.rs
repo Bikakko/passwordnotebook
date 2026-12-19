@@ -125,7 +125,8 @@ fn read_flag() -> bool {
         .0
             != 0
         {
-            return false;
+            // 缺省按默认开启处理;只有显式写入 DWORD 0 时才在启动期关闭。
+            return true;
         }
         let name = Wz::new(VALUE_NAME);
         let mut value_type = REG_VALUE_TYPE::default();
@@ -140,7 +141,10 @@ fn read_flag() -> bool {
             Some(&mut size),
         );
         let _ = RegCloseKey(key);
-        read.0 == 0 && value_type == REG_DWORD && size == 4 && value != 0
+        if read.0 != 0 || value_type != REG_DWORD || size != 4 {
+            return true;
+        }
+        value != 0
     }
 }
 
@@ -148,28 +152,18 @@ fn write_flag(enabled: bool) {
     unsafe {
         let subkey = Wz::new(SUBKEY);
         let mut key = HKEY::default();
-        let opened = if enabled {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                subkey.pcwstr(),
-                None,
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                None,
-                &mut key,
-                None,
-            )
-        } else {
-            // 关闭时只在键已存在时写入 0,不为「从未启用过日志」凭空建注册表键。
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey.pcwstr(),
-                None,
-                KEY_SET_VALUE,
-                &mut key,
-            )
-        };
+        // 默认开启后,显式关闭(0)同样需要建键落盘,否则下次启动缺值会回到默认开启。
+        let opened = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.pcwstr(),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        );
         if opened.0 != 0 {
             return;
         }

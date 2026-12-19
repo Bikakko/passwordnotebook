@@ -22,7 +22,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, EnumChildWindows,
     GetClassNameW, GetCursorPos, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
@@ -651,6 +651,31 @@ pub fn listbox_set_horizontal_extent(hwnd: HWND, width: i32) {
     send_msg(hwnd, LB_SETHORIZONTALEXTENT, width.max(0) as usize, 0);
 }
 
+/// 命中测试:返回屏幕坐标 `screen_pt` 落在 ListBox 的哪一项(空白区或控件外返回 -1)。
+pub fn listbox_item_at(hwnd: HWND, screen_pt: POINT) -> i32 {
+    let local = screen_to_client(hwnd, screen_pt);
+    if local.x < 0 || local.y < 0 {
+        return -1;
+    }
+    let lparam = ((local.y as u16 as isize) << 16) | (local.x as u16 as isize);
+    let raw = send_msg(hwnd, LB_ITEMFROMPOINT, 0, lparam) as u32;
+    if (raw >> 16) != 0 {
+        return -1;
+    }
+    // 客户区内空白处 HIWORD 仍为 0 且 LOWORD 返回最近项,必须用项矩形复核。
+    let candidate = (raw & 0xFFFF) as i32;
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    let res = send_msg(hwnd, LB_GETITEMRECT, candidate as usize, &mut rc as *mut _ as isize);
+    if res == -1 {
+        return -1;
+    }
+    if local.x >= rc.left && local.x < rc.right && local.y >= rc.top && local.y < rc.bottom {
+        candidate
+    } else {
+        -1
+    }
+}
+
 /// 设置虚拟列表(`LVS_OWNERDATA`)的条目总数。
 pub fn listview_set_item_count(hwnd: HWND, count: usize) {
     send_msg(hwnd, LVM_SETITEMCOUNT, count, 0);
@@ -739,21 +764,65 @@ pub fn listview_set_row_height(hwnd: HWND, height: i32) {
     }
 }
 
-pub fn listview_selected_index(hwnd: HWND) -> i32 {
-    send_msg(hwnd, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) as i32
+/// 虚拟列表当前总行数(`LVM_GETITEMCOUNT`)。
+pub fn listview_item_count(hwnd: HWND) -> usize {
+    send_msg(hwnd, LVM_GETITEMCOUNT, 0, 0).max(0) as usize
 }
 
-pub fn listview_select(hwnd: HWND, index: i32) {
-    if index < 0 {
-        return;
+/// 当前视口最顶部可见的行索引(`LVM_GETTOPINDEX`)。
+pub fn listview_top_index(hwnd: HWND) -> i32 {
+    send_msg(hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as i32
+}
+
+/// 当前选中行数(`LVM_GETSELECTEDCOUNT`)。
+pub fn listview_selected_count(hwnd: HWND) -> usize {
+    send_msg(hwnd, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize
+}
+
+/// 按显示顺序返回所有选中行的索引。
+pub fn listview_selected_indices(hwnd: HWND) -> Vec<i32> {
+    let expected = listview_selected_count(hwnd);
+    if expected == 0 {
+        return Vec::new();
     }
-    let state = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
+    let mut out = Vec::with_capacity(expected);
+    let mut current = usize::MAX;
+    loop {
+        let next = send_msg(hwnd, LVM_GETNEXTITEM, current, LVNI_SELECTED as isize) as i32;
+        if next < 0 {
+            break;
+        }
+        out.push(next);
+        current = next as usize;
+        if out.len() >= expected {
+            break;
+        }
+    }
+    out
+}
+
+/// 返回当前带有焦点框的行索引(没有则返回 -1)。
+pub fn listview_focused_index(hwnd: HWND) -> i32 {
+    send_msg(hwnd, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize) as i32
+}
+
+/// 判断指定行当前是否被选中。
+pub fn listview_is_selected(hwnd: HWND, index: i32) -> bool {
+    if index < 0 {
+        return false;
+    }
+    send_msg(hwnd, LVM_GETITEMSTATE, index as usize, LVIS_SELECTED.0 as isize) as u32
+        & LVIS_SELECTED.0
+        != 0
+}
+
+fn listview_set_state(hwnd: HWND, index: i32, state: u32, mask: u32) {
     let mut item = LVITEMW {
         mask: LIST_VIEW_ITEM_FLAGS(0),
         iItem: index,
         iSubItem: 0,
         state: LIST_VIEW_ITEM_STATE_FLAGS(state),
-        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(state),
+        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(mask),
         pszText: PWSTR::null(),
         cchTextMax: 0,
         iImage: 0,
@@ -765,7 +834,78 @@ pub fn listview_select(hwnd: HWND, index: i32) {
         piColFmt: std::ptr::null_mut(),
         iGroup: 0,
     };
-    send_msg(hwnd, LVM_SETITEMSTATE, index as usize, &mut item as *mut _ as isize);
+    let wparam = if index < 0 {
+        usize::MAX
+    } else {
+        index as usize
+    };
+    send_msg(hwnd, LVM_SETITEMSTATE, wparam, &mut item as *mut _ as isize);
+}
+
+/// 单独设置某一行的选中态,不动其他行与焦点。
+pub fn listview_set_selected(hwnd: HWND, index: i32, selected: bool) {
+    if index < 0 {
+        return;
+    }
+    let state = if selected { LVIS_SELECTED.0 } else { 0 };
+    listview_set_state(hwnd, index, state, LVIS_SELECTED.0);
+}
+
+/// 批量清除所有行的选中态(仅动 `LVIS_SELECTED`,保留原有焦点)。
+pub fn listview_clear_selected_only(hwnd: HWND) {
+    listview_set_state(hwnd, -1, 0, LVIS_SELECTED.0);
+}
+
+/// 把焦点移到指定行(先清旧焦点,避免虚拟列表残余双焦点框)。
+pub fn listview_set_focused(hwnd: HWND, index: i32) {
+    listview_set_state(hwnd, -1, 0, LVIS_FOCUSED.0);
+    if index >= 0 {
+        listview_set_state(hwnd, index, LVIS_FOCUSED.0, LVIS_FOCUSED.0);
+    }
+}
+
+/// 同步列表控件内部 selection mark(让原生 `Shift+方向键` 从正确的锚点行扩展)。
+pub fn listview_set_selection_mark(hwnd: HWND, index: i32) {
+    send_msg(hwnd, LVM_SETSELECTIONMARK, 0, index as isize);
+}
+
+/// 清除其他选中后,仅选中并聚焦指定行。
+pub fn listview_select_only(hwnd: HWND, index: i32) {
+    listview_clear_selection(hwnd);
+    if index >= 0 {
+        let state = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
+        listview_set_state(hwnd, index, state, state);
+    }
+}
+
+/// 全选当前列表的所有行(保持原有焦点不变)。
+pub fn listview_select_all(hwnd: HWND) {
+    listview_set_state(hwnd, -1, LVIS_SELECTED.0, LVIS_SELECTED.0);
+}
+
+/// 取指定行的客户区边界矩形(`LVM_GETITEMRECT` + `LVIR_BOUNDS`)。
+pub fn listview_item_rect(hwnd: HWND, index: i32) -> Option<windows::Win32::Foundation::RECT> {
+    if index < 0 {
+        return None;
+    }
+    let mut rc = windows::Win32::Foundation::RECT {
+        left: LVIR_BOUNDS,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = send_msg(hwnd, LVM_GETITEMRECT, index as usize, &mut rc as *mut _ as isize);
+    if ok != 0 { Some(rc) } else { None }
+}
+
+/// 按像素滚动列表视图(`LVM_SCROLL`)。
+pub fn listview_scroll_by(hwnd: HWND, dx: i32, dy: i32) {
+    send_msg(hwnd, LVM_SCROLL, dx as usize, dy as isize);
+}
+
+/// 判断某个虚拟键此刻是否处于按下状态(`GetKeyState` 高位为 1)。
+pub fn key_down(vk: u32) -> bool {
+    (unsafe { GetKeyState(vk as i32) } as u16) & 0x8000 != 0
 }
 
 /// 清除列表视图的全部选中与焦点(LVM_SETITEMSTATE 的 wparam=-1 表示「所有项」)。
@@ -773,24 +913,7 @@ pub fn listview_select(hwnd: HWND, index: i32) {
 /// 虚拟列表会按索引保留控件的选中状态 —— 数据重建后原条目可能已不在原位,
 /// 不显式清除就会把高亮留在别的行上。
 pub fn listview_clear_selection(hwnd: HWND) {
-    let mut item = LVITEMW {
-        mask: LIST_VIEW_ITEM_FLAGS(0),
-        iItem: -1,
-        iSubItem: 0,
-        state: LIST_VIEW_ITEM_STATE_FLAGS(0),
-        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
-        pszText: PWSTR::null(),
-        cchTextMax: 0,
-        iImage: 0,
-        lParam: LPARAM(0),
-        iIndent: 0,
-        iGroupId: 0,
-        cColumns: 0,
-        puColumns: std::ptr::null_mut(),
-        piColFmt: std::ptr::null_mut(),
-        iGroup: 0,
-    };
-    send_msg(hwnd, LVM_SETITEMSTATE, usize::MAX, &mut item as *mut _ as isize);
+    listview_set_state(hwnd, -1, 0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
 }
 
 // ---------- 消息框 ----------

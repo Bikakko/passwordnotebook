@@ -61,12 +61,12 @@ pub const SS_NOTIFY: u32 = 0x0100;
 
 // ---------- ListView ----------
 pub const LVS_REPORT: u32 = 0x0001;
-pub const LVS_SINGLESEL: u32 = 0x0004;
 pub const LVS_SHOWSELALWAYS: u32 = 0x0008;
 /// 虚拟列表:行文本由父窗口按需提供(`LVN_GETDISPINFO`),不预先插入。
 pub const LVS_OWNERDATA: u32 = 0x1000;
 pub const LVS_EX_GRIDLINES: u32 = 0x0000_0001;
 pub const LVS_EX_FULLROWSELECT: u32 = 0x0000_0020;
+pub const LVS_EX_DOUBLEBUFFER: u32 = 0x0001_0000;
 
 // ---------- 窗口消息 ----------
 pub const WM_DRAWITEM: u32 = 0x002B;
@@ -96,6 +96,8 @@ pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_SHOWWINDOW: u32 = 0x0018;
 pub const WM_CUT: u32 = 0x0300;
 pub const WM_COPY: u32 = 0x0301;
 pub const BM_CLICK: u32 = 0x00F5;
@@ -114,6 +116,8 @@ pub const SB_THUMBTRACK: usize = 5;
 pub const VK_RETURN: u32 = 0x0D;
 /// 空格键(按钮键盘激活)。
 pub const VK_SPACE: u32 = 0x20;
+/// Esc 键(取消拖拽框选)。
+pub const VK_ESCAPE: u32 = 0x1B;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP: u32 = 0x8000;
 /// 会话状态变化(需要 WTSRegisterSessionNotification)。
@@ -138,6 +142,10 @@ pub const LB_SETCURSEL: u32 = 0x0186;
 pub const LB_GETCURSEL: u32 = 0x0188;
 pub const LB_GETTEXTLEN: u32 = 0x018A;
 pub const LB_GETTEXT: u32 = 0x0189;
+/// 命中测试:LOWORD 为最近项下标,HIWORD 非 0 仅表示落在客户区外(空白区仍为 0,需配合 LB_GETITEMRECT)。
+pub const LB_ITEMFROMPOINT: u32 = 0x01A9;
+/// 取列表框指定项的客户区矩形(失败返回 LB_ERR = -1)。
+pub const LB_GETITEMRECT: u32 = 0x0198;
 /// 列表框的横向滚动范围(配合 WS_HSCROLL)。
 pub const LB_SETHORIZONTALEXTENT: u32 = 0x0194;
 
@@ -147,7 +155,14 @@ pub const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 pub const EM_SETCUEBANNER: u32 = 0x1501;
 
 pub const LVM_FIRST: u32 = 0x1000;
+pub const LVM_GETITEMCOUNT: u32 = LVM_FIRST + 4;
 pub const LVM_GETNEXTITEM: u32 = LVM_FIRST + 12;
+pub const LVM_GETITEMRECT: u32 = LVM_FIRST + 14;
+pub const LVM_SCROLL: u32 = LVM_FIRST + 20;
+pub const LVM_GETTOPINDEX: u32 = LVM_FIRST + 39;
+pub const LVM_GETSELECTEDCOUNT: u32 = LVM_FIRST + 50;
+/// 设置列表控件内部 selection mark(供键盘 Shift+方向键作为起点)。
+pub const LVM_SETSELECTIONMARK: u32 = LVM_FIRST + 67;
 pub const LVM_INSERTCOLUMNW: u32 = LVM_FIRST + 97;
 pub const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 54;
 pub const LVM_SETITEMCOUNT: u32 = LVM_FIRST + 47;
@@ -161,7 +176,9 @@ pub const LVM_SETCOLUMNWIDTH: u32 = LVM_FIRST + 30;
 pub const LVM_GETHEADER: u32 = LVM_FIRST + 31;
 pub const LVM_SETIMAGELIST: u32 = LVM_FIRST + 3;
 pub const LVSIL_SMALL: usize = 1;
+pub const LVIR_BOUNDS: i32 = 0;
 
+pub const LVNI_FOCUSED: u32 = 0x0001;
 pub const LVNI_SELECTED: u32 = 0x0002;
 
 // ---------- 自绘标签条与文本绘制 ----------
@@ -169,6 +186,10 @@ pub const LVNI_SELECTED: u32 = 0x0002;
 pub const TSM_TAB_CHANGED: u32 = WM_APP + 1;
 /// 列表列宽变动 → 父窗口:用户调整了主列表的列宽。
 pub const TSM_COLUMN_RESIZED: u32 = WM_APP + 2;
+/// 列表双击某行 → 父窗口:wParam 为 0,待打开条目 id 已通过 `pending_activate_id` 暂存。
+pub const TSM_LIST_ACTIVATE: u32 = WM_APP + 3;
+/// 列表选中集合变动 → 父窗口:刷新状态栏选中计数。
+pub const TSM_LIST_SELECTION_CHANGED: u32 = WM_APP + 4;
 pub const TCS_MULTILINE: u32 = 0x0200;
 pub const DT_CENTER: u32 = 0x0001;
 pub const DT_RIGHT: u32 = 0x0002;
@@ -181,7 +202,6 @@ pub const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 // 因此 LVCF_* / LVIF_* / LVIS_* 一律使用 crate 里的常量,这里不再重复定义。
 
 pub const NM_CUSTOMDRAW: i32 = -12;
-pub const NM_DBLCLK: i32 = -3;
 /// 虚拟列表绘制时向父窗口索取某行某列的文本(= LVN_FIRST - 77)。
 pub const LVN_GETDISPINFOW: i32 = -177;
 

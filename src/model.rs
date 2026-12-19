@@ -135,7 +135,7 @@ pub struct Settings {
     pub bin_retention_days: i64,
     /// 「只看收藏」筛选开关的最后状态(跟着库走)。
     pub favorites_only: bool,
-    /// 是否把运行日志写入程序目录下的 pnb.log(默认关闭)。
+    /// 是否把运行日志写入程序目录下的 pnb.log(默认开启)。
     pub logging_enabled: bool,
     /// 自定义列表各列宽度(逻辑像素, 96 DPI 基准):[标题, 用户名, 网址, 分类, 标签, 更新时间]。
     /// 若为空表示未调整过,使用默认长度与比例。
@@ -152,7 +152,7 @@ impl Default for Settings {
             clipboard_clear_seconds: 20,
             bin_retention_days: 30,
             favorites_only: false,
-            logging_enabled: false,
+            logging_enabled: true,
             column_widths: Vec::new(),
         }
     }
@@ -183,7 +183,7 @@ mod tests {
         let default_settings = Settings::default();
         assert!(default_settings.column_widths.is_empty());
         assert!(!default_settings.favorites_only);
-        assert!(!default_settings.logging_enabled, "运行日志默认关闭");
+        assert!(default_settings.logging_enabled, "运行日志默认开启");
 
         // 旧版本 JSON 没有 column_widths / favorites_only 字段,能正常反序列化。
         // 这里还刻意带着已移除的 always_on_top 字段:旧文件里有它时也必须能读(未知字段被忽略)。
@@ -198,7 +198,7 @@ mod tests {
         let s: Settings = serde_json::from_str(old_json).expect("反序列化旧版设置失败");
         assert!(s.column_widths.is_empty());
         assert!(!s.favorites_only, "旧库没有该字段时应当作未勾选");
-        assert!(!s.logging_enabled, "旧库没有 logging_enabled 时应当作关闭");
+        assert!(s.logging_enabled, "旧库没有 logging_enabled 时应当作开启");
 
         // 默认状态下空 column_widths 不会被序列化出来
         let serialized = serde_json::to_string(&s).expect("序列化失败");
@@ -209,13 +209,13 @@ mod tests {
         let mut custom = s;
         custom.column_widths = vec![147, 113, 170, 80, 160, 150];
         custom.favorites_only = true;
-        custom.logging_enabled = true;
+        custom.logging_enabled = false;
         let serialized_custom = serde_json::to_string(&custom).expect("序列化失败");
         assert!(serialized_custom.contains("column_widths"));
         let roundtrip: Settings = serde_json::from_str(&serialized_custom).expect("反序列化失败");
         assert_eq!(roundtrip.column_widths, vec![147, 113, 170, 80, 160, 150]);
         assert!(roundtrip.favorites_only);
-        assert!(roundtrip.logging_enabled);
+        assert!(!roundtrip.logging_enabled);
     }
 
     /// 0.1.x 写出的 JSON 没有 favorite 字段;新版必须能读,并当成「未收藏」。
