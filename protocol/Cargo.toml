@@ -1,0 +1,17 @@
+[package]
+name = "pnb-protocol"
+version = "0.0.0"
+edition = "2024"
+
+# 0.0.0 spike: pinned to the upstream pre-release whose RustCrypto generation
+# (argon2 0.6 / digest 0.11 / hkdf 0.13) matches the rest of this workspace.
+# Re-evaluate the OPAQUE crate/version before production.
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+getrandom = "0.4.3"
+hkdf = "0.13"
+opaque-ke = { version = "=5.0.0-pre.0", default-features = false, features = ["ristretto255", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11"
+zeroize = { version = "1.9.0", features = ["serde"] }

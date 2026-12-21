@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, client-server]
   pull_request:
   workflow_dispatch:
 
@@ -18,8 +18,9 @@ jobs:
       # build.rs 在 Windows 目标下要调 x86_64-w64-mingw32-windres 编资源,
       # 与本地 WSL 构建链的前置依赖一致(Windows runner 默认没有该工具)。
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
-      - run: cargo test --locked
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p password-notebook --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - run: cargo check --locked -p pnb-protocol -p pnb-server -p pnb-client-core --target x86_64-pc-windows-gnu
       # 真实链接一次:check/clippy 看不到链接器层面的问题。
-      - run: cargo build --locked --release --target x86_64-pc-windows-gnu
+      - run: cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook

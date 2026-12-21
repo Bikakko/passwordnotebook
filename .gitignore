@@ -4,6 +4,9 @@
 # 构建脚本产出的临时文件
 *.pdb
 
+# 服务端本地日志
+logs/
+
 # 本地工具与配置
 .commandcode/
 .qoder/

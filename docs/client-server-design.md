@@ -1,0 +1,1051 @@
+# PasswordNotebook 客户端 + 远程服务端技术方案
+
+> 文档状态：技术设计基线（只记录技术规则、约束与设计决策，不记录开发进度）  
+> 文档位置：`docs/client-server-design.md`（在线版开发唯一设计基线；协议、接口、表结构、目录、依赖、CI、日志或阶段范围有调整时必须同步更新本文档）  
+> 文档日期：2026-12-21  
+> 现有版本基线：PasswordNotebook 0.4.0，提交 `02a07c7`  
+> 目标形态：服务端权威数据、多地登录、实时同步、客户端端到端加密  
+> 当前修订：保留多端同时在线，采用 OPAQUE 单密码登录并解锁  
+
+---
+
+## 1. 执行摘要
+
+建议将 PasswordNotebook 改造为**在线优先、端到端加密（E2EE）的多客户端密码本服务**：
+
+- 服务端是数据的权威来源，但只保存密钥槽、密文记录、版本号和必要的账号元数据。
+- 保险库主密码、KEK、DEK 和条目明文均不发送给服务端。
+- 每条记录独立加密，服务端不再保存整份 `.pkk` 快照。
+- 使用经过审查的 OPAQUE 实现：同一个主密码同时完成账号认证和本地 DEK 解锁，服务端不接收密码明文，也不保存传统密码哈希。
+- 所有写操作通过 HTTPS + 数据库事务 + CAS 版本检查完成。
+- WebSocket 只发送“保险库已变化”的版本通知，客户端通过 HTTPS 拉取增量密文；WebSocket 不是数据正确性的来源。
+- 第一期只支持在线修改，不支持离线编辑后自动合并；断网时允许保留当前内存中的只读视图。
+- 仓库采用 Cargo workspace，保留 Win32 客户端和可移植加密核心，新增 `pnb-protocol`、`pnb-server`、`pnb-client-core` 三个 crate。
+
+这一路线可以复用现有 Win32 UI、AES-256-GCM、Argon2id、条目模型、搜索排序和恢复码思想，但必须重构 `VaultService` 的整库读写与提交模型。主要工作量在**数据协议、并发语义、密钥生命周期和客户端状态机**，而不是 HTTP 接口本身。
+
+粗略估算：一名熟悉 Rust 的开发者全职完成已包含 OPAQUE 的可用 Beta 通常需要 **12–19 周**（主要不确定性在 Win32 同步 UI 的异步化改造，见 §17）；面向公网多用户的生产版本还需要额外加固、恢复演练和安全审计。业余开发应按数月安排，不宜按“小同步功能”估算。
+
+---
+
+## 2. 建设目标与非目标
+
+### 2.1 一期目标
+
+1. 服务端为唯一权威数据源，客户端启动后从服务端同步。
+2. 同一账号可在多台 Windows 设备登录并同时在线；一期保留多端实时同步，不采用“新登录挤掉旧登录”的单点在线策略。
+3. 一端新增、修改、收藏、移动分类、回收或彻底删除后，其它在线端自动刷新。
+4. 服务端数据库、数据库备份或只读快照泄露时，不直接暴露条目标题、账号、密码、API 密钥、网址、备注、分类和标签。
+5. 防止跨用户越权、跨条目密文替换、静默并发覆盖和重复请求造成重复条目。
+6. 同一个主密码完成 OPAQUE 登录与本地解锁；保留恢复码、Windows Hello/DPAPI 免密解锁的产品能力。
+7. 支持从现有 `.pkk` 库迁移，迁移前保留原文件作为加密备份。
+8. 网络或服务器故障不得向用户虚假显示“保存成功”。
+
+### 2.2 一期非目标
+
+- 离线创建/修改后自动合并。
+- 浏览器、macOS、Linux GUI 或移动端客户端。
+- 多人共享保险库、组织权限和团队协作。
+- 服务端明文搜索或排序。
+- 隐藏记录数量、访问时间、IP、流量大小等全部元数据。
+- 在恶意服务端完全控制写入和响应时，彻底防止数据删除、回滚、拒绝服务或可用性攻击。
+- 多地域容灾和高可用集群。
+- DEK 轮换与全库重加密（移至二期，一期只保留 `key_version` 扩展点）。
+
+上述能力可以在后续迭代，但不应混入首个可用版本。
+
+---
+
+## 3. 现有项目可复用与必须改造的部分
+
+| 现有模块 | 处理方式 | 原因 |
+|---|---|---|
+| `src/crypto.rs` | 直接复用并补协议测试 | AES-256-GCM、Argon2id、随机数和 Zeroizing 已独立可测试 |
+| OPAQUE / PAKE | 新增经过审查的协议库，禁止自写 | 让同一主密码完成认证并产生客户端独享的 KEK 派生材料 |
+| `src/header.rs` | 复用密钥槽/AAD 思路，重新定义在线协议结构 | 当前头部绑定整文件载荷，不能原样表达条目版本 |
+| `src/model.rs` | 复用 `Entry` 大部分字段；新增密文信封与同步 DTO；拆分 `SharedSettings`/`LocalSettings` | 条目已有稳定随机 ID 和删除时间字段；`Entry.id` 是 32 位 hex 字符串，需要与 16 字节 `record_id` 明确定义互转 |
+| `src/search.rs` | 基本不变 | 解密后在客户端内存中筛选、评分和排序 |
+| `src/vault.rs` | 核心重构 | 当前每次改动都序列化、加密并整库覆盖写盘 |
+| `src/vaultfile.rs` | 保留用于旧库导入、加密备份和紧急导出 | 不再作为在线模式的权威存储 |
+| `src/win/main_ui.rs` 等 | 保留界面主体，但写路径需改为异步命令/草稿态/`PostMessage` 回调，并新增登录、同步状态、冲突、迁移和设备管理界面 | 现有 Win32 层约 94 处同步 `vault.*` 调用（`main_ui.rs` 66 处），不能只用门面包装而不改 UI 交互 |
+| `src/paths.rs` | 缩小职责 | 在线模式下只管理日志、临时缓存、导入导出和可选本地备份 |
+| DPAPI / Windows Hello | 保留并扩展绑定版本 | 本地缓存的是 DEK/会话材料，不是明文数据库 |
+
+关键结论：**不能只把 `save()` 替换成 HTTP 上传**。当前所有修改最终汇入整份 `Document` 并调用 `commit_in_place()`，如果继续整库覆盖，多端并发仍会回到“后写覆盖先写”的问题。
+
+---
+
+## 4. 总体架构
+
+```text
+┌──────────────────────┐          ┌──────────────────────┐
+│ Windows 客户端 A      │          │ Windows 客户端 B      │
+│                      │          │                      │
+│ Win32 UI             │          │ Win32 UI             │
+│ VaultService 门面     │          │ VaultService 门面     │
+│ 内存 Document/搜索    │          │ 内存 Document/搜索    │
+│ E2EE 密钥与记录编解码 │          │ E2EE 密钥与记录编解码 │
+│ HTTPS + 同步状态机    │          │ HTTPS + 同步状态机    │
+└──────────┬───────────┘          └───────────┬──────────┘
+           │ TLS：REST + WebSocket             │
+           └────────────────┬─────────────────┘
+                            │
+                 ┌──────────▼──────────┐
+                 │ API / Sync Service  │
+                 │ Rust + Axum         │
+                 │                    │
+                 │ 账号认证/会话       │
+                 │ 授权与限流          │
+                 │ CAS 写入/事务       │
+                 │ 变更通知            │
+                 └──────────┬──────────┘
+                            │
+                 ┌──────────▼──────────┐
+                 │ PostgreSQL          │
+                 │ 密钥槽/密文记录     │
+                 │ 当前版本/变更日志   │
+                 │ 会话/幂等请求       │
+                 └──────────┬──────────┘
+                            │
+                 ┌──────────▼──────────┐
+                 │ 加密备份 + 恢复演练 │
+                 └─────────────────────┘
+```
+
+### 4.1 技术选型建议
+
+- 服务端：Rust、Tokio、Axum、SQLx、PostgreSQL。
+- 单密码认证：固定协议版本和密码套件的 OPAQUE 实现；OPRF 服务端秘密放在真正独立的秘密管理/KMS/HSM 中，不与数据库及其备份同处。
+- 客户端网络：后台 Tokio 任务 + `reqwest`/`rustls` + WebSocket 客户端。
+- API：带版本前缀的 HTTPS JSON API；二进制随机数、密文使用 Base64 编码。
+- 实时通知：WebSocket；如后续证明运维成本不合适，可替换为 SSE + 客户端写请求，协议语义不变。
+- 部署：单区域 Linux 主机或容器、Caddy/Nginx 终止 TLS、数据库仅监听私网或本机。
+- 仓库：同仓 workspace，服务端与客户端共享版本化协议 crate，但不共享任何明文业务写入捷径。
+
+不建议第一期引入微服务、Kubernetes、Kafka 或多数据库；单个事务型服务已经足够支撑个人及小规模用户。
+
+---
+
+## 5. 威胁模型与安全边界
+
+### 5.1 要防御的场景
+
+- 数据库文件、SQL 导出、只读副本或备份被泄露。
+- 网络中间人窃听或篡改。
+- 普通服务端漏洞导致越权读取其它账号数据。
+- 服务端替换、拼接或重放密文记录。
+- 两端同时编辑造成静默覆盖。
+- 请求超时后客户端重试造成重复创建。
+
+### 5.2 明确不能完全防御的场景
+
+- 已解锁客户端被恶意软件控制、读取进程内存或截屏。
+- 弱主密码仍可能遭到在线猜测；当 OPAQUE 的 OPRF 服务端秘密也泄露时，攻击者可能进一步实施离线字典攻击，PAKE 不是弱密码许可。
+- 恶意服务端或完全失陷的主机自身掌握 OPRF 秘密与数据库，可以对弱主密码实施离线字典猜测；OPAQUE 保证的是“单独拖库/诚实但好奇的服务端”下不直接暴露密码或 KEK，而不是完全不信任服务端时的弱密码防护。
+- **KEK/export key 泄露与离线字典攻击是不同事件**：前者可直接尝试解开对应 DEK，不需要逐字猜测密码；DEK 已泄露则可直接解密其保护的全部记录。
+- 恶意服务端可以删除数据、拒绝服务、隐瞒新记录或整体回滚到旧状态。
+- 服务端观察 IP、账号、设备名、记录数量、记录 ID、操作类型、密文大小、修改频率和访问模式。
+- 已被撤销设备此前复制走的明文、export key、KEK 或 DEK。
+- DPAPI `CurrentUser` 缓存同时保存 DEK 免密材料与 refresh token 时，二者受同一 Windows 账户下的任意进程威胁；更改 Windows 登录密码不保证该缓存失效，只能依赖锁定/退出清理、可选 Windows Hello 与服务端会话校验。
+- 单台主机部署时，如果数据库、OPRF 秘密和 KMS 客户端凭据都落在同一主机/root 边界内，则主机完全失陷等价于这些秘密同时失陷，不能宣称具有独立拖库防护。
+
+### 5.3 “拖库防护”的准确口径
+
+数据库泄露后，攻击者仍可能获得：
+
+- 账号名、OPAQUE 注册凭据记录和会话令牌哈希。
+- 加密后的 DEK 密钥槽、凭据/包裹世代、套件和 OPRF key ID。
+- 每条记录的当前及历史密文、随机数、版本号、操作类型和长度。
+- 记录数量、时间、变更频率、vault ID、设备名等元数据。
+
+OPAQUE 的 OPRF 服务端秘密（服务端密钥）、数据库凭据和备份密钥必须放在真正独立的秘密管理/KMS/HSM 或独立账户/主机中，**不得与业务数据库及其备份放在同一泄露边界**。在这些秘密未同时泄露、协议实现和参数正确的前提下，数据库中的 OPAQUE 记录不应等价于传统密码哈希或直接“密码 → KEK”的离线爆破材料。
+
+但 E2EE/OPAQUE 仍不能保证绝对安全：
+
+- 弱密码仍面临在线猜测，服务端秘密一并泄露时安全结论必须重新评估。
+- 已泄露的 export key、KEK、DEK、已解锁设备或有效会话不受 PAKE 保护。
+- 恢复码也必须保持高熵并受到与主密码同级的保护。
+- 服务端仍可以看到账号元数据、记录数量、操作类型、密文长度和访问模式。
+
+因此，发布说明应写“**服务端不接收保险库密码明文、不持有 DEK，单独拖库不直接泄露条目明文**”，不应写成“绝对不怕拖库”。磁盘加密、数据库 TDE 和备份加密只是第二层防护，不能替代客户端 E2EE 和真正的秘密隔离。
+
+
+---
+
+## 6. 密钥与加密协议设计
+
+### 6.1 密钥层级与 OPAQUE 单密码登录
+
+```text
+同一个主密码 ── OPAQUE 登录 ──> 服务端认证成功并签发会话
+                    │
+                    └─> 客户端 export_key ── HKDF ──> 主密码 KEK ─┐
+                                                                  ├─> Vault DEK
+恢复码 ── 独立 OPAQUE 凭据 ──> 客户端 export_key ── HKDF ──> 恢复 KEK ─┘
+                                                                  │
+                                       AES-256-GCM 加密每条记录 <──┘
+```
+
+约束：
+
+- 用户只输入一次主密码：同一次 OPAQUE 登录同时获得服务端会话和客户端 export key，随后在本地解开 DEK，不再要求第二次“保险库密码”。
+- 主密码和恢复码分别对应 `master` / `recovery` 两条独立 OPAQUE 凭据及各自的 DEK 包裹槽；恢复码也可以完成认证和解锁，避免忘记主密码后只能解数据却无法登录账号。
+- 服务端保存 OPAQUE 注册记录，不保存传统密码哈希，不接收主密码、恢复码、export key、KEK 或 DEK 明文。
+- KEK 只能从**客户端 export key**经 HKDF 派生；不能使用每次登录都会变化的会话密钥充当长期 KEK。
+- HKDF 的域分离信息至少包含协议版本、`vault_id`、槽类型、`key_version` 和 `slot_generation`。
+- 选用维护中、经过安全评审的 OPAQUE 实现并固定密码套件；禁止自行拼接 OPRF、Diffie–Hellman 和密钥槽来“实现类似 OPAQUE”。
+- OPAQUE 不替代 TLS：TLS 仍用于服务端身份认证、元数据保护、API 安全和会话传输。
+- OPAQUE 的 OPRF 服务端秘密（服务端密钥）必须与业务数据库隔离，并纳入可恢复备份、轮换和泄露应急响应。
+- 现有 Argon2id `.pkk` 解锁能力继续用于旧库迁移和加密备份；在线模式不再额外设计一条“主密码直接派生 KEK”的旁路。OPAQUE 内部 KSF 使用固定参数的 Argon2id（64 MiB / t=3 / p=4、零盐，见 §13.2），但禁止在客户端 export key 上再套 Argon2id。
+
+
+### 6.2 版本号与密钥世代必须分开
+
+| 版本号 | 何时递增 | 用途 |
+|---|---|---|
+| `key_version` | DEK 真正更换时 | 选择解密密钥，进入记录 AAD；更换时需要重加密记录 |
+| `password_generation` / `recovery_generation` | 对应主密码或恢复码密钥槽重包时 | 区分包裹世代；主密码世代同时使旧 DPAPI/Hello 缓存失效，只重包 DEK，不重加密条目 |
+| `record_version` | 单条记录每次变化时 | 单条 CAS、冲突检测、绑定密文 |
+| `vault_revision` | 保险库任意变化时，由服务端分配 | 全局增量同步游标和实时通知 |
+| `restore_epoch` | 管理员执行灾难快照恢复时更换 | 区分合法灾备回滚与旧 revision，触发客户端显式恢复流程 |
+
+每个密钥槽还保存独立的 `slot_generation`：主密码槽对应 `password_generation`，恢复码槽对应 `recovery_generation`。密钥槽 AAD 必须绑定协议/schema 版本、`vault_id`、槽类型、`credential_generation`、`key_version`、`slot_generation`、`suite_id`、`oprf_key_id`、KSF/HKDF 参数、随机盐和 nonce；协议使用 `PNBS/1` + `key-slot` 域标签并在 AAD 元数据中绑定 `slot_type`（主密码槽与恢复码槽字段整体对调必须认证失败），不单独使用旧式双域标签。密钥清单的 schema、DEK 版本和包裹世代只能按协议前进，客户端拒绝降级；密钥槽更新使用自身世代 CAS，不与条目 revision 混用。密钥槽记录必须冗余保存全部 AAD 绑定元数据（`suite_id`、`oprf_key_id`、`ksf_params`、`hkdf_params` 等），不能靠跨表拼接；`salt` 仅供 HKDF 使用，在线模式禁止在 export key 上再套一层 Argon2id（Argon2id 仅用于 OPAQUE 内部固定 KSF 以及旧 `.pkk` 导入/应急备份）。客户端必须校验服务端返回的套件、KSF 参数和 OPRF key 不低于本地基线，拒绝未知或降级值；解锁 DEK 前必须校验槽的 `vault_id`、`slot_type`、`credential_generation`、`key_version`、`slot_generation` 与本地期望完全一致（`KeySlot::open_dek_checked`），拒绝同槽旧世代回滚。
+
+当前项目的 `key_generation` 主要承担“改密后使本机缓存失效”的职责。在线协议不能把它同时当作 DEK 版本和同步游标，否则会出现“只改主密码就导致全部旧密文无法解密”或“并发客户端无法预知全局版本”的问题。
+
+### 6.3 记录密文信封
+
+```text
+EncryptedRecord {
+    schema_version: u16,
+    vault_id: 16 bytes,
+    record_id: 16 bytes,
+    record_kind: Entry | Manifest | PurgeTombstone,
+    operation: Upsert | Purge | ManifestUpdate,
+    mutation_id: 16 bytes,
+    key_version: u64,
+    record_version: u64,
+    nonce: 12 bytes,
+    ciphertext: bytes       // 明文 + 16 字节 GCM 标签
+}
+```
+
+AAD 使用长度前缀的规范二进制编码，至少绑定：
+
+```text
+"PNBS/1" + schema_version + vault_id + record_id
+       + record_kind + operation + mutation_id
+       + key_version + record_version
+```
+
+要求：
+
+- 每次加密使用新的随机 96 位 nonce。
+- AAD 禁止采用未编码长度的字符串直接拼接。
+- 解密后再次校验明文内 ID、记录类型与信封一致。
+- 跨保险库、跨条目、跨记录类型或跨版本替换必须认证失败。
+- 协议层必须共享校验记录信封：`key_version` 与 `record_version` 不得为 0，`record_kind`/`operation` 必须为合法配对，`Manifest` 必须使用固定 `MANIFEST_RECORD_ID` 且其他类型不得使用该 ID；`seal`、`validate_envelope` 与 `open` 均须执行校验，服务端不得只依赖自身重复检查。
+- `vault_revision` 不进入记录 AAD：它是服务端在提交事务时分配的全局游标，客户端加密前无法预知。
+- 服务端返回的 `vault_revision` 必须与数据库事务结果一致，不能由客户端时间戳代替。
+
+### 6.4 条目、清单与删除
+
+- `Entry`：完整条目内容加密，包括标题、账号、密码、API 密钥、网址、备注、分类、标签、收藏和时间。
+- `Manifest`：分类列表、标签列表和库级共享策略单独版本化；一期仅 `bin_retention_days` 进入共享设置，由已解锁客户端按密文内删除时间执行清理，服务端不读取删除时间。回收站自动清理只在完成一轮全量/增量同步后执行，使用服务端 HTTP `Date` 响应头校准的时间（缺失或偏差不可信时不自动清理），并静默忽略并发已 Purge 导致的 409，避免本地时钟偏快或旧设置提前永久删除其它端仍在保留期内的条目。
+- 一期为控制改造范围，分类/标签先沿用名称引用；唯一性由客户端在 Manifest CAS 下校验，服务端不尝试检查密文内的重名或引用。分类/标签的新增、重命名、删除和引用它们的 Entry 写入必须携带 `base_manifest_version`，服务端校验其等于当前 Manifest 的 `record_version`；任一分类/标签变更递增 Manifest 版本，从而使并发基于旧 Manifest 的条目写入（如新建/改到刚被删除或改名的分类）返回冲突而不是产生悬挂名称。
+- 名称重命名/删除仍需原子批量改写引用条目；一期限制单次原子批次（§9.2，最多 1,000 条/8 MiB）能覆盖的引用条目数，超过上限时拒绝操作并明确提示（不拆批、不留下部分更新）。这是个人小规模下的明确取舍；规模和并发增大后应升级为稳定随机 ID（Entry 引用 ID，Manifest 保存 ID→名称映射），避免重命名放大和跨表引用问题，不引入泄露等值关系的盲索引。
+- 在线写入沿用现有 ASCII 大小写不敏感判重与规范化、去首尾空白，以及分类/标签管理入口的 `reject_tag_separators` 规则（`;`、`|`、换行不得进入新标签名）；迁移须把 `document.categories/tags` 与条目独有名称合并规范化进 Manifest，旧库已有含分隔符标签按现有兼容策略保留。
+- 其它现有 Settings 字段均按 §11.4 保存在设备本地，不进入共享 Manifest。
+- 回收与恢复：都作为普通 `Entry/Upsert`，删除时间只在密文内，operation 不向服务端暴露 Trash/Restore 语义；客户端在 AEAD 通过后校验 `deleted` 与编辑意图一致。
+- 彻底删除：用下一 `record_version` 写入固定最小明文结构的加密 `PurgeTombstone`（仅含 schema 版本/类型等元字段，绝不含旧条目的标题、账号、密码、备注等任何内容），并写入永久 `record_tombstones` 防复活标记，其它客户端验证后移除本地内存条目；客户端在内存中维护墓碑集合（record_id + 最后版本），断线重连或增量期间拒收任何更低版本的重放。
+- `trash`、`restore`、`purge` 必须沿同一 `record_id` 的版本线递增，禁止低版本更新或旧客户端重新 `create` 来复活已删除条目。一期永久保留防复活标记。
+- 历史清理受 `min_retained_revision` 和 §10.3 的基线不变量约束，过期游标必须要求全量同步，不能静默留下幽灵条目。
+- 数据库备份、副本和日志中的旧密文不会因墓碑立即物理消失；删除承诺必须结合备份保留周期描述，不能宣称立即完成所有介质上的物理擦除。
+
+### 6.5 主密码、恢复码与二期 DEK 轮换
+
+**修改主密码：**
+
+1. 使用旧主密码通过 `/v1/auth/reauth/start|finish` 重新完成 OPAQUE 认证，服务端签发短有效期、限定用途和 `vault_id` 的维护会话（不能仅凭 access/refresh token 获得）。
+2. 为新主密码执行暂存态 OPAQUE 注册，客户端得到新 export key，派生新 KEK 并重新包裹同一个 DEK。
+3. `rotate/start` 返回 `rotation_id`；客户端在一次 `rotate/finish` 中携带 `rotation_id`、新 OPAQUE registration、新 `wrapped_dek` 和期望的 `credential_generation`、`slot_generation`、`key_version`；激活响应丢失时通过 `GET /v1/auth/opaque/credentials/{slot_type}/rotate/{rotation_id}` 查询结果并幂等返回第一次响应。
+4. 服务端在同一数据库事务中校验维护会话和所有世代，原子激活新 OPAQUE 主凭据及新主密码密钥槽；`password_generation + 1`，`key_version` 不变。中间失败时旧凭据和旧槽保持不变。
+5. 撤销旧认证会话并按策略为当前设备建立新会话，本机 DPAPI/Hello 缓存按新世代重建；条目密文不变。
+
+**重新生成恢复码：**走同一维护事务，同时重新注册 `recovery` OPAQUE 凭据并替换恢复码密钥槽，旧恢复凭据被撤销，DEK 和条目不变。恢复码生成、注册上传和密钥槽激活属于同一个可恢复轮换流程；**新恢复码只在服务端确认原子激活成功后展示**，若激活响应丢失则按操作 ID 查询结果后展示客户端安全暂存的同一新码；本地暂存丢失时，用户仍可用主密码登录后重新生成。
+
+**改密码或改恢复码不等于密码学撤销：**如果攻击者已经取得旧 export key、KEK 或 DEK，重包密钥槽无法追回秘密；只要记录仍使用同一个 DEK，已泄露 DEK 就能继续解密。怀疑这些材料已经泄露时必须执行真正的 rekey；但一期不提供 DEK 轮换，用户应立即导出独立 `.pkk` 应急备份，新建账号/vault/随机 DEK 并通过迁移/导入重建数据，随后停用旧 vault。改密码或重生成恢复码不能替代该操作，此限制必须在界面和发布说明中明确，直到二期 DEK 轮换上线。
+
+**恢复访问：**用户使用恢复码通过 `recovery` OPAQUE 凭据完成登录并在本地解开 DEK，随后强制设置新主密码，原子替换主 OPAQUE 凭据和主密钥槽。主密码与恢复码都丢失时，服务端无法恢复明文。恢复码既是解锁秘密也是认证秘密，必须只展示一次并要求用户确认已安全保存。
+
+**DEK 轮换移到二期：**一期只保留 `key_version` 扩展点，不提供 DEK 轮换 API、UI 或上线承诺。二期实施前必须另行定稿维护 lease、分块暂存、CAS 原子启用、崩溃续传、旧版本拒绝写入、其他设备重新 OPAQUE 认证及 DPAPI 缓存失效流程。历史备份和被撤销设备已经复制的数据不可能通过轮换擦除。
+
+### 6.6 OPRF 秘密生命周期
+
+**密钥标识与存放：**
+
+- `opaque_key_metadata` 只保存 `oprf_key_id`、套件、状态和起止时间，实际秘密保存在外部 KMS/HSM。
+- 每条 OPAQUE 凭据显式记录 `suite_id`、`oprf_key_id`、KSF 参数和 `credential_generation`，登录不得隐式使用“当前最新秘密”解释旧凭据。
+- 同机环境变量、同机配置文件或与数据库相同备份中的秘密不构成独立泄露边界；单机部署必须明确降级该安全承诺。
+
+**正常轮换：**
+
+1. 在 KMS 创建新 `oprf_key_id`，新注册凭据默认使用新键，旧键保持可用。
+2. 使用旧键的客户端先正常 OPAQUE 登录并取得原 export key、解开 DEK。
+3. 客户端在线使用新键重新注册同一凭据（需要用户输入主密码；若该凭据是恢复码槽则需要恢复码），得到新 export key，派生新 KEK 并重包同一 DEK。
+4. 通过 §6.5 的单一维护事务原子激活新凭据和新包裹槽，旧凭据随后撤销；`key_version` 不变。
+5. 所有存量凭据迁移完成前保留旧秘密，完成后才能 retire。后台轮换与并发改密必须经过同一代际 CAS。
+
+**秘密丢失：**
+
+- 首选要求 OPRF 秘密本身可恢复（独立 KMS/HSM 的加密备份与 break-glass 流程，并定期演练）；正常运行中不应把秘密做成一次性、不可恢复的单点。
+- 若旧 OPRF 秘密确实不可恢复，存量凭据无法完成旧 OPAQUE 登录，**不能依赖重新做旧 OPRF 认证来换取维护会话**。紧急重注册必须同时满足：(a) 事故前已建立、未撤销且未过期的设备/维护会话（以 `created_at < lost_at` 判定，`last_refreshed_at` 仅用于审计，不因事故后普通 refresh 自动取消资格）；(b) 仍可信、已解锁并持有 DEK 的设备；(c) 由运维/管理员通过服务端本地管理 CLI 或控制台人工核发的一次性短时恢复票据（写入 `oprf_recovery_tickets`，绑定 account/vault/session、仅存哈希、单次消费、全程审计，不通过公网批量发放）。满足后调用 `POST /v1/auth/oprf-recovery/start|finish`：用户输入主密码（以及必要的恢复码或由客户端新生成恢复码），客户端分别用新 OPRF key 重新注册 `master`/`recovery` 两套凭据并以新 KEK 重包同一 DEK，服务端原子替换两套凭据/密钥槽并撤销其他会话；新恢复码仍在激活成功后展示。该流程无法验证旧密码，恢复票据是防被窃事故前会话单独劫持/锁死账号的必需因子；无法取得票据时只能走独立 `.pkk` 应急备份或新建 vault。
+- 没有上述事故前有效会话与可信设备时，不能只凭本地 DPAPI 缓存绕过服务端认证；应使用独立、离线的 `.pkk` 应急备份恢复，或新建账号/vault 重新导入。既没有可信在线密钥持有者又没有独立备份时，数据无法恢复。
+- 计划内的正常轮换需要用户输入主密码（仅 Hello/DPAPI 解锁的设备必须提示输入主密码）完成 OPAQUE 重新注册；轮换和丢失都必须做恢复演练，不能只检查 KMS 中存在一个密钥名称。
+
+**实现定稿要求：**选定维护中且经过安全评审的 OPAQUE 实现、版本、密码套件和 KSF 参数；通过标准测试向量，并测试同一凭据注册后多次登录的 export key 稳定性、错误密码、并发轮换和旧 key ID 兼容性。
+
+
+---
+
+## 7. 账号、会话与多设备登录
+
+### 7.1 OPAQUE 注册、认证与初始设置
+
+- 注册和登录采用版本化 OPAQUE 消息流程；服务端只保存注册记录，不设置另一份账号密码哈希。
+- **初始 setup 流程（统一两种模式）：**公开 `register/start` 创建 `setup_operations` 记录，返回 `setup_id` 和一次性 setup token（绑定 `setup_id`、短 TTL、服务端只存哈希；同一 setup 后续的 `register/start`（注册 recovery）、`register/finish`、`GET`、`finish`、`abort` 都需携带它；`finish`/`abort` 首次成功即消费写权限，过期前仍可用同一 token 查询幂等结果）。客户端在同一 setup operation 下分别以 `setup_id + slot_type` 完成 `master` 和 `recovery` 两套 OPAQUE 注册，`register/finish` 只把 staged 凭据写入 `staged_credentials`，不产生可登录 active 凭据；客户端本地生成新的 `vault_id` 与随机 DEK，分别用两套 export key 派生 KEK 包裹 DEK；`empty` 模式还需构造初始加密 Manifest。
+- `setup/finish`（由 setup token 授权，而非既有账号的维护会话）在单一事务中校验 setup operation 未过期、两套 staged 凭据、两条密钥槽和 DEK 世代（`empty` 模式连同初始加密 Manifest），创建账号、vault、两条 active 凭据/密钥槽，并按 `mode` 决定 vault 状态：`empty` 模式同时将初始 Manifest 作为版本 1 写入 `record_revisions`/当前物化状态并分配初始 revision，将 vault 置为 `active`；`migration` 模式将 vault 置为 `provisioning`（不写入业务记录/Manifest，不向普通客户端暴露可用空库），等待 §14 的迁移激活。`migration` 模式成功时可同时签发仅用于该 vault 迁移的短时维护会话，避免注册后立刻再次要求输入密码。失败可凭 setup ID/token 幂等查询、续传或放弃。
+- 用户名规则：公开 `register/start` 不暴露用户名是否已存在；`accounts.username_normalized` 的 `UNIQUE` 约束只在 `setup/finish` 事务中最终检查并占用，不提前占用用户名；匿名 `register/start|finish` 与 `setup/finish` 按 IP/子网限流，过期 `setup_operations` 定时清理，降低批量抢注和枚举风险。
+- 新恢复码在客户端生成并安全暂存（DPAPI 等）：`empty` 模式在 `setup/finish` 成功响应确认后展示；`migration` 模式保持暂存，直到 `migration/activate` 成功确认后展示。若响应丢失，按 setup/migration operation 查询结果；本地暂存丢失时，用户仍可用主密码登录后重新生成恢复码。
+- 主密码与恢复码使用不同凭据 ID 和独立世代。每个 `(account_id, slot_type)` 至多一条 active 凭据，staged 凭据不能登录。setup 阶段依靠一次性 setup token 授权；账号创建后，改密、换恢复码、迁移、OPRF 轮换等维护操作使用重新 OPAQUE 认证签发的维护会话。
+- 登录 start 对存在与不存在的账号返回一致的外部错误和资源形态；不存在账号使用确定性伪凭据完成等价流程，日志不得通过不同错误文案帮助枚举用户。
+- 全部认证流量强制 TLS；OPAQUE 消息、注册记录、密码、恢复码、export key、OPRF 秘密和令牌原文不得进入日志。
+- 登录和 refresh 分别限流，登录失败与账号是否存在使用统一错误码。
+
+### 7.2 新设备进入流程
+
+1. 用户输入账号和同一个主密码，通过 OPAQUE 完成登录，服务端签发会话，客户端获得 export key。
+2. 下载保险库协议参数、主密码凭据世代和加密密钥槽。
+3. 客户端校验凭据/密钥槽世代一致，用 export key 派生 KEK 并解开 DEK，无需第二次密码输入。
+4. 从一致性历史快照全量同步并在本地认证、解密。
+5. 建立内存 `Document` 和同步游标，再建立 WebSocket。
+6. 任一世代不匹配、AEAD 失败、维护状态不允许读取或旧异步结果到达都必须终止解锁。
+
+### 7.3 Access/Refresh Token、设备与 WebSocket 票据
+
+- Access Token 使用高熵随机不透明 Bearer 值（服务端只存 SHA-256 哈希及短有效期，不使用 JWT 签名载荷）；服务端按 token 哈希查出 session 并**每个请求都检查会话状态及 `sessions.session_epoch == accounts.session_epoch`**（会话创建时写入账号级阈值）。`accounts.session_epoch` 是账号级失效阈值，改密、恢复重设、全局退出等只需 O(1) 递增即可使全部旧 access token 失效；单设备撤销则直接标记该 session 的 `revoked_at`。
+- Refresh Token 使用高熵随机值，服务端只存哈希，并按 `family_id` 旋转；相同旧令牌的短暂并发重试可使用数秒宽限，宽限外重放视为令牌泄露并撤销整个会话族。`sessions` 同时保存前一个令牌哈希、宽限截止时间与 `last_refreshed_at`（每次 refresh 成功时更新，用于审计，不因事故后 refresh 取消 OPRF 恢复资格）。
+- `sessions` 保存 `device_id`、`family_id`、`access_token_hash`、`access_token_expires_at`、`refresh_token_hash`、`previous_refresh_token_hash`、`refresh_grace_until`、`reauth_at`、`last_refreshed_at`、`session_epoch`、撤销原因和过期时间。维护操作另要求近期 `reauth_at` 或独立维护会话。
+- 维护会话由 `/v1/auth/reauth/start|finish` 通过主密码或恢复码重新完成 OPAQUE 认证后签发，绑定账号、`vault_id`、用途和短有效期；不能仅凭 access/refresh token 获得。
+- 普通 `token_expired` 先刷新一次；明确 `session_revoked`、`credential_generation_changed` 或刷新失败时清空 DEK、断开 WebSocket 并锁定，不能继续展示“已解锁”的旧状态；错误响应使用稳定机器码区分这三类，客户端不依赖文案分支。
+- WebSocket 一次性短寿命票据放在握手 `Authorization: Bearer` 请求头（原生客户端）或经脱敏的子协议中，**不得放在 URL query**。票据一次性、绑定会话/vault/IP 可选策略并防重放。
+
+### 7.4 锁定、断线与撤销
+
+- 手动锁定、空闲锁定、锁屏、退出登录和明确会话撤销时，清除内存中的 DEK、明文 `Document`、敏感控件和待处理解密任务；沿用现有 `dpapi::invalidate_on_lock()` 的 fail-closed 语义：未要求 Windows Hello 时锁定即删除 DPAPI 缓存，要求 Hello 时仅标记锁定并保留缓存。退出登录或移除设备时无条件删除 DPAPI 中的 DEK/refresh token。在线解锁仍必须验证服务端会话，DPAPI 只负责本地材料。
+- **一期锁定或进程重启后的解锁一律执行全量同步**，因为本地没有持久明文/密文缓存；只有未锁定的短暂断线重连才能按旧游标增量补偿。
+- DPAPI/Hello 只解开本地 DEK 材料，不代替服务端会话。解锁时必须在线刷新/验证会话；会话失效时要求重新 OPAQUE 登录，不能仅凭 Hello 继续访问远端数据。
+- 锁定时停止实时消息和后台写入；旧任务携带的会话代次在新解锁、换账号或维护操作后一律失效。
+- 收到 `session_revoked` 或 `credential_generation_changed` 需要清空并锁定前，若存在未保存编辑草稿，必须提示用户原因并提供复制草稿/查看入口，不能静默丢弃；用户确认后再执行清空。
+
+
+---
+
+## 8. 服务端数据模型
+
+一期限定“一个账号一个保险库”，但所有表保留 `vault_id` 作为隔离边界。
+
+### 8.1 主要表
+
+```text
+accounts
+- id / username_normalized / session_epoch / created_at
+
+auth_credentials
+- id / account_id / slot_type             // master / recovery
+- opaque_registration / credential_generation
+- suite_id / oprf_key_id / ksf_params
+- status                                // staged / active / revoked
+- created_at / updated_at
+
+opaque_key_metadata                       // 不含任何秘密材料
+- oprf_key_id / suite_id / status / created_at / retired_at / lost_at   // status: active / retiring / retired / lost
+
+sessions
+- id / account_id / device_id / device_name / family_id
+- access_token_hash / access_token_expires_at
+- refresh_token_hash / previous_refresh_token_hash / refresh_grace_until
+- session_epoch / reauth_at / last_refreshed_at
+- expires_at / revoked_at / revoked_reason / created_at
+
+maintenance_sessions
+- id / account_id / vault_id / purpose / credential_id
+- reauthenticated_at / expires_at / consumed_at
+
+vaults
+- id / account_id / state                 // provisioning / migrating / active / restoring
+- current_revision / min_retained_revision / restore_epoch
+- key_version / password_generation / recovery_generation / created_at
+
+key_slots
+- vault_id / slot_type / credential_id / credential_generation
+- key_version / slot_generation
+- suite_id / oprf_key_id / ksf_params / hkdf_params
+- salt / nonce / wrapped_dek / schema_version   // salt 仅供 HKDF；在线模式无 Argon2id
+
+records                                  // 当前物化状态，仅用于查询优化
+- vault_id / record_id / record_kind / operation / mutation_id
+- key_version / record_version / change_revision
+- nonce / ciphertext / server_created_at / server_updated_at
+
+record_revisions                         // 追加式不可变历史，同步的事实来源
+- vault_id / record_id / record_kind / operation / mutation_id
+- key_version / record_version / change_revision
+- nonce / ciphertext / server_created_at
+
+record_tombstones                        // 永久防复活标记，一期不 GC
+- vault_id / record_id / last_record_version / purged_revision / created_at
+
+outbox
+- vault_id / revision / published_at / created_at
+
+idempotency_keys
+- account_id / vault_id / key / request_hash / response_body
+- created_at / expires_at
+
+setup_operations
+- id / username_normalized / mode          // empty / migration
+- setup_token_hash / state                 // provisioning / completed / aborted
+- vault_id / created_at / expires_at / consumed_at
+
+staged_credentials
+- setup_operation_id / slot_type
+- opaque_registration / credential_generation
+- suite_id / oprf_key_id / ksf_params
+- created_at / updated_at
+
+credential_rotations
+- id / account_id / vault_id / slot_type
+- state                                  // staged / active / aborted
+- expected_credential_generation / expected_slot_generation / expected_key_version
+- staged_registration / staged_wrapped_dek / result
+- created_at / updated_at / consumed_at
+
+oprf_recovery_tickets
+- id / account_id / vault_id / session_id
+- token_hash / created_by / expires_at / consumed_at / created_at
+
+maintenance_operations
+- id / account_id / vault_id / kind       // migration / import；credential_rotation 用独立表；dek_rotation 仅二期保留
+- state                                 // staged / uploading / activating / completed / aborted
+- owner_session_id / lease_expires_at / expected_revision
+- staged_payload / created_at / updated_at
+
+staged_records
+- operation_id / vault_id / sequence / chunk_hash / record_envelope / created_at
+```
+
+### 8.2 约束与不变量
+
+- `accounts` 对 `username_normalized` 设唯一约束，只在 `setup/finish` 事务中检查并占用；`setup_operations` 不提前锁定用户名，过期清理。
+- `UNIQUE(account_id, slot_type, credential_generation)`；每个 `(account_id, slot_type)` 至多一条 active 凭据。
+- `key_slots` 使用 `UNIQUE(vault_id, slot_type)`，并通过 `credential_id`/`credential_generation` 绑定 active 凭据。
+- `UNIQUE(vault_id, record_id)`；`UNIQUE(vault_id, record_id, record_version)`。
+- `record_revisions` 另有 `UNIQUE(vault_id, change_revision, record_id)`；历史行只允许插入，不允许 UPDATE/DELETE（经授权的 GC 任务除外）。
+- 一个逻辑写入或原子批次只分配一个 `vault_revision`，同批记录共享该 revision；outbox 每库每 revision 一条。**每个 revision 的记录数与字节数受批次硬上限约束**；迁移/导入激活超过上限时必须拆分为同一事务内的多个有界 revision（每库 revision 顺序递增）。
+- `idempotency_keys` 使用 `UNIQUE(account_id, vault_id, key)`；一期至少保留 30 天，过期清理只释放快速重试记录，客户端晚于该期限必须先查询权威状态。
+- `staged_records` 使用 `UNIQUE(operation_id, sequence)`，保存 `chunk_hash` 以支持幂等重传/接管核对，且 operation 必须处于有效维护 lease 内。
+- `setup_operations` 通过 `setup_token_hash` 授权并短 TTL/一次性写消费；`staged_credentials` 使用 `UNIQUE(setup_operation_id, slot_type)`；`credential_rotations` 每个 `(vault_id, slot_type)` 同时至多一个 staged；`oprf_recovery_tickets` 一次性消费且必须绑定 account/vault/session。
+- Manifest 使用保留的固定单例 `MANIFEST_RECORD_ID = [0u8; 16]`（16 字节全零），普通 Entry 不得使用该 ID；只能由 setup/finish 初始创建或 `ManifestUpdate` 修改，其他 `record_id` 不得声明为 Manifest。
+- 所有查询先验证账号、会话、vault 归属和状态，再按记录 ID 查询；外键包含 `vault_id` 或等效复合约束。
+- 硬上限具体值建议：单条明文 ≤ 192 KiB（密文 ≤ 256 KiB）；普通批次 ≤ 1,000 条且序列化请求体 ≤ 8 MiB；单个 revision ≤ 1,000 条且正文 ≤ 8 MiB；单页响应硬上限 ≥ 最大 revision（如 16 MiB，软目标 500 条/8 MiB）；迁移分块 ≤ 8 MiB；暂存总量和用户配额按部署配置。服务端不得把单页硬上限配置得小于单 revision 上限。
+
+### 8.3 服务端状态迁移
+
+| 当前状态 | 允许操作 | 结果 |
+|---|---|---|
+| 无记录且无墓碑 | `base_version=0` + `Entry/Upsert` | 创建版本 1 |
+| 当前 Entry | `base_version=当前版本` + `Entry/Upsert` | 普通修改、回收或恢复，版本 +1 |
+| 当前 Entry | `base_version=当前版本` + `Purge` | 写入 PurgeTombstone 和永久防复活标记 |
+| PurgeTombstone 或存在永久墓碑 | 任何 Entry 写入，包括 `base_version=0` 或再次 `Purge` | 拒绝，禁止复活/重写终态 |
+| 无 Manifest（setup/finish(empty) 或迁移激活专用） | 仅 setup/finish(empty) 或 migration/activate 内置初始 Manifest | 创建版本 1；普通客户端不可新建 |
+| 当前 Manifest | 固定 ID + `ManifestUpdate` + 正确 base version | 清单版本 +1 |
+| 非 active vault | 普通读取/写入 | `409 vault_not_active` 或 `423 maintenance_in_progress`，附 `Retry-After`；仅对应 setup/migration/restore 维护接口可用 |
+
+服务端必须统一校验：路由与信封的 `vault_id`/`record_id` 一致、`record_version == base_version + 1`、`key_version == vaults.key_version`、记录类型/操作/枚举/nonce/密文长度合法、Manifest 单例正确、墓碑不可复活。`setup/finish` 只接受绑定 setup operation 的 staged 凭据、请求携带并经校验的两条密钥槽/初始 Manifest 和一次性 setup token；`migration/activate` 只接受对应 migration operation 的暂存分块与维护会话，二者不能绕过普通记录状态机直接写入任意条目。所有 Entry 单条/批次写入还必须携带 `base_manifest_version`；服务端校验其等于当前 Manifest 的 `record_version`（批次包含 `ManifestUpdate` 时该字段同时等于其 `base_version`），不匹配返回 `409 manifest_conflict`，防止并发分类/标签变更产生悬挂名称。
+
+`operation` 在一期只使用 `Upsert`、`Purge`、`ManifestUpdate`。回收与恢复都是 `Entry/Upsert`，服务端不根据 operation 推断回收站状态；客户端在 AEAD 通过后校验密文内 `deleted` 与本次编辑意图一致。`PurgeTombstone` 是不可逆终态。
+
+
+---
+
+## 9. 写入、冲突与幂等协议
+
+### 9.1 单条写入
+
+```http
+PUT /v1/vault/{vault_id}/records/{record_id}
+Authorization: Bearer <access-token>
+Idempotency-Key: <mutation-id>
+Content-Type: application/json
+
+{
+  "base_manifest_version": 3,
+  "base_version": 7,
+  "record": {
+    "schema_version": 1,
+    "record_kind": "Entry",
+    "operation": "Upsert",
+    "mutation_id": "...",
+    "key_version": 1,
+    "record_version": 8,
+    "nonce": "...",
+    "ciphertext": "..."
+  }
+}
+```
+
+新记录使用 `base_version = 0`、`record_version = 1`。所有单条写入都携带 `base_manifest_version`（当前 Manifest 的 `record_version`），由服务端 CAS 校验。`mutation_id` 与 `Idempotency-Key` 相同；重试复用原始请求字节，不重新生成 nonce 或密文。
+
+服务端在一个事务中：
+
+1. 验证账号、会话、vault 归属/active 状态、维护状态和字段约束。
+2. 锁定 vault 行，串行化 revision 分配。
+3. 先检查幂等键；相同原始请求直接返回第一次响应，相同键不同请求哈希则拒绝。
+4. 对首次请求检查 `base_version`、永久墓碑、`key_version` 和 `base_manifest_version == Manifest.record_version`（不匹配返回 `409 manifest_conflict`）。
+5. 分配一个 `vault_revision`，同时写入当前 `records`、追加式 `record_revisions`、幂等结果和 outbox。
+6. 提交后由 outbox 派发通知；崩溃后可从未发布 outbox 补发。
+
+### 9.2 原子批次 DTO
+
+```http
+POST /v1/vault/{vault_id}/batches
+Authorization: Bearer <access-token>
+Idempotency-Key: <batch-mutation-id>
+
+{
+  "mutation_id": "batch-mutation-id",
+  "base_manifest_version": 3,
+  "changes": [
+    {
+      "record_id": "...",
+      "base_version": 7,
+      "record": { "record_version": 8, "mutation_id": "batch-mutation-id", "...": "完整加密信封" }
+    }
+  ]
+}
+```
+
+- 批次的 `Idempotency-Key` 等于顶层 `mutation_id`，批次内所有记录共享该 mutation ID，以 `record_id` 区分 AAD。
+- 批次同样携带 `base_manifest_version`；若包含 `ManifestUpdate`，其 `base_version` 必须与该字段相等，服务端在同一事务校验。
+- 请求哈希为原始请求体的 SHA-256，不包含 `Authorization` 或其他 HTTP 头；服务端必须在 JSON 解析前对原始字节计算，重试使用完全相同的字节。`Idempotency-Key` 由 16 字节 mutation_id 编码（固定 32 位小写 hex 或 22 位 base64url，ASCII 长度 ≤ 64，拒绝其它字符）。
+- 一期普通批次硬上限：1,000 条、序列化请求体 ≤ 8 MiB、单条密文 ≤ 256 KiB（明文 ≤ 192 KiB）；服务端配置必须同时给出记录数、字节数和单条密文上限，单个 revision 不得超过该上限。更大的导入/迁移使用 §14 的暂存操作并拆分为多个有界 revision，不能靠绕过上限拼出半批提交。
+- 幂等记录只保存进入业务事务并产生终态结果的请求（2xx 以及 409/终态业务冲突）；JSON/鉴权/参数校验失败和未进入事务的 5xx 不写入。409 后客户端若形成新逻辑操作（重新编辑/保留副本）必须生成新的 mutation_id/Idempotency-Key；只有重试同一原始请求才复用原键与原字节。
+- 所有 `base_version` 与 `base_manifest_version` 在同一事务检查，任一冲突整批不提交；一个批次只分配一个 revision。
+- 成功响应包含 `mutation_id`、`vault_revision` 和每项 `{record_id, record_version}`；409 包含冲突记录 ID、当前版本和当前 revision。
+- `GET /v1/vault/{vault_id}/records/{record_id}` 返回当前加密信封，供冲突后重新编辑；客户端也可选择完整增量同步。
+
+### 9.3 冲突规则
+
+- 不同条目并发修改可以都成功；同一条目只有一个基于旧版本的写入成功。
+- 默认不静默覆盖、不按客户端时间做 LWW；提供“重新编辑最新版本”“保留为副本”“放弃本次修改”。
+- 分类/标签变更与引用它们的条目写入通过 `base_manifest_version` 串行化；不匹配返回 `manifest_conflict`。分类重命名、批量收藏和批量移动使用原子批次；冲突后先重新读取再决定。
+- 回收/恢复/彻底删除沿用同一版本线；任何旧版本编辑都不能覆盖较新的 purge。
+
+### 9.4 幂等与重试边界
+
+- 幂等键至少保留 30 天，原始响应一起保存；相同键不同原始请求哈希必须报错。只对已进入事务的 2xx/终态 4xx（含 409）做幂等缓存；校验错误/鉴权失败/未进入事务的 5xx 不缓存。客户端在 409 后形成新逻辑操作时必须生成新的 mutation_id，不能复用旧键。
+- 只有明确网络错误、408、429 和适当 5xx 自动重试，使用指数退避、随机抖动并尊重 `Retry-After`。
+- 解密失败、认证失败、409 和参数错误不得盲目重试。
+- 未持久化“待提交意图”时，只保证进程内及正常重试幂等，不宣称进程崩溃后的 exactly-once 自动续传；重启后先查询记录/游标再决定。
+
+
+---
+
+## 10. 全量同步、增量同步与实时通知
+
+### 10.1 基于不可变历史的一致性全量快照
+
+一期采用 **`record_revisions` 追加式完整密文历史**，不依赖跨 HTTP 请求持有数据库事务，也不使用只有当前行的伪快照。
+
+全量同步开始：
+
+1. 客户端先调用 `GET /v1/vault/{vault_id}` 取得 `state`、`current_revision`、`min_retained_revision` 和 `restore_epoch`；只有 `active` 状态可同步。
+2. 客户端以该 `current_revision` 作为 `snapshot_revision=R` 请求 `GET /records/snapshot?snapshot_revision=R&after_record_id=...&limit=500`；服务端在短事务中校验 vault 仍为 active、R 不早于 `min_retained_revision` 且 R 不超过当前 head，并返回固定的 R/`restore_epoch`/`min_retained_revision`；校验失败时返回 `snapshot_required` 让客户端重新读取。
+3. 服务端对每个 `record_id` 选择 `change_revision <= R` 的最后一条历史，按 `record_id` 做 keyset 分页；后续并发写入只会追加 `> R` 的历史，不会改变本轮结果。
+4. 每页都返回相同的 `snapshot_revision`、`restore_epoch` 和 `min_retained_revision`，客户端发现任一页不一致立即放弃整轮。
+5. 客户端验证 ID、类型、版本和 AEAD，在新的内存 `Document` 上完整构建；全部成功后原子替换旧状态，并把游标设为 R。
+
+**快照不变量：**快照中每条记录的状态恰好是其在 R 时的最后状态；`> R` 的信封不得混入，R 之后被修改的记录也不能从快照消失。
+实现上从 `records` 取候选 record_id（Purge 墓碑仍保留在当前行，不会漏；R 之后新建的记录在历史查询中因没有 `change_revision <= R` 的行被跳过），再用 `record_revisions(vault_id, record_id, change_revision DESC)` 复合索引按记录点查 <=R 的最后一行，避免每页对全历史做 `DISTINCT ON` 全表扫描；delta 使用 `(vault_id, change_revision, record_id)` 索引。
+
+### 10.2 精确增量游标
+
+```json
+{
+  "restore_epoch": "...",
+  "records": [],
+  "next_cursor": 130,
+  "latest_revision": 138,
+  "has_more": true,
+  "snapshot_required": false
+}
+```
+
+规则：
+
+- 服务端从 `record_revisions` 返回 `cursor < change_revision <= head_revision` 的完整历史，按 `(change_revision, record_id)` 排序；一期不在响应中折叠多个版本。
+- 页大小是软限制，同一 revision 的全部记录必须一起返回，且**每个 revision 的记录数/字节数不超过 §8.2 的硬上限**（正常批次与迁移/导入激活都必须遵守）；`next_cursor` 永远是本页最后一个**完整返回**的 revision。`latest_revision` 只表示服务端当前头部，不表示客户端已应用到该处。
+- delta 单页至少完整返回 1 个 revision；当 `limit` 小于该 revision 的记录数时，服务端必须忽略软 limit 返回该完整 revision（仍不得超过 §8.2 单 revision 硬上限），不能返回空页 + `has_more=true` 造成客户端死循环。
+- 客户端按顺序验证并应用每个完整 revision，只有状态更新成功后才推进游标；本地状态和游标原子更新。
+- **响应不变量：应用完一页后的本地状态必须恰好对应 `next_cursor`，不得混入任何更高 revision 的记录。**
+- `cursor < min_retained_revision`、历史缺口、restore epoch 变化或密钥世代不明时停止增量并执行相应恢复/全量流程。
+- 客户端拒绝版本倒退、同版本不同密文、AAD 失败和不符合当前密钥环的记录，不得跳过错误后推进；并在内存中保留墓碑集合（record_id + 最后版本）直到锁定或下一次全量重建，拒收任何更低版本的重放。
+- 每库最高 revision、每记录最高版本及密钥/包裹世代保存在本地防篡改存储；全新设备仍无法仅凭 AEAD 识别恶意服务端整体回滚。
+
+### 10.3 历史保留与 GC
+
+- 一期个人规模默认保留全部 `record_revisions` 和全部永久 `record_tombstones`，`min_retained_revision = 0`，避免过早引入压缩复杂度。
+- 将来若启用 GC，必须先在每个记录的历史中保留一个 `<= min_retained_revision` 的基线版本，使任意允许游标的快照/增量仍能重建；永久防复活标记不得随密文历史清理。
+- GC、设备确认和保留期只能共同缩短可用历史，不能改变“响应恰好对应 next_cursor”的不变量；不满足条件时只增加存储或要求全量同步，不能删除必要基线。
+
+### 10.4 WebSocket
+
+通知只包含 `{type: "vault_changed", vault_id, latest_revision, restore_epoch}`，不含条目明文或密文；vault 状态变化（如 `migrating`/`active`/`restoring`）另发 `{type: "vault_state_changed", vault_id, state, latest_revision, restore_epoch}`，该通知可重复/丢失，客户端仍以 `GET /v1/vault/{vault_id}` 的结果为准。
+
+- 通知只是提示，客户端仍通过 HTTPS 增量拉取并验证。
+- revision 分配、当前行、追加历史、幂等结果和 outbox 在同一事务；提交后由 outbox 派发。
+- 自己的推送可能先于 HTTP 响应，按 mutation ID、记录 ID 和版本去重。
+- 先取得快照游标再连接；断线用原游标补偿，重复通知忽略，票据过期重新获取。
+- 保留 30–60 秒低速轮询兜底；网络超时、服务重启和通知重复均为正常可恢复场景。
+
+
+---
+
+## 11. 客户端改造设计
+
+### 11.1 保持 UI 门面，替换数据实现
+
+```text
+Win32 UI
+   │
+   ▼
+VaultService / RemoteVaultService 门面
+   ├── 密钥环：KEK / DEK / key_version / password_generation
+   ├── 内存 Document：列表、详情、搜索、排序
+   ├── RecordCodec：Entry <-> EncryptedRecord
+   ├── RemoteRepository：认证、读写、分页、CAS
+   └── SyncEngine：状态机、通知、重连、冲突、后台任务
+```
+
+仓库现有 Win32 层约 94 处 `vault.*` 同步调用（其中 `src/win/main_ui.rs` 66 处），全部假设同步返回 `Result<T>`；**不能在同步调用里 `block_on` 网络（会卡死 Win32 UI 线程）**。保留 `VaultService` 门面名称可以用来承载只读查询，但所有写操作必须改为“构造变更/草稿 → 后台任务提交 → 自定义 `PostMessage` 回调结果 → 成功后才更新权威内存”的异步状态机；内部也不能再把每次修改转换成整库 `save()`，每个修改 API 必须产生明确的记录级变更集。不能在同步 UI 调用点外面包一层假同步，UI 层交互、编辑草稿保护、冲突/迁移/撤销提示都必须一起改造，这是客户端主要工作量。
+
+### 11.2 后台任务与 UI 通信
+
+- 网络、TLS、WebSocket 和 Argon2id 不得阻塞 Win32 UI 线程。
+- 后台同步任务通过有界 channel 接收命令。
+- 回传 UI 只发送记录 ID、版本和状态，不在跨线程消息中无约束复制秘密。
+- UI 更新通过现有自定义 `PostMessage` 模式派发到主窗口线程。
+- 锁定、退出和对话框销毁必须取消或忽略过期的后台结果，防止旧结果重新填充已锁定界面。
+- 所有任务携带会话代次；退出登录、凭据轮换、restore epoch 变化或二期 DEK 轮换后，旧代次结果一律丢弃。
+
+### 11.3 客户端状态机
+
+```text
+SignedOut
+  -> Authenticating
+  -> Locked
+  -> Unlocking
+  -> FullSync
+  -> Ready
+  -> Reconnecting / Conflict / Locked / Error
+```
+
+建议行为：
+
+- 首次启动、锁定后解锁和进程重启后均执行全量同步；一期没有可用于解锁后增量补偿的持久 Document 缓存。
+- 只有保持解锁状态的短暂断网重连，才能沿用当前内存状态和旧游标做增量补偿。
+- 已解锁后短暂断网可保留当前内存数据的只读视图，暂停编辑，不伪装成最新状态。
+- 写入失败保留独立编辑草稿和未保存提示，由用户显式重试；不得先显示成功再后台慢慢同步。
+- 网络失败不得自动改写本地 `.pkk` 作为隐形降级，也不能同时维护本地/远程双写。
+- 普通 token 过期先刷新；明确撤销或刷新失败立即清空 DEK 并锁定。Hello/DPAPI 解锁也必须在线验证会话。
+- 自动锁定会清除内存秘密，未成功写入的修改存在丢失风险，必须在 UI 持续提示；持久离线 outbox 不属于一期。
+
+
+### 11.4 本地设置与敏感材料
+
+| 设置 | 一期位置与同步语义 |
+|---|---|
+| `bin_retention_days` | 加密 Manifest 中共享；由已解锁客户端按密文内删除时间执行，服务端不自动判期 |
+| `quick_unlock_enabled` / `require_windows_hello` | 设备本地安全策略；存入 DPAPI 保护/带认证的本地安全配置，不能只放明文 JSON |
+| `idle_lock_minutes` / `clipboard_clear_seconds` | 设备本地安全策略；同上 |
+| `logging_enabled` | 设备本地；保留注册表启动引导；在线模式 `pnb.log` 固定为 `%LOCALAPPDATA%\PasswordNotebook\pnb.log`（与 `client-settings.json` 同目录）；单机 `.pkk` 模式保持现有与库文件同目录行为 |
+| `column_widths` / `favorites_only` / 当前筛选 | 设备本地显示偏好 |
+| Access/Refresh Token、DEK 免密材料 | DPAPI 或等效系统安全存储，不写明文配置 |
+
+- 模型层拆分为 `SharedSettings { bin_retention_days }`（进入加密 Manifest）与 `LocalSettings`（其余字段本地）；同步修改 `dlg_settings.rs` 等逐字段拷贝/设置对话框和迁移映射，并补拆分回归测试。
+- 仅非安全本地偏好保存到 `%LOCALAPPDATA%\PasswordNotebook\client-settings.json`；文件损坏时回退默认值，不影响服务端保险库。本地安全策略另存 DPAPI 认证/加密的本地配置，校验失败或缺失时回退到更保守默认值（要求主密码/恢复码解锁），不能通过改写明文 JSON 关闭 Windows Hello 要求。
+- DPAPI `CurrentUser` 只防其它 Windows 账户与离线篡改，不防同一账户下的恶意进程；缓存同时保存 DEK 与 refresh token 时按同一威胁边界说明，见 §5.2。
+- 默认不在本地保存明文条目数据库或持久密文缓存；高水位和 `restore_epoch` 等同步元数据同安全配置一起防篡改保存。
+- 搜索、排序和列表展示使用解密后的内存数据。
+- 迁移时只有共享策略进入 Manifest；首台设备可显式选择带入本地显示/安全偏好，其它设备使用自己的默认值。
+- 日志、panic、错误上报不得包含主密码、恢复码、DEK、令牌、条目明文或完整密文。
+
+
+### 11.5 搜索与大数据量
+
+一期继续全量拉取并在客户端解密搜索，因此 `search.rs` 可复用，服务端也无法提供明文搜索。这与当前个人密码本规模相符，但会带来：
+
+- 新设备首次同步需要下载全部记录。
+- 解锁后内存中仍有完整明文 `Document`。
+- 达到数万至十万条时，启动流量、解密时间和内存占用需要重新设定上限。
+
+将来若需要离线能力或更大规模，再设计本地加密索引和持久缓存，不在一期预先实现。
+
+---
+
+## 12. API 边界建议
+
+一期最小接口组：
+
+```text
+GET    /v1/protocol/params                     // 公开：套件/当前 oprf_key_id/KSF 参数上限/最低客户端版本
+POST   /v1/auth/opaque/register/start          // 首次返回 setup_id 与一次性 setup token；同 setup 内按 slot_type 注册 master/recovery
+POST   /v1/auth/opaque/register/finish         // 将 staged 凭据挂到 setup operation
+GET    /v1/setup/{operation_id}                // 查询 setup 状态/幂等结果
+POST   /v1/setup/{operation_id}/finish         // 单事务激活账号+vault+双凭据+双槽；mode=empty 含初始 Manifest，mode=migration 置 provisioning
+POST   /v1/setup/{operation_id}/abort          // 放弃未完成的 provisioning setup
+POST   /v1/auth/opaque/login/start
+POST   /v1/auth/opaque/login/finish
+POST   /v1/auth/reauth/start                   // 为当前账号重新发起 OPAQUE 认证，签发短时维护会话
+POST   /v1/auth/reauth/finish
+POST   /v1/auth/opaque/credentials/{slot_type}/rotate/start   // 返回 rotation_id 与 OPAQUE RegistrationResponse
+POST   /v1/auth/opaque/credentials/{slot_type}/rotate/finish
+GET    /v1/auth/opaque/credentials/{slot_type}/rotate/{rotation_id}
+POST   /v1/auth/oprf-recovery/start             // 用新 OPRF key 发起紧急 OPAQUE 注册（需恢复票据+事故前会话）
+POST   /v1/auth/oprf-recovery/finish           // 提交新凭据+重包同一 DEK 的密钥槽并原子替换
+POST   /v1/auth/refresh
+POST   /v1/auth/logout
+GET    /v1/devices
+DELETE /v1/devices/{id}
+
+GET    /v1/vault                               // 当前账号唯一 vault 摘要（vault_id/state/current_revision/min_retained_revision/restore_epoch/key_version/password_generation）
+GET    /v1/vault/{vault_id}                    // state/current_revision/min_retained_revision/restore_epoch/key_version/password_generation
+GET    /v1/vault/{vault_id}/key-slots
+DELETE /v1/account                             // 注销/清理账号（至少支持 provisioning 账号释放用户名；需维护会话与显式确认）
+
+GET    /v1/vault/{vault_id}/records/snapshot?snapshot_revision=&after_record_id=&limit=
+GET    /v1/vault/{vault_id}/records/delta?since=&limit=
+GET    /v1/vault/{vault_id}/records/{record_id}
+PUT    /v1/vault/{vault_id}/records/{record_id}
+POST   /v1/vault/{vault_id}/batches
+
+POST   /v1/vault/{vault_id}/migration/start
+POST   /v1/vault/{vault_id}/migration/{operation_id}/heartbeat
+GET    /v1/vault/{vault_id}/migration/{operation_id}
+POST   /v1/vault/{vault_id}/migration/{operation_id}/takeover
+PUT    /v1/vault/{vault_id}/migration/{operation_id}/chunks/{sequence}
+POST   /v1/vault/{vault_id}/migration/{operation_id}/activate
+POST   /v1/vault/{vault_id}/migration/{operation_id}/abort
+
+POST   /v1/vault/{vault_id}/ws-ticket
+GET    /v1/vault/{vault_id}/ws
+```
+
+约束：
+
+- `setup/finish` 由 `register/start|finish` 发放的一次性 setup token 和 setup operation 授权，不要求既有账号的维护会话；请求体携带客户端生成的 `vault_id`、两条 `wrapped_dek`/槽元数据、`mode`，`mode=empty` 另带初始加密 Manifest（可无业务记录），`mode=migration` 只创建 provisioning vault 和已激活凭据/槽，不暴露可用空库。setup token 语义见 §7.1；公开 setup 不泄露用户名占用状态。
+- `rotate/start|finish`、OPRF 正常轮换和迁移/导入维护接口都要求通过 `/v1/auth/reauth/start|finish` 近期 OPAQUE 重认证签发的维护会话（绑定账号、vault、用途和短有效期）；轮换结果可通过 `GET .../rotate/{rotation_id}` 幂等查询。`oprf-recovery/start|finish` 仅限 OPRF 秘密丢失事故，要求事故前会话（`created_at < lost_at`）+ 可信已解锁设备持有的 DEK + 运维/管理员人工核发的一次性恢复票据（`oprf_recovery_tickets`），并经显式用户确认与审计；不能由新签发或普通 access token 单独调用。
+- `rotate/finish` 的请求体同时包含新 OPAQUE registration、新 wrapped DEK、期望凭据/密钥槽/key version；服务端在单事务激活。**不存在通用 `PUT key-slots`**，普通 Bearer 会话和被窃 access token 不能直接写密钥槽。
+- `snapshot` 必须指定固定 R 并按 record ID keyset 分页；`delta` 按完整 revision 分页，二者不共用含混的 `records?since` 语义；每个 revision 的大小受 §8.2 上限约束，迁移/导入激活按上限拆成多个 revision。
+- 迁移/导入的 `heartbeat`、状态查询和 `takeover` 都需要维护会话；`takeover` 还要通过重新 OPAQUE 认证并返回缺失序号/已接收 `chunk_hash`。`GET /v1/setup/{operation_id}` 和 `GET /v1/vault/{vault_id}/migration/{operation_id}` 提供幂等续传/激活结果查询。
+- `GET /v1/vault` 返回当前账号唯一 vault 的 `vault_id` 与摘要，用于登录/重启或 setup 响应丢失后取得 vault_id；`GET /v1/vault/{vault_id}` 返回 `state`、`current_revision`、`min_retained_revision`、`restore_epoch`、`key_version` 和 `password_generation`，供快照引导与状态检查。
+- `DELETE /v1/account` 至少支持清理 `provisioning` 账号并释放 `username_normalized`，要求维护会话与显式确认，级联清理未激活数据与会话。
+- `GET /v1/protocol/params` 只返回公开的协议/套件/当前 `oprf_key_id`/KSF 上限与最低客户端版本；客户端必须校验响应不低于本地基线，拒绝降级或未知值。
+- 认证与刷新错误响应必须用稳定机器码区分 `token_expired`、`session_revoked`、`credential_generation_changed`；前者可刷新一次，后两者清空 DEK 并锁定（见 §7.3）。
+- 保险库 API 只接受密文信封；认证 API 只接受选定 OPAQUE 套件消息，禁止密码明文、额外密码哈希或直接 KEK 旁路。
+- 所有错误使用稳定机器码 + 可展示信息；非 active vault 返回 `vault_not_active` 或 `maintenance_in_progress` 和 `Retry-After`。
+- 所有列表有固定上限；认证、授权、输入长度、Base64、历史信封和密文大小在进入数据库前校验。
+- DTO 与数据库模型分离，协议、AAD、密钥槽和记录 schema 分别版本化，未知版本明确拒绝。
+- 登录 start 的统一错误、伪凭据和日志策略不得泄露账号是否存在。
+
+
+---
+
+## 13. 仓库与工程结构
+
+### 13.1 仓库布局、分支与文档规则
+
+仓库采用 Cargo workspace，不拆分多仓库。目录布局如下：
+
+```text
+PasswordNotebook-rs/
+├── Cargo.toml                 # workspace + 现有客户端包（default-members = ["."]）
+├── Cargo.lock
+├── src/
+│   ├── crypto.rs
+│   ├── model.rs
+│   ├── search.rs
+│   ├── vault.rs               # 单机版核心；在线适配逐步拆分
+│   ├── sync/                  # 客户端同步状态机
+│   └── win/                   # 保留 Win32 UI
+├── protocol/                  # pnb-protocol：共享协议与加密信封
+│   └── src/{lib,envelope,keyslot,opaque}.rs
+├── server/                    # pnb-server：服务端核心
+│   ├── src/{lib,logging}.rs
+│   └── migrations/            # PostgreSQL 迁移
+├── client-core/               # pnb-client-core：OPAQUE 客户端 helper
+│   ├── src/lib.rs
+│   ├── tests/vertical_slice.rs
+│   └── examples/vertical_slice.rs
+├── tests/
+└── docs/
+    ├── client-server-design.md  # 本文档（在线版唯一设计基线）
+    ├── limitations.md
+    └── security.md
+```
+
+分支策略：
+
+- `main`：单机版稳定维护，继续发布 0.4.x/0.5.x。
+- `client-server`：在线版长期集成分支；在线/workspace 代码落在此分支（及短期功能分支）。
+- `cloud/<feature>`：短期功能分支，通过 PR 合入 `client-server`。
+- 通用修复优先落 `main`，再定期 `main -> client-server` 合并；合并方向保持 `main -> client-server`，除非明确决定回迁；在线版预发布标签与单机版区分。
+
+文档规则：
+
+- 本文档是在线版开发的唯一设计基线，只记录技术规则、约束与设计决策；开发进度、完成状态、测试通过数量和个人环境信息不写入本文档。
+- 开发不得脱离文档；协议/AAD/字段、API、数据表、目录、依赖/版本、构建与 CI、日志、测试口径或阶段范围有调整时，必须在同一次变更中更新本文档对应章节。
+- 不得只改代码不更新文档；未同步文档的调整视为未完成。
+
+原则：
+
+- 先让根包继续构建 `pnb.exe`，不要为“目录漂亮”一次性移动全部现有文件。
+- `protocol` 只共享密文信封、版本、分页和错误码，不把服务端数据库实体直接暴露给客户端。
+- 服务端可以复用常量或格式定义，但不得因此获得任何解密能力。
+- 本地 `.pkk` 导入导出与在线远程实现可以共存，迁移完成后再决定是否长期保留本地-only 模式。
+- Workspace 设置 `default-members = ["."]`，`build.sh` 和现有双目标 clippy 显式使用 `-p password-notebook`（需要时另加协议包），避免 Windows 交叉构建被服务端依赖拖累；默认成员只含根包，裸 `cargo test`/`clippy` 不会检查 `protocol`/`server`/`client-core`，因此 CI 必须显式执行 `cargo test --workspace`（或按包执行）并分别运行服务端 PostgreSQL 集成测试与 Windows 目标检查。
+- 根 `[profile.release]` 的 `opt-level="z"`、fat LTO、CGU1、`panic="abort"` 和 strip 是客户端体积取向，不能直接视为服务端最优。服务端必须使用独立自定义 profile，例如 `[profile.server] inherits="release"`，设置 `opt-level=3`、thin LTO、多 CGU、`panic="unwind"` 和保留必要调试信息；`panic` 等不能按包覆盖的项通过独立构建 profile 处理。
+- 服务端正式构建使用 Linux 目标的 `cargo build --profile server -p pnb-server`；客户端 Windows release、服务端测试/构建和 PostgreSQL 集成测试分别设置 CI job。
+- 服务端有独立部署团队、权限边界或发布周期后，再拆仓库。
+
+### 13.2 Workspace、协议基线与依赖约束
+
+- 根 `Cargo.toml` 使用 `members = [".", "protocol", "server", "client-core"]`、`default-members = ["."]`、`resolver = "3"`；全部 crate 使用 `edition = "2024"`。根包 `password-notebook` 继续构建 `pnb.exe`；新 crate 为 `pnb-protocol`、`pnb-server`、`pnb-client-core`。
+- 开发期设置 `[profile.dev.package.argon2] opt-level = 3`，避免 OPAQUE/Argon2id 单元测试在 debug 下过慢；客户端 `[profile.release]` 保持原体积优化配置不变。
+- 固定协议参数：`PROTOCOL_VERSION=1`、`SCHEMA_VERSION=1`、`SUITE_ID=1`、`OPRF_KEY_ID=1`；记录明文上限 192 KiB、密文上限 256 KiB；记录 AAD 域标签为 `PNBS/1`。
+- 固定 OPAQUE 套件为 `Ristretto255 + TripleDh<Ristretto255, Sha512> + PnbKsf`，协议标识符为 `pnb-client/0.0.0` / `pnb-server/0.0.0`，凭据标识符前缀为协议常量 `CREDENTIAL_IDENTIFIER_PREFIX = b"pnb-cred/0.0.0:"`（协议升级必须同步提升版本）；`PnbKsf` 使用 Argon2id V0x13，参数固定为 `m=65536 KiB`、`t=3`、`p=4`，使用 16 字节零盐。
+- 密钥槽固定参数：HKDF-SHA256 的 KEK info 使用 `PNBS/1` + `key-slot-kek` + 完整元数据；密钥槽 AAD 使用 `PNBS/1` + `key-slot` + 元数据 + salt + nonce。元数据包含 `schema_version`、`suite_id`、`oprf_key_id`、`vault_id`、`slot_type`、`credential_generation`、`key_version`、`slot_generation`、`ksf_params`、`hkdf_params`；`credential_generation`、`key_version`、`slot_generation` 均不得为 0；默认 KSF/HKDF 参数固定，客户端必须拒绝未知或篡改的参数。
+- OPAQUE 依赖固定为 `opaque-ke = "=5.0.0-pre.0"`（features：`ristretto255`、`std`；自定义 `PnbKsf` 直接使用 `argon2 0.6.0`，不启用 opaque-ke 的 `argon2` feature），以匹配 workspace 的 RustCrypto 代际（`argon2 0.6` / `digest 0.11` / `hkdf 0.13` / `sha2 0.11` / `rand 0.10` / `zeroize 1.9`）。该版本为 pre-release，生产启用前必须重新评估维护/安全审计状态、官方标准测试向量、体积与替换方案，不得直接视为生产选型批准。
+- `hkdf = "0.13"` 用于从客户端 export key 派生 KEK；`aes-gcm 0.11.1`、`argon2 0.6.0`、`getrandom 0.4.3` 继续复用现有代际。
+- CI 必须覆盖：
+  - 触发分支至少包含 `main`、`client-server`；
+  - `cargo test --locked --workspace` 与 `cargo clippy --locked --workspace --all-targets -- -D warnings`；
+  - 根包 Windows 目标检查与 release 构建：`cargo clippy --locked -p password-notebook --all-targets --target x86_64-pc-windows-gnu -- -D warnings`、`cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook`；
+  - 新 crate 的 Windows 目标检查：`cargo check --locked -p pnb-protocol -p pnb-server -p pnb-client-core --target x86_64-pc-windows-gnu`；
+  - 服务端自定义 profile 构建与 PostgreSQL 集成测试使用独立 CI job。
+
+
+---
+
+## 14. 现有 `.pkk` 数据迁移与维护状态机
+
+### 14.1 迁移流程
+
+1. 确认原 `.pkk` 可解锁并保留只读副本；原库在迁移期间不双写。一期迁移仅支持在新账号的 provisioning setup 中建立目标 vault；已有 active vault 不能原地迁移，需新建账号/vault 或走导出导入。
+2. 客户端解锁旧库，在本地生成新的服务端 `vault_id` 和随机 DEK；默认沿用旧库主密码作为在线主密码，若用户选择不同口令，客户端需分别提示输入旧库口令和在线主密码，不能静默混用。**在线恢复码新生成，不沿用旧 `.pkk` 恢复码**，并在客户端安全暂存（可用 DPAPI）。
+3. 客户端通过统一 setup 流程完成 `master`/`recovery` 两套 OPAQUE 注册，携带两条包裹槽和 `mode=migration` 调用 `setup/finish`；服务端原子创建账号/vault、激活两套凭据/密钥槽，并将 vault 置为 `provisioning`。普通客户端不能把 provisioning vault 当作正式空库读取/写入。若 setup/finish 响应丢失，用 `GET /v1/setup/{operation_id}` 查询；中断后可正常登录 provisioning 账号继续。
+4. 客户端优先使用 `setup/finish(mode=migration)` 响应随附的短时迁移维护会话调用 `migration/start`；若会话过期或客户端重启，再通过 `/v1/auth/reauth/start|finish` 重新 OPAQUE 认证取得。服务端创建 `migration_id`、owner session、expected revision 和短期 lease，目标状态置为 `migrating`。
+5. 目标库为空且为受信首次迁移时保留条目 ID：现有 32 位小写 hex `Entry.id` 与 16 字节 `record_id` 一一互转；非 32 位 hex 的遗留 ID 由迁移分配新的 16 字节随机 ID 并维护迁移映射，不截断/哈希。使用专用迁移路径，保留活跃/回收站条目、收藏、原始显示时间、未引用分类标签（合并条目独有名称）及 ASCII 大小写规范化语义；旧时间不参与冲突排序。
+6. 按 §11.4 映射共享/本地设置，把每条 Entry 和 Manifest 加密为暂存信封；Manifest 作为初始 Manifest 暂存，激活前不进入正式历史。
+7. 通过 `chunks/{sequence}` 幂等上传，服务端写入 `staged_records`（含 `chunk_hash`）并校验 operation、序号、请求哈希、配额和 lease；暂存数据不参与正式快照、增量或 WebSocket。
+8. 客户端通过 `heartbeat` 续租。执行端崩溃后，原 owner 可在 lease 内续传；lease 过期后，同账号另一设备必须重新取得维护会话，调用 `takeover` 接管同一 migration ID，服务端返回缺失序号和已接收 `chunk_hash`；`GET /v1/vault/{vault_id}/migration/{operation_id}` 可随时查询进度。
+9. 上传完成后，核对分块完整性、Manifest 和凭据/密钥槽世代；新恢复码继续保持客户端安全暂存，直至激活结果确认。失败或放弃的未激活尝试可调用 `abort` 丢弃暂存并重新开始，不影响旧库。
+10. `migration/activate` 在一个事务中复查维护会话、lease、expected revision、全部分块数量/摘要、凭据与密钥槽世代，将暂存记录按 §8.2 的有界 revision 分批写入 `record_revisions`/当前物化状态（若尚无 Manifest 则创建初始 Manifest 版本 1），将 vault 置为 `active`、写 outbox 并返回最终 head revision。
+11. 客户端从最终 head revision 的一致性快照重新解密，核对条数、回收站、分类标签和规范化语义摘要，成功后才切换远程权威。**只有激活成功后才展示新在线恢复码**；若激活成功但响应丢失，客户端用 `GET /v1/vault/{vault_id}/migration/{operation_id}` 查询结果并展示安全暂存的同一恢复码。若本地暂存码丢失，主密码仍可登录并重新生成恢复码。若激活成功但客户端核对失败（条数/摘要/AEAD 不一致），服务端 vault 已是 active，不能 abort 回滚；客户端必须保持未信任/只读并重试全量同步，持续失败则提示用户保留原 `.pkk` 重新创建 vault/迁移或联系管理员执行恢复，不得静默切换权威或展示部分数据。
+12. 原 `.pkk` 保持只读备份，旧恢复码只对旧备份有效；用户另行确认何时删除。
+
+### 14.2 维护期与故障语义
+
+- `provisioning/migrating/restoring` 状态拒绝普通读写，返回 `vault_not_active` 或 `maintenance_in_progress` 与 `Retry-After`；状态变化通过 `vault_state_changed` 通知和轮询可见。
+- 维护操作只允许一个 active owner；lease 是崩溃接管机制，不是依赖客户端时钟的冲突排序；`heartbeat`、`takeover`、状态查询均为维护会话授权的接口。
+- `abort` 只删除未激活暂存，不影响旧库或已激活状态；激活后不能通过 abort 回滚成空库；`provisioning` 账号的清理/重试需显式操作（可用 `DELETE /v1/account` 释放用户名，需维护会话与确认），不能自动变成 active 空库。
+- 其它已登录设备在激活后收到维护状态变化，锁定旧状态并执行全量同步，不能把半截暂存当成正式库。
+- 大型普通导入使用 `maintenance_operations.kind=import` 复用同一暂存/激活机制；激活写入与迁移一样必须按 §8.2 的 revision 上限拆分成多个有界 revision，不能把所有导入记录塞进单个 revision；小批量编辑使用 §9 的单事务批次。
+- 迁移、导入的暂存总量、分块数、单块大小和激活后 revision 数量都受硬上限约束，超出时提前拒绝而不是在激活阶段部分提交。
+- 二期 DEK 轮换可复用维护框架，但一期不开放其 operation 类型、接口或 UI。
+
+
+---
+
+## 15. 部署、备份与运维安全
+
+### 15.1 部署基线
+
+- 全站强制 HTTPS，数据库不直接暴露公网；服务进程使用非 root 用户并限制文件/网络权限。
+- OPRF 服务端秘密、数据库凭据和备份密钥放在真正独立的 KMS/HSM、账户或主机中。若实际部署把数据库和这些秘密放在同一台主机/root 边界，文档和 UI 必须明确“不具备独立泄露边界”，不能声称等同外部 KMS。
+- 配置请求体、密文、批次、历史快照、暂存、页面、连接数和执行时间上限；登录、刷新、同步和 WebSocket 分别限流。
+- 安全日志只记录请求 ID、账号/库 ID、版本、状态码、延迟、设备 ID 和必要操作类型；不记录 OPAQUE 消息体、注册记录、密码/恢复码/export key、令牌、WS 票据、密钥材料、密文正文或条目明文。账号是否存在不得通过日志差异泄露。
+- **服务端运行日志**：`pnb-server` 以 JSON Lines 写入独立目录（默认 `logs/`，可用环境变量 `PNB_SERVER_LOG_DIR` 覆盖）。按 **UTC 日期**每天一个文件 `server-YYYY-MM-DD.log`，暂不设单文件大小上限，跨 UTC 日自动切换并逐行 flush；默认保留 **7 天**（当天 + 前 6 天），启动及跨日时只清理文件名严格匹配 `server-YYYY-MM-DD.log`（除两个连字符外均为 ASCII 数字）且日期早于保留窗口的旧文件，不影响无关文件；Unix 上新日志文件以 `0600` 权限创建。日志事件覆盖服务启动/停止、注册/登录、vault 初始化、密钥槽读取、记录读写及错误结果（`outcome=error` + 稳定错误码）；仅写入通过校验并规范化的用户名、账号/库/记录 ID、槽/记录/操作类型、版本和结果等非敏感元数据，用户名校验失败时不得记录原始输入（仅标记 `username_valid=false`）；记录写入日志必须保留会话归属的 `vault_id`，请求携带的 `vault_id` 只能作为单独的 `request_vault_id`，成功写入时记录服务端分配的 `vault_revision`；禁止写入 OPAQUE 消息、密码、会话令牌、登录 ID、密钥槽 `wrapped_dek`、记录密文/明文。启动/跨日清理旧日志时，单个文件删除失败不得阻止清理其余过期文件：初始化时返回 IO 错误，跨日运行期将错误输出到 stderr 且不得反向中断业务操作；单次运行期写入失败同样不得反向中断业务操作。HTTP 层日志必须补充请求 ID、状态码、延迟、设备 ID 并沿用脱敏规则。
+
+### 15.2 数据库备份与合法回滚
+
+- PostgreSQL 定期基础备份，条件允许时启用 WAL/PITR；备份独立加密并放在不同故障域，定期真实恢复演练。
+- 个人小规模部署可先设 RPO 不超过 15 分钟、RTO 不超过 4 小时，再按成本调整。
+- E2EE 不防服务端删除、错误同步或勒索破坏；备份、历史版本和客户端独立导出才提供可用性。
+
+**合法灾难恢复不能直接回退 revision 后开放服务：**
+
+1. 管理员将 vault 置为 `restoring`，恢复数据库后生成新的 `restore_epoch`，再允许客户端进入恢复流程。
+2. 已见更高 revision 的客户端检测到 epoch 变化后停止同步，不自动清除高水位；先提示用户导出当前可用的本地数据/应急备份。
+3. 用户显式确认接受服务端恢复快照后，客户端清除旧高水位并执行全量同步；未确认前保持只读/锁定。
+4. 全新设备无法判断恶意整体回滚的边界仍然保留；restore epoch 只解决合法灾备与既有客户端的协议冲突。
+5. 恢复演练必须覆盖“旧备份恢复 + 新高水位客户端 + 用户确认 + 全量重建”。
+
+### 15.3 在线模式的独立 `.pkk` 应急备份
+
+- 设置/安全页提供“导出加密应急备份”，入口与明文 CSV/JSON 导出分开。
+- 导出目标由用户显式选择（保存对话框默认独立文件名，如 `pnb-backup-YYYYMMDD.pkk`），不得默认写入或覆盖现有 `.pkk`（`src/paths.rs` 的 `data.pkk` 常量只用于本地模式，不能复用为导出目标）；写盘沿用临时文件+刷盘+原子替换，并在写回后验证。
+- 导出在本地完成，**不依赖 OPAQUE 或服务器在线**：用户输入备份口令（可与主密码相同，但只在本地使用），客户端生成新的备份 `vault_id`、随机备份 DEK、Argon2id 参数/盐及备份口令槽和备份恢复码密钥槽。
+- 备份恢复码独立生成并在文件写回验证成功后展示；整个 Document 包括回收站、分类标签和收藏按现有 `.pkk` 格式（`FORMAT_VERSION=2` / `src/header.rs`）原子写入，保留条目 ID。
+- 备份口令/恢复码、备份 DEK 与在线凭据解耦；在线改密或 OPRF 轮换不会使旧备份失效，也不会更新旧备份内容，UI 应提醒定期重新导出。
+- 每次导出后执行独立解锁验证，并定期用单机版/离线恢复入口做真实恢复测试。该文件是 OPRF 秘密丢失、账号不可用或服务终止时的最后逃生通道。
+
+### 15.4 升级与兼容
+
+- 数据库迁移必须可回滚或有前向兼容窗口；客户端先识别新协议，再开放新字段写入。
+- 密钥格式、AAD、OPAQUE 套件、OPRF key ID 和记录 schema 升级分别版本化。
+- 二期 DEK 轮换、全量重加密和协议升级不得与普通实时写入并发执行；一期不宣称已具备该能力。
+
+
+---
+
+## 16. 测试与验收设计
+
+### 16.1 加密与协议测试
+
+- OPAQUE 标准测试向量、选定版本/套件/KSF 参数固定；同一凭据多次登录 export key 稳定，错误密码不能得到会话或 DEK。
+- 主密码/恢复码凭据分别对应正确密钥槽；凭据世代、包裹世代和 key version 不一致必须拒绝。
+- 改主密码后旧记录仍可解密，旧 DPAPI 缓存失效；恢复码路径能认证、解锁并重设主密码。
+- 跨库、跨记录、跨类型、跨版本交换密文/AAD 必须失败；同版本不同密文必须拒绝；密钥槽 AAD 绑定 `suite_id`/`oprf_key_id`/KSF 参数与世代，错配必须失败。
+- 客户端拒绝服务端返回低于本地基线的套件/KSF/OPRF key 参数或未知值；`PurgeTombstone` 解密结果只允许最小固定字段，夹带旧条目内容/额外字段必须拒绝。
+- 空记录、超长记录、非法 Base64、截断数据、未知枚举和未知版本有界拒绝。
+- 敏感结构、OPAQUE 消息、WS 票据和调试输出不泄露秘密；登录错误与伪凭据流程不增加用户枚举侧信道。
+
+### 16.2 服务端集成测试
+
+- 跨账号访问凭据、密钥槽、当前/历史记录、维护操作和 WebSocket 均被拒绝。
+- **并发写入下的快照分页**：记录在第 1 页后修改/删除，后续页仍精确属于 R；响应应用后恰好对应 next_cursor。
+- 增量不混入大于 next_cursor 的记录；同批 revision 不跨页，历史缺口/过旧游标/min_retained_revision 正确要求全量。
+- 同一记录 CAS 只能成功一个；不同记录并发写入 revision 不重复、不倒退；purge 后 create/update 永远拒绝。
+- 响应丢失后的原字节重试返回第一次结果；相同幂等键不同请求哈希失败；Authorization 不参与请求哈希。
+- 批量冲突整批无提交，409 后可按 record ID 重新读取当前密文。
+- 被窃取普通 access token 调密钥槽写入不存在/被拒绝；无近期 OPAQUE 重认证不能 rotate，改密与并发轮换 CAS 只有一个成功。
+- OPAQUE registration 与 wrapped DEK 在 rotate/finish 原子激活；初始 setup/finish 的 empty/migration 两种模式、双凭据注册、setup token 授权、失败幂等查询/续传/放弃，以及不会暴露正式空库均正确。
+- 恢复码只在激活成功后展示：普通改密/重生成恢复码、setup 和 migration 三条路径在激活响应丢失/本地暂存丢失时的处理正确；activate 后不能通过 abort 回滚。
+- OPRF 正常轮换保留旧 key 直至存量迁移完成，需要用户输入主密码；轮换中途失败可重试，旧 key 被提前 retire 会阻止上线。OPRF 丢失分别测试“事故前会话（`created_at < lost_at`，事故后普通 refresh 不取消资格）+ 可信解锁设备 + 人工一次性恢复票据”的紧急重注册、“缺票据被拒绝”“无有效会话时只能走独立 `.pkk` 恢复”“不可恢复时的明确失败”，并验证 `last_refreshed_at` 只作审计。
+- 迁移 lease 内续传、heartbeat、状态查询、过期重认证 takeover、缺失分块、重复分块、并发激活和激活响应丢失均正确；`chunk_hash` 不匹配被拒绝；半截迁移对普通客户端不可见。
+- 大型迁移/导入激活拆分为多个不超过 §8.2 上限的 revision，已有客户端 delta 可分页拿到完整 revision 且不超响应限制；迁移激活后核对失败分支保持未信任/只读且不可 abort。
+- refresh token 旋转宽限用前一个哈希/宽限截止时间实现，宽限外重放撤销整个会话族；`/auth/reauth` 才能取得维护会话，access token 单独不能调用 rotate/迁移激活。
+- setup token 在多次 `register/start|finish`、GET、finish/abort 间的绑定/消耗/TTL/幂等语义；双凭据注册、并发 setup/finish 的用户名唯一约束、匿名限流与过期清理；`GET /v1/vault`、`GET /v1/protocol/params`、`rotate/{rotation_id}` 结果查询和 `DELETE /v1/account` 的 provisioning 清理。
+- 分类/标签 `base_manifest_version` 冲突（并发新建/改名/删除引用）、超过 1,000 条引用的重命名拒绝且不部分提交、标签分隔符与 ASCII 大小写规范化、回收站自动清理使用服务端 Date/校准时间并忽略并发 Purge 409。
+- 幂等键对 2xx/409/校验错误/5xx 的缓存规则、不同请求哈希拒绝、`Idempotency-Key` 格式限制；delta 的 `limit` 小于单 revision 时至少返回一个完整 revision（不空转死循环）；单条 256 KiB/单批 8 MiB/单页硬上限边界。
+- access token 为不透明随机值且仅存哈希，账号级 `session_epoch` 递增 O(1) 使旧 token 失效；墓碑集合拒收低版本重放；DPAPI 锁定策略与安全设置拆分回归。
+- 通知只在提交后发生；通知丢失/乱序/自己推送先到/token 过期可恢复，WS 票据不出现在 URL 或日志。
+- 合法数据库回滚生成 restore epoch；已有高水位客户端不会永久卡死，也不会未经用户确认自动接受旧快照。
+- 服务端日志按 UTC 日切分、7 天保留窗口清理且不误删无关文件、JSON 保留字段不可被业务字段覆盖，日志中不得出现密码、OPAQUE 消息、会话令牌、密钥材料、密文正文或条目明文。
+- 一期不包含 DEK 轮换测试或上线承诺；其二期测试另行立项。
+
+### 16.3 Windows 真机验收
+
+1. A 新增/修改，B 无需手动刷新显示正确结果；并发同条编辑产生冲突而不静默覆盖。
+2. B 未锁定断网重连可增量补偿；**锁定后或进程重启后的解锁执行全量同步**。
+3. 会话撤销/改密后旧 access token 立即失效；普通过期可刷新，明确撤销会清空 DEK 并锁定。
+4. A 修改不同条目时 B 的当前编辑不被刷新打断；旧后台任务不能填回已锁定界面。
+5. 批量收藏、回收站、彻底删除、分类标签和冲突后重新读取均保持多端一致。
+6. 迁移中断续传、激活后新恢复码展示、旧 `.pkk` 备份可打开；在线导出的独立 `.pkk` 可离线解锁。
+7. DPI、窗口锁定、剪贴板清空和 Windows Hello 无回归；Hello 在会话失效时会要求重新 OPAQUE。
+
+### 16.4 一期上线门槛
+
+- 阶段 0 OPAQUE crate 依赖 spike 必须在现有依赖与 Windows 交叉目标通过，并完成官方标准测试向量、体积评估与 pre-release 维护/审计状态复核（见 §13.2）。
+- 自动化测试、PostgreSQL 集成测试和上述并发/故障测试全绿。
+- 独立安全审查覆盖 OPAQUE、OPRF 生命周期、密钥槽维护会话、授权、CAS、快照历史和日志。
+- 完成备份恢复、合法回滚、OPRF 轮换/丢失、服务端重装、迁移续传和独立 `.pkk` 恢复演练。
+- 明确展示元数据、恶意服务端回滚和弱密码在复合泄露下的剩余风险；不宣称未执行的真机/生产验证。
+
+
+---
+
+## 17. 分阶段实施与工期估算
+
+以下为一名熟悉 Rust、能够全职投入开发者的粗估，不是承诺工期：
+
+| 阶段 | 内容 | 粗略工期 |
+|---|---|---:|
+| 0. 协议定稿与依赖 Spike | 威胁模型、OPAQUE crate/依赖兼容 spike、套件与凭据流程、密钥世代、信封、CAS、错误码 | 1–2 周 |
+| 1. 核心改造 | `EncryptedRecord`、OPAQUE 集成、export key/HKDF 密钥槽、RecordCodec、篡改测试 | 2–3 周 |
+| 2. 服务端 MVP | OPAQUE/会话、PostgreSQL、不可变历史、快照/增量、setup/维护状态机、幂等 | 2–3 周 |
+| 3. 客户端远程化与异步 UI 改造 | 后台网络、写路径异步/草稿/PostMessage、VaultService 门面调整、全量/增量同步、锁定状态机 | 3–5 周 |
+| 4. 实时、冲突与迁移 UI | WebSocket、重连、冲突 UI、批量事务、迁移向导、撤销/草稿提示 | 2–3 周 |
+| 5. 加固与 Beta | 真机双端测试、备份恢复、限流、文档、安全复核 | 2–3 周以上 |
+
+合计约 **12–19 周到可用 Beta**；其中 Win32 写路径异步化、草稿态、PostMessage 回调、冲突与迁移界面约占 5–8 周（现有 `src/win/main_ui.rs` 约 138 KB、94 处同步 `vault.*` 调用是主要风险），其余为服务端/协议/OPAQUE KMS/同步与测试。如果增加以下需求，应单独追加评估：
+
+- **二期 DEK 轮换**（维护 lease、分块暂存、原子启用及其他设备重新认证）。
+- 离线编辑与自动合并。
+- Passkey/MFA。
+- 多保险库与团队共享。
+- 强抗回滚的透明日志或客户端联合签名。
+- 浏览器/移动端。
+- 公网多用户运营、计费和高可用。
+
+生产公网服务建议在 Beta 后另留 **4–8 周或更多**进行压力测试、故障演练、运维完善和外部安全审计。
+
+---
+
+## 18. 主要风险与应对
+
+| 风险 | 应对 |
+|---|---|
+| 直接把整库 `save()` 搬到 HTTP，继续静默覆盖 | 从第一期就使用记录级 CAS 和全局同步游标 |
+| 主密码改密与 DEK 版本混用 | 分离 `password_generation`、`key_version`、`record_version`、`vault_revision` |
+| 为单密码体验把密码明文交给服务端，或自写 PAKE | 使用经过评审的 OPAQUE；仅以客户端 export key 派生 KEK，禁止额外密码哈希/直接 KEK 旁路 |
+| OPAQUE 凭据与 DEK 包裹槽世代错配或非原子轮换 | 独立凭据世代、AAD 绑定、暂存注册与维护态 CAS 原子激活 |
+| 当前行无法提供历史一致快照或游标混入未来状态 | 追加式不可变 `record_revisions`，快照/增量均满足 next_cursor 精确不变量 |
+| 仅靠 WebSocket 推送造成丢更新 | 通知只是提示，HTTPS 游标同步才是权威 |
+| 超时重试生成重复条目 | 全链路幂等键和请求哈希 |
+| 彻底删除被其它端复活 | 加密墓碑、版本检查、过期游标全量重同步 |
+| 拖库与 OPAQUE 服务端秘密同时泄露后弱密码被离线爆破 | 强主密码建议、登录限流、OPRF 服务端秘密独立保管且可恢复备份，禁止额外直接密码 KEK 旁路 |
+| OPRF 轮换/丢失导致存量凭据无法解开 DEK | 秘密可恢复备份、key ID 多密钥并存、在线重注册重包、事故前有效会话 + 人工一次性恢复票据的紧急重注册（不可验证旧密码的风险受控）和独立 `.pkk` 恢复演练 |
+| 被窃会话滥用 OPRF 紧急重注册或 setup 用户名抢注/枚举 | 一次性人工恢复票据绑定 account/vault/session + 审计；匿名限流、setup 过期清理、用户名只在 setup/finish 唯一约束占用、注册与登录响应防枚举 |
+| 分类/标签大批量重命名或并发悬挂引用 | `base_manifest_version` CAS、原子批次单分类/标签引用上限、拒绝拆批、二期稳定 ID |
+| Win32 同步 UI 改造成本低估 | 阶段 0 依赖 spike、写路径异步/草稿/PostMessage 改造、独立估算与真机 UI 验收 |
+| 初始化/迁移/导入状态错乱暴露空库或部分库 | setup token 与维护会话分离、provisioning/migrating/restoring 拒绝普通读写、单一激活事务与 abort/续传测试 |
+| 大型导入/迁移激活 revision 过大破坏 delta 游标/页上限 | 每个 revision 受硬上限约束，激活按上限拆成多个有序 revision |
+| 误认为 E2EE 能防删除和整体回滚 | 备份、高水位、restore epoch 与用户确认，并公开剩余边界 |
+| 网络调用阻塞 Win32 UI | 后台同步任务、有界 channel、代次取消、主窗口消息派发 |
+| 一次同时重写 UI、存储和部署 | 保留 UI，以门面替换数据层，分阶段验收 |
+
+---
+
+## 19. 推荐的一期最终范围
+
+建议正式立项时把一期冻结为：
+
+1. 单账号单保险库，多 Windows 设备同时登录。
+2. PostgreSQL 保存密钥槽、当前密文、**追加式不可变 `record_revisions`**、永久防复活标记、版本和 outbox；一期不做历史自动 GC。
+3. 使用经过评审的 OPAQUE：同一主密码登录即解锁，主密码/恢复码使用独立凭据槽；密码、export key 和 DEK 不发送服务端。
+4. OPRF key ID、套件/KSF 参数、外部秘密隔离、多密钥轮换和丢失恢复流程进入一期验收；OPRF 秘密要求可恢复备份，紧急重注册仅限事故前有效会话 + 人工一次性恢复票据并明确残余风险。
+5. 每条记录 AES-256-GCM 独立加密；回收/恢复为 Entry Upsert，purge 为不可逆加密墓碑。
+6. 快照和增量都以不可变历史为依据，应用结果恰好对应 next_cursor；WebSocket 仅通知，HTTPS 为事实来源。
+7. 在线写入、记录级 CAS、原子批次（含 `base_manifest_version` 与分类/标签引用上限）、幂等重试规则、冲突提示/保留副本及按记录重新读取；Access Token 采用不透明随机值。
+8. 凭据与 DEK 包裹槽只能通过近期 OPAQUE 重认证后的单一维护事务变更，无通用密钥槽写接口。
+9. 初始 setup 与旧 `.pkk` 迁移统一使用 `setup_operations`/`staged_credentials`、provisioning setup、setup token/维护会话分离、provisioning/migrating/restoring 状态、lease、心跳/接管/查询、暂存分块、断点续传和原子激活；新恢复码仅激活成功后展示；一期迁移仅支持新账号 provisioning vault。
+10. 断网只读、无离线编辑队列；锁定/重启后全量同步，未锁定短暂断线才增量补偿。
+11. 共享/本地设置分离（安全本地策略由 DPAPI 保护）、restore epoch 灾难恢复、独立 Argon2id `.pkk` 应急备份及恢复演练。
+12. 同仓 workspace、阶段 0 OPAQUE 依赖 Spike、客户端/服务端独立构建 profile、Win32 写路径异步化/草稿态改造纳入一期；**DEK 轮换明确移到二期**，一期只保留 key version 扩展点。
+
+
+
+这套范围能实现“数据在服务端、单密码登录即解锁、多地同时在线、实时同步、拖库不直接泄露明文”，同时避免在第一期同时承担离线 CRDT、团队共享和恶意服务端强抗回滚的复杂度。
