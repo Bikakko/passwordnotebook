@@ -5,6 +5,8 @@
 //! wrapping and the fixed OPAQUE suite/KSF parameters used by the 0.0.0
 //! validation slice.
 
+pub mod api;
+mod base64_serde;
 pub mod envelope;
 pub mod keyslot;
 pub mod opaque;
@@ -76,6 +78,7 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolParams {
     pub protocol_version: u16,
     pub schema_version: u16,
@@ -191,6 +194,16 @@ mod tests {
         assert_eq!(params.oprf_key_id, OPRF_KEY_ID);
         assert_eq!(params.ksf_params, KsfParams::default());
         assert_eq!(params.hkdf_params, HkdfParams::default());
+        assert_eq!(
+            (KSF_M_COST_KIB, KSF_T_COST, KSF_P_COST),
+            (65_536, 3, 4)
+        );
+        assert_eq!(MAX_RECORD_PLAINTEXT_BYTES, 192 * 1024);
+        assert_eq!(MAX_RECORD_CIPHERTEXT_BYTES, 256 * 1024);
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(SUITE_ID, 1);
+        assert_eq!(OPRF_KEY_ID, 1);
     }
 
     #[test]

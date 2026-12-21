@@ -315,10 +315,10 @@ AAD 使用长度前缀的规范二进制编码，至少绑定：
 - 注册和登录采用版本化 OPAQUE 消息流程；服务端只保存注册记录，不设置另一份账号密码哈希。
 - **初始 setup 流程（统一两种模式）：**公开 `register/start` 创建 `setup_operations` 记录，返回 `setup_id` 和一次性 setup token（绑定 `setup_id`、短 TTL、服务端只存哈希；同一 setup 后续的 `register/start`（注册 recovery）、`register/finish`、`GET`、`finish`、`abort` 都需携带它；`finish`/`abort` 首次成功即消费写权限，过期前仍可用同一 token 查询幂等结果）。客户端在同一 setup operation 下分别以 `setup_id + slot_type` 完成 `master` 和 `recovery` 两套 OPAQUE 注册，`register/finish` 只把 staged 凭据写入 `staged_credentials`，不产生可登录 active 凭据；客户端本地生成新的 `vault_id` 与随机 DEK，分别用两套 export key 派生 KEK 包裹 DEK；`empty` 模式还需构造初始加密 Manifest。
 - `setup/finish`（由 setup token 授权，而非既有账号的维护会话）在单一事务中校验 setup operation 未过期、两套 staged 凭据、两条密钥槽和 DEK 世代（`empty` 模式连同初始加密 Manifest），创建账号、vault、两条 active 凭据/密钥槽，并按 `mode` 决定 vault 状态：`empty` 模式同时将初始 Manifest 作为版本 1 写入 `record_revisions`/当前物化状态并分配初始 revision，将 vault 置为 `active`；`migration` 模式将 vault 置为 `provisioning`（不写入业务记录/Manifest，不向普通客户端暴露可用空库），等待 §14 的迁移激活。`migration` 模式成功时可同时签发仅用于该 vault 迁移的短时维护会话，避免注册后立刻再次要求输入密码。失败可凭 setup ID/token 幂等查询、续传或放弃。
-- 用户名规则：公开 `register/start` 不暴露用户名是否已存在；`accounts.username_normalized` 的 `UNIQUE` 约束只在 `setup/finish` 事务中最终检查并占用，不提前占用用户名；匿名 `register/start|finish` 与 `setup/finish` 按 IP/子网限流，过期 `setup_operations` 定时清理，降低批量抢注和枚举风险。
+- 用户名规则：公开 `register/start` 不暴露用户名是否已存在；`accounts.username_normalized` 的 `UNIQUE` 约束只在 `setup/finish` 事务中最终检查并占用，不提前占用用户名；匿名 `register/start|finish` 与 `setup/finish` 按 IP/子网限流，活跃 `setup_operations` 总数设上限，过期记录由后台周期清理（请求路径不在验令牌前批量删除，只可在验明过期后清理当前记录），降低批量抢注和枚举风险。
 - 新恢复码在客户端生成并安全暂存（DPAPI 等）：`empty` 模式在 `setup/finish` 成功响应确认后展示；`migration` 模式保持暂存，直到 `migration/activate` 成功确认后展示。若响应丢失，按 setup/migration operation 查询结果；本地暂存丢失时，用户仍可用主密码登录后重新生成恢复码。
 - 主密码与恢复码使用不同凭据 ID 和独立世代。每个 `(account_id, slot_type)` 至多一条 active 凭据，staged 凭据不能登录。setup 阶段依靠一次性 setup token 授权；账号创建后，改密、换恢复码、迁移、OPRF 轮换等维护操作使用重新 OPAQUE 认证签发的维护会话。
-- 登录 start 对存在与不存在的账号返回一致的外部错误和资源形态；不存在账号使用确定性伪凭据完成等价流程，日志不得通过不同错误文案帮助枚举用户。
+- 登录 start 对存在与不存在的账号返回一致的外部错误和资源形态；不存在账号由 OPAQUE 服务端以 dummy 伪凭据完成等价流程（外部响应形态与计算量一致），日志不得通过不同错误文案帮助枚举用户。
 - 全部认证流量强制 TLS；OPAQUE 消息、注册记录、密码、恢复码、export key、OPRF 秘密和令牌原文不得进入日志。
 - 登录和 refresh 分别限流，登录失败与账号是否存在使用统一错误码。
 
@@ -334,9 +334,9 @@ AAD 使用长度前缀的规范二进制编码，至少绑定：
 ### 7.3 Access/Refresh Token、设备与 WebSocket 票据
 
 - Access Token 使用高熵随机不透明 Bearer 值（服务端只存 SHA-256 哈希及短有效期，不使用 JWT 签名载荷）；服务端按 token 哈希查出 session 并**每个请求都检查会话状态及 `sessions.session_epoch == accounts.session_epoch`**（会话创建时写入账号级阈值）。`accounts.session_epoch` 是账号级失效阈值，改密、恢复重设、全局退出等只需 O(1) 递增即可使全部旧 access token 失效；单设备撤销则直接标记该 session 的 `revoked_at`。
-- Refresh Token 使用高熵随机值，服务端只存哈希，并按 `family_id` 旋转；相同旧令牌的短暂并发重试可使用数秒宽限，宽限外重放视为令牌泄露并撤销整个会话族。`sessions` 同时保存前一个令牌哈希、宽限截止时间与 `last_refreshed_at`（每次 refresh 成功时更新，用于审计，不因事故后 refresh 取消 OPRF 恢复资格）。
-- `sessions` 保存 `device_id`、`family_id`、`access_token_hash`、`access_token_expires_at`、`refresh_token_hash`、`previous_refresh_token_hash`、`refresh_grace_until`、`reauth_at`、`last_refreshed_at`、`session_epoch`、撤销原因和过期时间。维护操作另要求近期 `reauth_at` 或独立维护会话。
-- 维护会话由 `/v1/auth/reauth/start|finish` 通过主密码或恢复码重新完成 OPAQUE 认证后签发，绑定账号、`vault_id`、用途和短有效期；不能仅凭 access/refresh token 获得。
+- Refresh Token 使用高熵随机值，服务端只存哈希，并按 `family_id` 旋转；相同旧令牌的短暂并发重试可使用数秒宽限，宽限截止时间绑定首次轮换、重试不得延长宽限；宽限重试最多接受一次并消费 `previous_refresh_token_hash`。因服务端只存哈希，宽限重试会再次轮换并返回新的 access/refresh token（首次轮换返回的 refresh token 随之失效），客户端必须采用最后一次成功响应；已消费旧令牌再次重放返回 `invalid_token`（不再触发族撤销），未消费的 previous 在零宽限同秒或超过固定截止时间（严格按 `now < refresh_grace_until` 判定）重放视为令牌泄露并撤销整个会话族。`sessions` 同时保存前一个令牌哈希、宽限截止时间与 `last_refreshed_at`（每次 refresh 成功时更新，用于审计，不因事故后 refresh 取消 OPRF 恢复资格）。
+- `sessions` 保存 `device_id`、`family_id`、`access_token_hash`、`access_token_expires_at`、`refresh_token_hash`、`previous_refresh_token_hash`、`refresh_grace_until`、`reauth_at`、`last_refreshed_at`、`session_epoch`、撤销原因和过期时间。维护操作另要求近期 `reauth_at` 或独立维护会话。未完成的 OPAQUE login/reauth 中间态保存在单实例进程内存中并设容量上限，进程重启或多实例切换后按 `invalid_login` 处理、客户端重新开始登录。
+- 维护会话由 `/v1/auth/reauth/start|finish` 通过主密码或恢复码重新完成 OPAQUE 认证后签发，绑定账号、`vault_id`、用途、签发 `session_id`、账号 `session_epoch` 和短有效期；校验时必须同时匹配当前 access token 所属会话与 epoch，不能仅凭 access/refresh token 获得，签发会话登出后也不可换用其它 access token 使用。`setup/finish(mode=migration)` 随附的迁移维护令牌没有签发会话，`session_id` 为空但同样绑定账号 epoch。
 - 普通 `token_expired` 先刷新一次；明确 `session_revoked`、`credential_generation_changed` 或刷新失败时清空 DEK、断开 WebSocket 并锁定，不能继续展示“已解锁”的旧状态；错误响应使用稳定机器码区分这三类，客户端不依赖文案分支。
 - WebSocket 一次性短寿命票据放在握手 `Authorization: Bearer` 请求头（原生客户端）或经脱敏的子协议中，**不得放在 URL query**。票据一次性、绑定会话/vault/IP 可选策略并防重放。
 
@@ -375,12 +375,12 @@ sessions
 - id / account_id / device_id / device_name / family_id
 - access_token_hash / access_token_expires_at
 - refresh_token_hash / previous_refresh_token_hash / refresh_grace_until
-- session_epoch / reauth_at / last_refreshed_at
+- session_epoch / slot_type / credential_generation / reauth_at / last_refreshed_at
 - expires_at / revoked_at / revoked_reason / created_at
 
 maintenance_sessions
-- id / account_id / vault_id / purpose / credential_id
-- reauthenticated_at / expires_at / consumed_at
+- id / session_id / session_epoch / account_id / vault_id / purpose / slot_type / credential_generation
+- token_hash / reauthenticated_at / expires_at / consumed_at
 
 vaults
 - id / account_id / state                 // provisioning / migrating / active / restoring
@@ -410,7 +410,7 @@ outbox
 - vault_id / revision / published_at / created_at
 
 idempotency_keys
-- account_id / vault_id / key / request_hash / response_body
+- account_id / vault_id / key / request_hash / status_code / response_body
 - created_at / expires_at
 
 setup_operations
@@ -439,10 +439,17 @@ maintenance_operations
 - id / account_id / vault_id / kind       // migration / import；credential_rotation 用独立表；dek_rotation 仅二期保留
 - state                                 // staged / uploading / activating / completed / aborted
 - owner_session_id / lease_expires_at / expected_revision
-- staged_payload / created_at / updated_at
+- final_revision / revisions_written / records_written // 激活结果幂等查询
+- staged_payload / has_manifest / created_at / updated_at
 
 staged_records
-- operation_id / vault_id / sequence / chunk_hash / record_envelope / created_at
+- operation_id / vault_id / sequence / chunk_hash / chunk_payload / created_at
+
+staged_record_ids                         // 已暂存记录 ID 索引，用于 O(1) 查重
+- operation_id / record_id
+
+pnb_schema_migrations                     // 内置迁移版本记录
+- version / applied_at / checksum
 ```
 
 ### 8.2 约束与不变量
@@ -451,14 +458,16 @@ staged_records
 - `UNIQUE(account_id, slot_type, credential_generation)`；每个 `(account_id, slot_type)` 至多一条 active 凭据。
 - `key_slots` 使用 `UNIQUE(vault_id, slot_type)`，并通过 `credential_id`/`credential_generation` 绑定 active 凭据。
 - `UNIQUE(vault_id, record_id)`；`UNIQUE(vault_id, record_id, record_version)`。
-- `record_revisions` 另有 `UNIQUE(vault_id, change_revision, record_id)`；历史行只允许插入，不允许 UPDATE/DELETE（经授权的 GC 任务除外）。
+- `record_revisions` 另有 `UNIQUE(vault_id, change_revision, record_id)`；历史行只允许插入，不允许 UPDATE/DELETE（经授权的 GC 任务除外）；受控账号级联删除只允许在事务内通过局部 GUC `pnb.allow_record_history_delete=on` 放行 DELETE，UPDATE 始终拒绝。
 - 一个逻辑写入或原子批次只分配一个 `vault_revision`，同批记录共享该 revision；outbox 每库每 revision 一条。**每个 revision 的记录数与字节数受批次硬上限约束**；迁移/导入激活超过上限时必须拆分为同一事务内的多个有界 revision（每库 revision 顺序递增）。
 - `idempotency_keys` 使用 `UNIQUE(account_id, vault_id, key)`；一期至少保留 30 天，过期清理只释放快速重试记录，客户端晚于该期限必须先查询权威状态。
-- `staged_records` 使用 `UNIQUE(operation_id, sequence)`，保存 `chunk_hash` 以支持幂等重传/接管核对，且 operation 必须处于有效维护 lease 内。
+- `staged_records` 使用 `UNIQUE(operation_id, sequence)`，保存 `chunk_hash` 以支持幂等重传/接管核对，且 operation 必须处于有效维护 lease 内；`staged_record_ids(operation_id, record_id)` 主键索引避免上传分块时反复反序列化全部历史分块查重，`maintenance_operations.has_manifest` 记录初始 Manifest 是否已暂存；激活或 abort 时同时清理两张暂存表。
 - `setup_operations` 通过 `setup_token_hash` 授权并短 TTL/一次性写消费；`staged_credentials` 使用 `UNIQUE(setup_operation_id, slot_type)`；`credential_rotations` 每个 `(vault_id, slot_type)` 同时至多一个 staged；`oprf_recovery_tickets` 一次性消费且必须绑定 account/vault/session。
 - Manifest 使用保留的固定单例 `MANIFEST_RECORD_ID = [0u8; 16]`（16 字节全零），普通 Entry 不得使用该 ID；只能由 setup/finish 初始创建或 `ManifestUpdate` 修改，其他 `record_id` 不得声明为 Manifest。
 - 所有查询先验证账号、会话、vault 归属和状态，再按记录 ID 查询；外键包含 `vault_id` 或等效复合约束。
-- 硬上限具体值建议：单条明文 ≤ 192 KiB（密文 ≤ 256 KiB）；普通批次 ≤ 1,000 条且序列化请求体 ≤ 8 MiB；单个 revision ≤ 1,000 条且正文 ≤ 8 MiB；单页响应硬上限 ≥ 最大 revision（如 16 MiB，软目标 500 条/8 MiB）；迁移分块 ≤ 8 MiB；暂存总量和用户配额按部署配置。服务端不得把单页硬上限配置得小于单 revision 上限。
+- `pnb_schema_migrations(version, applied_at, checksum)` 记录已应用的内置迁移与 schema 校验和；启动时在单个事务内持有事务级 `pg_advisory_xact_lock` 检查并执行未应用迁移，schema 变更与版本/校验和记录同事务提交，失败整体回滚、异常断开自动释放锁，重试幂等；已应用版本校验和不匹配或缺失时拒绝启动。预发布阶段（尚未发布 v1 schema）允许直接修改 `0001_init.sql`，已有开发库需重建空库；正式发布后已发布迁移文件不原地修改，新 schema 变更追加新版本。
+- 数据库触发器兜底一致性：`key_slots` 的凭据必须属于同一 vault 账号、槽类型和凭据世代；`maintenance_operations.owner_session_id` 必须属于同一 account/vault；`staged_records.vault_id` 必须与 operation 的 vault 一致；`record_revisions` 禁止 UPDATE/DELETE（事务内受控级联删除守卫除外）。
+- 硬上限具体值建议：单条明文 ≤ 192 KiB（密文 ≤ 256 KiB）；普通批次 ≤ 1,000 条且序列化请求体 ≤ 8 MiB；单个 revision ≤ 1,000 条且正文 ≤ 8 MiB；单页响应硬上限 ≥ 最大 revision 加响应包装余量（如 16 MiB，软目标 500 条/8 MiB；服务端配置校验要求 `max_page_bytes ≥ max_batch_body_bytes + 4096`）；迁移分块 ≤ 8 MiB；暂存总量和用户配额按部署配置。服务端不得把单页硬上限配置得小于单 revision 上限。
 
 ### 8.3 服务端状态迁移
 
@@ -470,7 +479,7 @@ staged_records
 | PurgeTombstone 或存在永久墓碑 | 任何 Entry 写入，包括 `base_version=0` 或再次 `Purge` | 拒绝，禁止复活/重写终态 |
 | 无 Manifest（setup/finish(empty) 或迁移激活专用） | 仅 setup/finish(empty) 或 migration/activate 内置初始 Manifest | 创建版本 1；普通客户端不可新建 |
 | 当前 Manifest | 固定 ID + `ManifestUpdate` + 正确 base version | 清单版本 +1 |
-| 非 active vault | 普通读取/写入 | `409 vault_not_active` 或 `423 maintenance_in_progress`，附 `Retry-After`；仅对应 setup/migration/restore 维护接口可用 |
+| 非 active vault | 普通记录读取/写入 | `409 vault_not_active` 或 `423 maintenance_in_progress`，附 `Retry-After`；仅对应 setup/migration/restore 维护接口可用；vault 摘要与 key-slots 元数据读取可继续用于迁移/恢复解锁 |
 
 服务端必须统一校验：路由与信封的 `vault_id`/`record_id` 一致、`record_version == base_version + 1`、`key_version == vaults.key_version`、记录类型/操作/枚举/nonce/密文长度合法、Manifest 单例正确、墓碑不可复活。`setup/finish` 只接受绑定 setup operation 的 staged 凭据、请求携带并经校验的两条密钥槽/初始 Manifest 和一次性 setup token；`migration/activate` 只接受对应 migration operation 的暂存分块与维护会话，二者不能绕过普通记录状态机直接写入任意条目。所有 Entry 单条/批次写入还必须携带 `base_manifest_version`；服务端校验其等于当前 Manifest 的 `record_version`（批次包含 `ManifestUpdate` 时该字段同时等于其 `base_version`），不匹配返回 `409 manifest_conflict`，防止并发分类/标签变更产生悬挂名称。
 
@@ -494,8 +503,8 @@ Content-Type: application/json
   "base_version": 7,
   "record": {
     "schema_version": 1,
-    "record_kind": "Entry",
-    "operation": "Upsert",
+    "record_kind": "entry",
+    "operation": "upsert",
     "mutation_id": "...",
     "key_version": 1,
     "record_version": 8,
@@ -571,7 +580,7 @@ Idempotency-Key: <batch-mutation-id>
 全量同步开始：
 
 1. 客户端先调用 `GET /v1/vault/{vault_id}` 取得 `state`、`current_revision`、`min_retained_revision` 和 `restore_epoch`；只有 `active` 状态可同步。
-2. 客户端以该 `current_revision` 作为 `snapshot_revision=R` 请求 `GET /records/snapshot?snapshot_revision=R&after_record_id=...&limit=500`；服务端在短事务中校验 vault 仍为 active、R 不早于 `min_retained_revision` 且 R 不超过当前 head，并返回固定的 R/`restore_epoch`/`min_retained_revision`；校验失败时返回 `snapshot_required` 让客户端重新读取。
+2. 客户端以该 `current_revision` 作为 `snapshot_revision=R` 请求 `GET /records/snapshot?snapshot_revision=R&after_record_id=...&limit=500`；服务端在 PostgreSQL `REPEATABLE READ READ ONLY` 事务（内存后端在同一临界区）中校验 vault 仍为 active、R 不早于 `min_retained_revision` 且 R 不超过当前 head，并返回固定的 R/`restore_epoch`/`min_retained_revision`；校验失败时返回 `snapshot_required` 让客户端重新读取。
 3. 服务端对每个 `record_id` 选择 `change_revision <= R` 的最后一条历史，按 `record_id` 做 keyset 分页；后续并发写入只会追加 `> R` 的历史，不会改变本轮结果。
 4. 每页都返回相同的 `snapshot_revision`、`restore_epoch` 和 `min_retained_revision`，客户端发现任一页不一致立即放弃整轮。
 5. 客户端验证 ID、类型、版本和 AEAD，在新的内存 `Document` 上完整构建；全部成功后原子替换旧状态，并把游标设为 R。
@@ -594,7 +603,7 @@ Idempotency-Key: <batch-mutation-id>
 
 规则：
 
-- 服务端从 `record_revisions` 返回 `cursor < change_revision <= head_revision` 的完整历史，按 `(change_revision, record_id)` 排序；一期不在响应中折叠多个版本。
+- 服务端从 `record_revisions` 返回 `cursor < change_revision <= head_revision` 的完整历史，按 `(change_revision, record_id)` 排序；一期不在响应中折叠多个版本。PostgreSQL 实现将 vault 摘要、历史缺口检查与分页查询放在同一个 `REPEATABLE READ READ ONLY` 事务中以保证同页一致性。
 - 页大小是软限制，同一 revision 的全部记录必须一起返回，且**每个 revision 的记录数/字节数不超过 §8.2 的硬上限**（正常批次与迁移/导入激活都必须遵守）；`next_cursor` 永远是本页最后一个**完整返回**的 revision。`latest_revision` 只表示服务端当前头部，不表示客户端已应用到该处。
 - delta 单页至少完整返回 1 个 revision；当 `limit` 小于该 revision 的记录数时，服务端必须忽略软 limit 返回该完整 revision（仍不得超过 §8.2 单 revision 硬上限），不能返回空页 + `has_more=true` 造成客户端死循环。
 - 客户端按顺序验证并应用每个完整 revision，只有状态更新成功后才推进游标；本地状态和游标原子更新。
@@ -769,6 +778,21 @@ GET    /v1/vault/{vault_id}/ws
 - DTO 与数据库模型分离，协议、AAD、密钥槽和记录 schema 分别版本化，未知版本明确拒绝。
 - 登录 start 的统一错误、伪凭据和日志策略不得泄露账号是否存在。
 
+### 12.1 HTTP 传输与 DTO 约定
+
+- URL 路径中的 16 字节 ID（`vault_id`、`record_id`、迁移 `operation_id` 等）使用严格 32 位小写 hex，拒绝含百分号编码的路径段；JSON 请求/响应中的二进制字段（ID、salt、nonce、ciphertext、chunk_hash、wrapped_dek 等）统一使用带填充的标准 RFC 4648 Base64，固定长度字段解码前先校验精确 Base64 字符长度；请求 DTO（含嵌套信封/密钥槽/参数结构）拒绝未知字段与未知枚举值。
+- 普通 API 使用 `Authorization: Bearer <access-token>`；setup 续传、状态查询、finish 与 abort 使用 `Authorization: Bearer <setup-token>`；维护接口在访问令牌之外还必须通过 `X-Maintenance-Token: <maintenance-token>` 携带维护会话令牌。Authorization、维护令牌与 `Idempotency-Key` 请求头重复出现时按无效/缺失拒绝，三者含空格、制表符或控制字符时均拒绝；首次 `register/start`（无 `setup_id`）携带 Authorization 时拒绝而不是静默忽略；`register/finish` 先验证 setup token 再解析请求体。所有令牌均为高熵不透明字符串，不得进入 URL、日志或响应缓存。
+- `POST /v1/auth/opaque/register/start` 首次匿名请求省略 `setup_id` 与 setup token；同一 setup 内后续 `master`/`recovery` 注册在请求体携带 `setup_id` 并在 Authorization 携带 setup token；`register/finish` 请求体包含 `setup_id/slot_type/upload`，同样以 setup token 授权。`setup/finish` 首次成功返回 vault 摘要（`mode=migration` 可返回仅用于该 vault 迁移的短时维护令牌）；服务端只存维护令牌哈希，重复 finish 只返回已完成的 vault 摘要，不重放维护令牌原文；`GET /v1/setup/{operation_id}` 在过期前可凭同一 setup token 查询状态。
+- `Idempotency-Key` 必须等于请求体/信封中的 16 字节 `mutation_id`，支持 32 位小写 hex 或 22 位无填充 Base64url 两种规范编码（拒绝其它长度、字符或非规范尾比特）；幂等请求哈希是原始 HTTP 请求体字节的 SHA-256，不包含任何请求头。
+- 枚举线上编码统一使用 snake_case（如 `entry`、`upsert`、`purge_tombstone`、`manifest_update`），嵌套信封/密钥槽/参数结构同样拒绝未知字段；未知枚举值返回参数错误。
+- `DELETE /v1/account` 请求体为 `{"confirm": true}`（拒绝未知字段），要求 access token 与 `X-Maintenance-Token` 维护会话；仅允许删除 `provisioning` 账号，成功后释放用户名并清理账号/vault/凭据/会话/setup 与维护中间状态，非 provisioning 账号返回 `400 invalid_input`。`setup/finish` 遇到已占用 `vault_id` 返回 `409 vault_id_taken`。
+- 所有错误响应统一为 JSON `{code, message, retry_after_seconds?, conflict?, conflicts?}`（包括 405/路径解析错误）；`conflict` 至少包含 `record_id/current_version/current_revision`（Manifest 冲突填实际 vault head revision）。`Io` 内部错误对外只返回稳定通用文案 `internal server error`，不泄露数据库约束或表结构；所有 HTTP 响应带 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`，需要重试的错误（`rate_limited`、`vault_not_active`、`maintenance_in_progress`）都带 `Retry-After`（包括重放的缓存冲突响应）。成功写入与 409 终态冲突响应都按幂等键缓存并原样重放；参数校验、鉴权和未进入事务的 5xx 不缓存。请求体按路由分层限制：认证/控制/setup 注册接口 64 KiB，`setup/finish` 512 KiB，记录/批次/迁移分块使用配置的批上限。
+- 单条写入响应包含 `mutation_id/vault_revision/record_id/record_version`；批次响应包含 `mutation_id/vault_revision/results[{record_id, record_version}]`。批次内同一 revision 的写入共享 `vault_revision` 与 mutation ID。
+- 快照响应包含 `snapshot_revision/restore_epoch/min_retained_revision/records/has_more/next_after_record_id?`；增量响应包含 `restore_epoch/records[{change_revision, record}]/next_cursor/latest_revision/has_more/snapshot_required`。快照参数越界返回 409 `snapshot_required`；增量对过旧或超前游标返回 `snapshot_required=true` 的空记录响应；`limit=0` 为参数错误，超过服务端页上限按上限截断，单个 revision 永不跨页拆分。
+- 迁移分块请求体为 `{records: [EncryptedRecord...]}`，`chunk_hash` 为原始请求体字节的 SHA-256（服务端存储并在状态/接管响应中以 Base64 返回）；序号从 0 开始且激活时不得有缺口。重复上传同一序号按 `chunk_hash` 幂等，不同哈希返回 409 `chunk_hash_mismatch`。激活时初始 Manifest 固定写入 revision 1，其余记录按 §8.2 上限拆分为多个有界 revision；激活响应包含 vault 摘要与 `final_revision/revisions_written/records_written`，重复激活返回同一结果。
+- 公开参数接口 `GET /v1/protocol/params` 返回现有 `ProtocolParams` 字段与 `min_client_version`；客户端拒绝低于本地基线或未知值。
+- HTTP 访问日志事件为 `http_request`，至少包含 `request_id`、`method`、`path`（不含 query，超过 256 字符截断）、`status`、`latency_ms` 以及由 access token 解析出的 `account_id/vault_id/device_id`（若已认证）；响应头回传 `X-Request-Id`。429/404/405/413、百分号编码路径的 400、协议参数、refresh、OPAQUE 注册登录与 setup 路由不查询会话表，避免伪造 Bearer 触发额外数据库查询。
+
 
 ---
 
@@ -787,16 +811,18 @@ PasswordNotebook-rs/
 │   ├── model.rs
 │   ├── search.rs
 │   ├── vault.rs               # 单机版核心；在线适配逐步拆分
-│   ├── sync/                  # 客户端同步状态机
 │   └── win/                   # 保留 Win32 UI
-├── protocol/                  # pnb-protocol：共享协议与加密信封
-│   └── src/{lib,envelope,keyslot,opaque}.rs
-├── server/                    # pnb-server：服务端核心
-│   ├── src/{lib,logging}.rs
-│   └── migrations/            # PostgreSQL 迁移
+├── protocol/                  # pnb-protocol：共享协议、HTTP DTO 与加密信封
+│   ├── src/{lib,api,base64_serde,envelope,keyslot,opaque}.rs
+│   └── tests/{rfc9807_vectors.rs,fixtures/rfc9807_ristretto255.json}
+├── server/                    # pnb-server：服务端核心与 HTTP 传输
+│   ├── src/{lib,main,backend,error,http,logging}.rs
+│   ├── src/core/{mod,records,migration}.rs   # 内存后端状态机
+│   ├── src/db/{mod,records,migration}.rs     # PostgreSQL 后端实现
+│   └── migrations/0001_init.sql  # PostgreSQL 迁移
 ├── client-core/               # pnb-client-core：OPAQUE 客户端 helper
 │   ├── src/lib.rs
-│   ├── tests/vertical_slice.rs
+│   ├── tests/{vertical_slice,stage2,http,postgres}.rs
 │   └── examples/vertical_slice.rs
 ├── tests/
 └── docs/
@@ -828,6 +854,7 @@ PasswordNotebook-rs/
 - 根 `[profile.release]` 的 `opt-level="z"`、fat LTO、CGU1、`panic="abort"` 和 strip 是客户端体积取向，不能直接视为服务端最优。服务端必须使用独立自定义 profile，例如 `[profile.server] inherits="release"`，设置 `opt-level=3`、thin LTO、多 CGU、`panic="unwind"` 和保留必要调试信息；`panic` 等不能按包覆盖的项通过独立构建 profile 处理。
 - 服务端正式构建使用 Linux 目标的 `cargo build --profile server -p pnb-server`；客户端 Windows release、服务端测试/构建和 PostgreSQL 集成测试分别设置 CI job。
 - 服务端有独立部署团队、权限边界或发布周期后，再拆仓库。
+- 依赖基线：`protocol` 使用 `base64 0.22`、`opaque-ke =5.0.0-pre.0`、`aes-gcm 0.11.1`、`argon2 0.6.0`、`hkdf 0.13`、`sha2 0.11`、`zeroize 1.9`；`server` 使用 `axum 0.8`、`sqlx 0.8`（`runtime-tokio` + `postgres`）、`tokio 1`、`async-trait 0.1`、`futures-util 0.3`、`serde/serde_json`、`sha2 0.11`；`client-core` 测试使用 `axum/tower/sqlx/tokio`。
 
 ### 13.2 Workspace、协议基线与依赖约束
 
@@ -843,7 +870,7 @@ PasswordNotebook-rs/
   - `cargo test --locked --workspace` 与 `cargo clippy --locked --workspace --all-targets -- -D warnings`；
   - 根包 Windows 目标检查与 release 构建：`cargo clippy --locked -p password-notebook --all-targets --target x86_64-pc-windows-gnu -- -D warnings`、`cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook`；
   - 新 crate 的 Windows 目标检查：`cargo check --locked -p pnb-protocol -p pnb-server -p pnb-client-core --target x86_64-pc-windows-gnu`；
-  - 服务端自定义 profile 构建与 PostgreSQL 集成测试使用独立 CI job。
+  - 服务端自定义 profile 构建：`cargo build --locked --profile server -p pnb-server`；PostgreSQL 集成测试使用独立 CI job，启动 `postgres` 服务并通过 `PNB_TEST_DATABASE_URL` 指向测试库，执行 `cargo test --locked -p pnb-client-core --test postgres`。
 
 
 ---
@@ -858,10 +885,10 @@ PasswordNotebook-rs/
 4. 客户端优先使用 `setup/finish(mode=migration)` 响应随附的短时迁移维护会话调用 `migration/start`；若会话过期或客户端重启，再通过 `/v1/auth/reauth/start|finish` 重新 OPAQUE 认证取得。服务端创建 `migration_id`、owner session、expected revision 和短期 lease，目标状态置为 `migrating`。
 5. 目标库为空且为受信首次迁移时保留条目 ID：现有 32 位小写 hex `Entry.id` 与 16 字节 `record_id` 一一互转；非 32 位 hex 的遗留 ID 由迁移分配新的 16 字节随机 ID 并维护迁移映射，不截断/哈希。使用专用迁移路径，保留活跃/回收站条目、收藏、原始显示时间、未引用分类标签（合并条目独有名称）及 ASCII 大小写规范化语义；旧时间不参与冲突排序。
 6. 按 §11.4 映射共享/本地设置，把每条 Entry 和 Manifest 加密为暂存信封；Manifest 作为初始 Manifest 暂存，激活前不进入正式历史。
-7. 通过 `chunks/{sequence}` 幂等上传，服务端写入 `staged_records`（含 `chunk_hash`）并校验 operation、序号、请求哈希、配额和 lease；暂存数据不参与正式快照、增量或 WebSocket。
+7. 通过 `chunks/{sequence}` 幂等上传，服务端写入 `staged_records`（含 `chunk_hash`）与 `staged_record_ids` 查重索引（含 `has_manifest` 标记），并校验 operation、序号、请求哈希、配额和 lease；查重通过主键索引完成，不再扫描/反序列化全部历史分块；暂存数据不参与正式快照、增量或 WebSocket。
 8. 客户端通过 `heartbeat` 续租。执行端崩溃后，原 owner 可在 lease 内续传；lease 过期后，同账号另一设备必须重新取得维护会话，调用 `takeover` 接管同一 migration ID，服务端返回缺失序号和已接收 `chunk_hash`；`GET /v1/vault/{vault_id}/migration/{operation_id}` 可随时查询进度。
 9. 上传完成后，核对分块完整性、Manifest 和凭据/密钥槽世代；新恢复码继续保持客户端安全暂存，直至激活结果确认。失败或放弃的未激活尝试可调用 `abort` 丢弃暂存并重新开始，不影响旧库。
-10. `migration/activate` 在一个事务中复查维护会话、lease、expected revision、全部分块数量/摘要、凭据与密钥槽世代，将暂存记录按 §8.2 的有界 revision 分批写入 `record_revisions`/当前物化状态（若尚无 Manifest 则创建初始 Manifest 版本 1），将 vault 置为 `active`、写 outbox 并返回最终 head revision。
+10. `migration/activate` 在一个事务中复查维护会话、lease、expected revision、全部分块数量/摘要、凭据与密钥槽世代，完成校验后消费/移出暂存记录（内存后端 drain 而非克隆全量记录），按 §8.2 的有界 revision 分批写入 `record_revisions`/当前物化状态（若尚无 Manifest 则创建初始 Manifest 版本 1），将 vault 置为 `active`、写 outbox、清理暂存表并返回最终 head revision。
 11. 客户端从最终 head revision 的一致性快照重新解密，核对条数、回收站、分类标签和规范化语义摘要，成功后才切换远程权威。**只有激活成功后才展示新在线恢复码**；若激活成功但响应丢失，客户端用 `GET /v1/vault/{vault_id}/migration/{operation_id}` 查询结果并展示安全暂存的同一恢复码。若本地暂存码丢失，主密码仍可登录并重新生成恢复码。若激活成功但客户端核对失败（条数/摘要/AEAD 不一致），服务端 vault 已是 active，不能 abort 回滚；客户端必须保持未信任/只读并重试全量同步，持续失败则提示用户保留原 `.pkk` 重新创建 vault/迁移或联系管理员执行恢复，不得静默切换权威或展示部分数据。
 12. 原 `.pkk` 保持只读备份，旧恢复码只对旧备份有效；用户另行确认何时删除。
 
@@ -871,7 +898,7 @@ PasswordNotebook-rs/
 - 维护操作只允许一个 active owner；lease 是崩溃接管机制，不是依赖客户端时钟的冲突排序；`heartbeat`、`takeover`、状态查询均为维护会话授权的接口。
 - `abort` 只删除未激活暂存，不影响旧库或已激活状态；激活后不能通过 abort 回滚成空库；`provisioning` 账号的清理/重试需显式操作（可用 `DELETE /v1/account` 释放用户名，需维护会话与确认），不能自动变成 active 空库。
 - 其它已登录设备在激活后收到维护状态变化，锁定旧状态并执行全量同步，不能把半截暂存当成正式库。
-- 大型普通导入使用 `maintenance_operations.kind=import` 复用同一暂存/激活机制；激活写入与迁移一样必须按 §8.2 的 revision 上限拆分成多个有界 revision，不能把所有导入记录塞进单个 revision；小批量编辑使用 §9 的单事务批次。
+- 大型普通导入使用 `maintenance_operations.kind=import` 复用同一暂存/激活机制；激活写入与迁移一样必须按 §8.2 的 revision 上限拆分成多个有界 revision，不能把所有导入记录塞进单个 revision；小批量编辑使用 §9 的单事务批次。当前阶段服务端维护接口仅启用 `kind=migration`，未开放 `kind=import` 时明确拒绝请求而不静默忽略。
 - 迁移、导入的暂存总量、分块数、单块大小和激活后 revision 数量都受硬上限约束，超出时提前拒绝而不是在激活阶段部分提交。
 - 二期 DEK 轮换可复用维护框架，但一期不开放其 operation 类型、接口或 UI。
 
@@ -884,9 +911,10 @@ PasswordNotebook-rs/
 
 - 全站强制 HTTPS，数据库不直接暴露公网；服务进程使用非 root 用户并限制文件/网络权限。
 - OPRF 服务端秘密、数据库凭据和备份密钥放在真正独立的 KMS/HSM、账户或主机中。若实际部署把数据库和这些秘密放在同一台主机/root 边界，文档和 UI 必须明确“不具备独立泄露边界”，不能声称等同外部 KMS。
-- 配置请求体、密文、批次、历史快照、暂存、页面、连接数和执行时间上限；登录、刷新、同步和 WebSocket 分别限流。
+- 配置请求体、密文、批次、历史快照、暂存、页面、连接数和执行时间上限；登录、刷新、同步和 WebSocket 分别限流。`pnb-server` 对认证/setup/refresh 路径按客户端 IP 实施 60 秒固定窗口、每类 60 次的内存限流，超限返回 `429 rate_limited` 与 `Retry-After`：直连使用 peer IP，本机 loopback 反向代理读取 `X-Forwarded-For` 最右侧一项（要求代理覆写或追加该头，不能信任客户端提供的左侧值）；IPv4-mapped IPv6（`::ffff:a.b.c.d`）在判断 loopback 与归并限流前缀前先规范化为 IPv4，避免所有映射地址落入同一桶；纯 IPv6 按 /64 前缀归并，限流桶总数设 4,096 硬上限并按窗口时间淘汰最旧桶。待处理 login/reauth 中间态全局各设 10,000 条硬上限，单用户名 pending login 与单账号 pending reauth 各设 64 条上限，检查与插入在同一锁内完成；活跃 setup operation 上限 10,000。PostgreSQL 后端启动及周期清理过期 `setup_operations`、`idempotency_keys`、未被维护引用的过期 `maintenance_sessions`、过期/已撤销会话、终态操作残留的 `staged_records`/`staged_record_ids` 及超过 24 小时保留期的终态 `maintenance_operations`（`sessions(expires_at)`、`sessions(revoked_at)`、`maintenance_sessions(expires_at)` 建索引支撑清理），清理任务错误写入日志，优雅关闭时中止后台任务。内存后端仅在已认证 HTTP 请求记录日志或创建维护会话时按 60 秒间隔惰性清理过期会话、维护会话、幂等缓存与终态迁移（终态迁移保留 24 小时），并限制 setup/session/maintenance session 总数；删除 provisioning 账号时同步清理该账号的 pending login/reauth 与迁移状态。边缘代理仍需独立限流与连接数限制。
 - 安全日志只记录请求 ID、账号/库 ID、版本、状态码、延迟、设备 ID 和必要操作类型；不记录 OPAQUE 消息体、注册记录、密码/恢复码/export key、令牌、WS 票据、密钥材料、密文正文或条目明文。账号是否存在不得通过日志差异泄露。
-- **服务端运行日志**：`pnb-server` 以 JSON Lines 写入独立目录（默认 `logs/`，可用环境变量 `PNB_SERVER_LOG_DIR` 覆盖）。按 **UTC 日期**每天一个文件 `server-YYYY-MM-DD.log`，暂不设单文件大小上限，跨 UTC 日自动切换并逐行 flush；默认保留 **7 天**（当天 + 前 6 天），启动及跨日时只清理文件名严格匹配 `server-YYYY-MM-DD.log`（除两个连字符外均为 ASCII 数字）且日期早于保留窗口的旧文件，不影响无关文件；Unix 上新日志文件以 `0600` 权限创建。日志事件覆盖服务启动/停止、注册/登录、vault 初始化、密钥槽读取、记录读写及错误结果（`outcome=error` + 稳定错误码）；仅写入通过校验并规范化的用户名、账号/库/记录 ID、槽/记录/操作类型、版本和结果等非敏感元数据，用户名校验失败时不得记录原始输入（仅标记 `username_valid=false`）；记录写入日志必须保留会话归属的 `vault_id`，请求携带的 `vault_id` 只能作为单独的 `request_vault_id`，成功写入时记录服务端分配的 `vault_revision`；禁止写入 OPAQUE 消息、密码、会话令牌、登录 ID、密钥槽 `wrapped_dek`、记录密文/明文。启动/跨日清理旧日志时，单个文件删除失败不得阻止清理其余过期文件：初始化时返回 IO 错误，跨日运行期将错误输出到 stderr 且不得反向中断业务操作；单次运行期写入失败同样不得反向中断业务操作。HTTP 层日志必须补充请求 ID、状态码、延迟、设备 ID 并沿用脱敏规则。
+- **服务端后端与配置**：`pnb-server` 在设置 `PNB_SERVER_DATABASE_URL`（或 `DATABASE_URL`）时连接 PostgreSQL 并启用持久化后端；两者都未设置时回退到内存后端（每次启动随机生成临时 `ServerSetup` 且状态易失），仅供本地开发/测试，不得用于生产。PostgreSQL 后端的 OPAQUE `ServerSetup` 不写入数据库，必须通过 `PNB_SERVER_SETUP_HEX`（hex 编码）或 `PNB_SERVER_SETUP_FILE`（序列化字节文件）提供，可用 `pnb-server --generate-setup` 生成；空环境变量视为未设置以允许回退到另一种来源，文件必须是普通文件（Unix 打开时使用 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接且避免 FIFO 阻塞，打开后再按文件句柄校验类型/属主/权限/大小）、大小不超过 64 KiB、属主必须是当前进程有效用户且权限不向组或其他用户开放（`mode & 0o077 == 0`），读取与 hex 解码字节用零化缓冲保存；该秘密须持久备份并独立于数据库及其备份，重启或换机时更换会导致存量凭据无法登录。监听地址由 `PNB_SERVER_BIND` 配置（默认 `127.0.0.1:8080`）；TLS 由反向代理终止。启动时在单事务事务级 advisory lock 保护下按 §8.2 规则执行内置迁移并记录版本与校验和；进程处理 Ctrl-C 与 SIGTERM，优雅停止时中止清理任务、关闭连接池并记录 `server_stopped`。服务端配置校验 TTL/租约/保留期上限（10 年）及分页包装余量，避免时间戳或版本号在数据库边界回绕。PostgreSQL 可能部署在异地，连接池必须保持长连接复用（`min_connections=2`、`idle_timeout` 不淘汰空闲连接、最长生命周期 24 小时、取连接前检测并限制最大连接数），业务路径禁止在循环内逐条查库造成 N+1：批量写入先按记录 ID 集合一次性预取现存记录与墓碑、再按行数与字节数有界分组多行插入 records/history/tombstones/outbox；`setup/finish` 的凭据与密钥槽用多行插入；迁移激活按分块一次性批量写入全部记录与 outbox；快照/增量路径使用集合查询和受控分页/流式读取，不在行循环内发起查询。
+- **服务端运行日志**：`pnb-server` 以 JSON Lines 写入独立目录（默认 `logs/`，可用环境变量 `PNB_SERVER_LOG_DIR` 覆盖）。HTTP 访问日志使用事件名 `http_request`，字段包含 `request_id/method/path/status/latency_ms` 和已认证会话的 `account_id/vault_id/device_id`；`path` 仅记录路径不含 query，响应头返回 `X-Request-Id`。按 **UTC 日期**每天一个文件 `server-YYYY-MM-DD.log`，暂不设单文件大小上限，跨 UTC 日自动切换并逐行 flush；默认保留 **7 天**（当天 + 前 6 天），启动及跨日时只清理文件名严格匹配 `server-YYYY-MM-DD.log`（除两个连字符外均为 ASCII 数字）且日期早于保留窗口的旧文件，不影响无关文件；Unix 上新日志文件以 `0600` 权限创建。日志事件覆盖服务启动/停止、注册/登录、vault 初始化、密钥槽读取、记录读写及错误结果（`outcome=error` + 稳定错误码）；仅写入通过校验并规范化的用户名、账号/库/记录 ID、槽/记录/操作类型、版本和结果等非敏感元数据，用户名校验失败时不得记录原始输入（仅标记 `username_valid=false`）；记录写入日志必须保留会话归属的 `vault_id`，请求携带的 `vault_id` 只能作为单独的 `request_vault_id`，成功写入时记录服务端分配的 `vault_revision`；禁止写入 OPAQUE 消息、密码、会话令牌、登录 ID、密钥槽 `wrapped_dek`、记录密文/明文。启动/跨日清理旧日志时，单个文件删除失败不得阻止清理其余过期文件：初始化时返回 IO 错误，跨日运行期将错误输出到 stderr 且不得反向中断业务操作；单次运行期写入失败同样不得反向中断业务操作。HTTP 层日志必须补充请求 ID、状态码、延迟、设备 ID 并沿用脱敏规则。
 
 ### 15.2 数据库备份与合法回滚
 
@@ -934,6 +962,7 @@ PasswordNotebook-rs/
 
 ### 16.2 服务端集成测试
 
+- PostgreSQL 集成测试由 `PNB_TEST_DATABASE_URL` 启用，未设置时跳过；每个用例创建并清理独立临时数据库（异常 panic 时也需守卫清理），角色需具备 `CREATEDB`，结束时使用 `DROP DATABASE ... WITH (FORCE)`。真实数据库用例必须覆盖迁移版本记录与校验和幂等、`record_revisions` append-only 与一致性触发器、受控级联删除守卫、setup/登录/刷新单次宽限重试与固定截止时间/宽限外重用族撤销/重认证会话绑定、幂等回放与请求哈希冲突、并发 CAS 单赢、快照隔离与分页期间并发修改、`min_retained_revision`/历史缺口、跨账号拒绝、重复 vault_id、provisioning 账号删除、墓碑防复活、迁移暂存记录 ID 查重与 Manifest 标记、abort owner/lease 过期 takeover/`chunk_hash_mismatch`/并发激活拆分及服务重启后的数据持久化。
 - 跨账号访问凭据、密钥槽、当前/历史记录、维护操作和 WebSocket 均被拒绝。
 - **并发写入下的快照分页**：记录在第 1 页后修改/删除，后续页仍精确属于 R；响应应用后恰好对应 next_cursor。
 - 增量不混入大于 next_cursor 的记录；同批 revision 不跨页，历史缺口/过旧游标/min_retained_revision 正确要求全量。
@@ -946,8 +975,8 @@ PasswordNotebook-rs/
 - OPRF 正常轮换保留旧 key 直至存量迁移完成，需要用户输入主密码；轮换中途失败可重试，旧 key 被提前 retire 会阻止上线。OPRF 丢失分别测试“事故前会话（`created_at < lost_at`，事故后普通 refresh 不取消资格）+ 可信解锁设备 + 人工一次性恢复票据”的紧急重注册、“缺票据被拒绝”“无有效会话时只能走独立 `.pkk` 恢复”“不可恢复时的明确失败”，并验证 `last_refreshed_at` 只作审计。
 - 迁移 lease 内续传、heartbeat、状态查询、过期重认证 takeover、缺失分块、重复分块、并发激活和激活响应丢失均正确；`chunk_hash` 不匹配被拒绝；半截迁移对普通客户端不可见。
 - 大型迁移/导入激活拆分为多个不超过 §8.2 上限的 revision，已有客户端 delta 可分页拿到完整 revision 且不超响应限制；迁移激活后核对失败分支保持未信任/只读且不可 abort。
-- refresh token 旋转宽限用前一个哈希/宽限截止时间实现，宽限外重放撤销整个会话族；`/auth/reauth` 才能取得维护会话，access token 单独不能调用 rotate/迁移激活。
-- setup token 在多次 `register/start|finish`、GET、finish/abort 间的绑定/消耗/TTL/幂等语义；双凭据注册、并发 setup/finish 的用户名唯一约束、匿名限流与过期清理；`GET /v1/vault`、`GET /v1/protocol/params`、`rotate/{rotation_id}` 结果查询和 `DELETE /v1/account` 的 provisioning 清理。
+- refresh token 旋转宽限用前一个哈希/宽限截止时间实现，宽限重试最多消费一次且不延长固定截止时间，消费后再次重放旧令牌返回 `invalid_token`（不触发族撤销），未消费 previous 在零宽限同秒或宽限外重放才撤销整个会话族；`/auth/reauth` 才能取得维护会话并绑定签发会话与 epoch，access token 单独不能调用 rotate/迁移激活。
+- setup token 在多次 `register/start|finish`、GET、finish/abort 间的绑定/消耗/TTL/幂等语义、已完成 setup 的 mode 一致性、活跃 setup 数量上限；双凭据注册、并发 setup/finish 的用户名唯一约束、匿名限流与过期清理；`GET /v1/vault`、`GET /v1/protocol/params`、`rotate/{rotation_id}` 结果查询和 `DELETE /v1/account` 的 provisioning 清理及 pending/迁移状态清理。
 - 分类/标签 `base_manifest_version` 冲突（并发新建/改名/删除引用）、超过 1,000 条引用的重命名拒绝且不部分提交、标签分隔符与 ASCII 大小写规范化、回收站自动清理使用服务端 Date/校准时间并忽略并发 Purge 409。
 - 幂等键对 2xx/409/校验错误/5xx 的缓存规则、不同请求哈希拒绝、`Idempotency-Key` 格式限制；delta 的 `limit` 小于单 revision 时至少返回一个完整 revision（不空转死循环）；单条 256 KiB/单批 8 MiB/单页硬上限边界。
 - access token 为不透明随机值且仅存哈希，账号级 `session_epoch` 递增 O(1) 使旧 token 失效；墓碑集合拒收低版本重放；DPAPI 锁定策略与安全设置拆分回归。

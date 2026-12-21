@@ -5,8 +5,9 @@ use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
+use pnb_protocol::api::PublicProtocolParams;
 use pnb_protocol::opaque::{PnbKsf, PnbOpaqueSuite, identifiers};
-use pnb_protocol::ProtocolError;
+use pnb_protocol::{ProtocolError, ProtocolParams};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use zeroize::Zeroizing;
@@ -95,10 +96,76 @@ pub fn login_finish(
     })
 }
 
+/// Validates the public protocol parameters against this client's fixed baseline.
+pub fn validate_public_protocol_params(
+    response: &PublicProtocolParams,
+) -> Result<(), ProtocolError> {
+    if response.params != ProtocolParams::v0_0_0() {
+        return Err(ProtocolError::InvalidParams);
+    }
+    let client = parse_version(env!("CARGO_PKG_VERSION")).ok_or(ProtocolError::InvalidParams)?;
+    let minimum =
+        parse_version(&response.min_client_version).ok_or(ProtocolError::InvalidParams)?;
+    if client < minimum {
+        return Err(ProtocolError::InvalidVersion);
+    }
+    Ok(())
+}
+
+fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = value.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
 fn rng() -> UnwrapErr<SysRng> {
     UnwrapErr(SysRng)
 }
 
 fn opaque_error<E: std::fmt::Debug>(err: &E) -> ProtocolError {
     ProtocolError::Opaque(format!("{err:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_protocol_params_must_match_baseline() {
+        let valid = PublicProtocolParams {
+            params: ProtocolParams::v0_0_0(),
+            min_client_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        assert!(validate_public_protocol_params(&valid).is_ok());
+
+        let newer_client = PublicProtocolParams {
+            min_client_version: "99.0.0".into(),
+            ..valid.clone()
+        };
+        assert_eq!(
+            validate_public_protocol_params(&newer_client),
+            Err(ProtocolError::InvalidVersion)
+        );
+
+        let mut downgraded = valid.clone();
+        downgraded.params.suite_id = 2;
+        assert_eq!(
+            validate_public_protocol_params(&downgraded),
+            Err(ProtocolError::InvalidParams)
+        );
+
+        let malformed = PublicProtocolParams {
+            min_client_version: "not-a-version".into(),
+            ..valid
+        };
+        assert_eq!(
+            validate_public_protocol_params(&malformed),
+            Err(ProtocolError::InvalidParams)
+        );
+    }
 }

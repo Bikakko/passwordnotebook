@@ -24,3 +24,29 @@ jobs:
       - run: cargo check --locked -p pnb-protocol -p pnb-server -p pnb-client-core --target x86_64-pc-windows-gnu
       # 真实链接一次:check/clippy 看不到链接器层面的问题。
       - run: cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook
+      # 服务端使用独立 release 派生 profile(thin LTO、多 CGU、unwind、保留调试信息)。
+      - run: cargo build --locked --profile server -p pnb-server
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: pnb_test
+          POSTGRES_PASSWORD: pnb_test
+          POSTGRES_DB: pnb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pnb_test -d pnb_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PNB_TEST_DATABASE_URL: postgres://pnb_test:pnb_test@127.0.0.1:5432/pnb_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # 真实数据库集成测试(每个用例创建并清理独立临时数据库)。
+      - run: cargo test --locked -p pnb-client-core --test postgres

@@ -28,6 +28,7 @@ impl SlotType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KsfParams {
     pub m_cost_kib: u32,
     pub t_cost: u32,
@@ -60,6 +61,7 @@ impl Default for KsfParams {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HkdfParams {
     pub version: u16,
 }
@@ -91,10 +93,12 @@ pub struct KeySlotExpectation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeySlot {
     pub schema_version: u16,
     pub suite_id: u16,
     pub oprf_key_id: u16,
+    #[serde(with = "crate::base64_serde::array16")]
     pub vault_id: [u8; 16],
     pub slot_type: SlotType,
     pub credential_generation: u64,
@@ -102,8 +106,11 @@ pub struct KeySlot {
     pub slot_generation: u64,
     pub ksf_params: KsfParams,
     pub hkdf_params: HkdfParams,
+    #[serde(with = "crate::base64_serde::array16")]
     pub salt: [u8; SALT_LEN],
+    #[serde(with = "crate::base64_serde::array12")]
     pub nonce: [u8; NONCE_LEN],
+    #[serde(with = "crate::base64_serde::vec_u8")]
     pub wrapped_dek: Vec<u8>,
 }
 
@@ -454,6 +461,22 @@ mod tests {
             tampered.open_dek(&export_key),
             Err(ProtocolError::InvalidParams)
         );
+    }
+
+    #[test]
+    fn key_slot_json_uses_base64_binary_fields() {
+        let (slot, _) = seal_sample();
+        let value = serde_json::to_value(&slot).unwrap();
+        for field in ["vault_id", "salt", "nonce", "wrapped_dek"] {
+            assert!(value[field].is_string(), "{field} must be base64 string");
+        }
+        assert_eq!(
+            serde_json::from_value::<KeySlot>(value.clone()).unwrap(),
+            slot
+        );
+        let mut wrong_len = value;
+        wrong_len["salt"] = serde_json::Value::String("AAAA".into());
+        assert!(serde_json::from_value::<KeySlot>(wrong_len).is_err());
     }
 
     #[test]

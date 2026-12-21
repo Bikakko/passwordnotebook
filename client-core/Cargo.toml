@@ -10,4 +10,10 @@ rand = "0.10"
 zeroize = { version = "1.9.0", features = ["serde"] }
 
 [dev-dependencies]
+axum = "0.8"
 pnb-server = { path = "../server" }
+serde = "1.0.229"
+serde_json = "1.0.157"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tower = { version = "0.5", features = ["util"] }

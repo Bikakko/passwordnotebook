@@ -90,19 +90,23 @@ impl RecordMeta {
     }
 }
 
-// serde derive keeps byte fields as integer arrays for internal debugging/tests;
-// HTTP JSON DTOs are separate types and must Base64-encode binary fields (design §4.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncryptedRecord {
     pub schema_version: u16,
+    #[serde(with = "crate::base64_serde::array16")]
     pub vault_id: [u8; ID_LEN],
+    #[serde(with = "crate::base64_serde::array16")]
     pub record_id: [u8; ID_LEN],
     pub record_kind: RecordKind,
     pub operation: Operation,
+    #[serde(with = "crate::base64_serde::array16")]
     pub mutation_id: [u8; ID_LEN],
     pub key_version: u64,
     pub record_version: u64,
+    #[serde(with = "crate::base64_serde::array12")]
     pub nonce: [u8; NONCE_LEN],
+    #[serde(with = "crate::base64_serde::vec_u8")]
     pub ciphertext: Vec<u8>,
 }
 
@@ -161,7 +165,11 @@ impl EncryptedRecord {
     pub fn open(&self, dek: &[u8; KEY_LEN]) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
         self.validate_envelope()?;
         let aad = self.record_aad();
-        aes_open(dek, &self.nonce, &self.ciphertext, &aad)
+        let plaintext = aes_open(dek, &self.nonce, &self.ciphertext, &aad)?;
+        if plaintext.len() > MAX_RECORD_PLAINTEXT_BYTES {
+            return Err(ProtocolError::RecordTooLarge);
+        }
+        Ok(plaintext)
     }
 
     #[must_use]
@@ -311,6 +319,46 @@ mod tests {
             EncryptedRecord::seal(&dek, sample_meta(), &too_large),
             Err(ProtocolError::RecordTooLarge)
         );
+
+        let mut forged = EncryptedRecord {
+            schema_version: SCHEMA_VERSION,
+            vault_id: [1; ID_LEN],
+            record_id: [2; ID_LEN],
+            record_kind: RecordKind::Entry,
+            operation: Operation::Upsert,
+            mutation_id: [3; ID_LEN],
+            key_version: 1,
+            record_version: 1,
+            nonce: [9; NONCE_LEN],
+            ciphertext: Vec::new(),
+        };
+        let aad = forged.record_aad();
+        forged.ciphertext = crate::aes_seal(&dek, &forged.nonce, &too_large, &aad).unwrap();
+        assert!(forged.ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES);
+        assert!(forged.validate_envelope().is_ok());
+        assert_eq!(forged.open(&dek), Err(ProtocolError::RecordTooLarge));
+    }
+
+    #[test]
+    fn record_json_uses_base64_binary_fields() {
+        let dek = [0x45; KEY_LEN];
+        let record = EncryptedRecord::seal(&dek, sample_meta(), b"json").unwrap();
+        let value = serde_json::to_value(&record).unwrap();
+        for field in ["vault_id", "record_id", "mutation_id", "nonce", "ciphertext"] {
+            assert!(value[field].is_string(), "{field} must be base64 string");
+        }
+        assert_eq!(
+            serde_json::from_value::<EncryptedRecord>(value.clone()).unwrap(),
+            record
+        );
+
+        let mut invalid = value.clone();
+        invalid["ciphertext"] = serde_json::Value::String("not base64!".into());
+        assert!(serde_json::from_value::<EncryptedRecord>(invalid).is_err());
+
+        let mut wrong_len = value;
+        wrong_len["vault_id"] = serde_json::Value::String("AAAA".into());
+        assert!(serde_json::from_value::<EncryptedRecord>(wrong_len).is_err());
     }
 
     #[test]

@@ -57,3 +57,21 @@ pub fn identifiers() -> opaque_ke::Identifiers<'static> {
 pub fn protocol_params() -> ProtocolParams {
     ProtocolParams::v0_0_0()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opaque_ke::hybrid_array::{Array, typenum::U32};
+    use opaque_ke::ksf::Ksf;
+
+    #[test]
+    fn pnb_ksf_known_answer() {
+        let mut input = Array::<u8, U32>::default();
+        for (index, byte) in input.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let output = PnbKsf.hash(input).expect("ksf hash");
+        let hex: String = output.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, "a9355e05c909f5f212d23131e6ffe257af1fd548a3909cd20c0f3885ae03b8c9");
+    }
+}

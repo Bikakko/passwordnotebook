@@ -3,17 +3,21 @@ use std::error::Error;
 use pnb_client_core::{
     login_finish, login_start, registration_finish, registration_start,
 };
+use pnb_protocol::api::{
+    PutRecordRequest, PutRecordResponse, SetupFinishRequest, SetupFinishResponse, SetupMode,
+    encode_id_hex,
+};
 use pnb_protocol::envelope::{
     EncryptedRecord, MANIFEST_RECORD_ID, Operation, RecordKind, RecordMeta,
 };
 use pnb_protocol::keyslot::{KeySlot, KeySlotExpectation, SlotType};
 use pnb_protocol::random_array;
-use pnb_server::{MinimalServer, ServerLogConfig};
+use pnb_server::{ServerCore, ServerLogConfig};
 
 type LoginResult = Result<(String, zeroize::Zeroizing<Vec<u8>>), Box<dyn Error>>;
 
 fn login(
-    server: &mut MinimalServer,
+    server: &mut ServerCore,
     username: &str,
     password: &[u8],
     slot_type: SlotType,
@@ -22,7 +26,39 @@ fn login(
     let started = server.login_start(username, slot_type, &request)?;
     let finished = login_finish(pending, password, &started.message)?;
     let success = server.login_finish(&started.login_id, &finished.finalization)?;
-    Ok((success.session_token, finished.export_key))
+    Ok((success.access_token, finished.export_key))
+}
+
+fn put_record(
+    server: &mut ServerCore,
+    access_token: &str,
+    vault_id: [u8; 16],
+    base_manifest_version: u64,
+    base_version: u64,
+    record: EncryptedRecord,
+) -> Result<PutRecordResponse, Box<dyn Error>> {
+    let request = PutRecordRequest {
+        base_manifest_version,
+        base_version,
+        record,
+    };
+    let body = serde_json::to_vec(&request)?;
+    let reply = server.put_record(
+        access_token,
+        vault_id,
+        request.record.record_id,
+        &encode_id_hex(&request.record.mutation_id),
+        &body,
+    )?;
+    if reply.status != 200 {
+        return Err(format!(
+            "unexpected write status {}: {}",
+            reply.status,
+            String::from_utf8_lossy(&reply.body)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&reply.body)?)
 }
 
 fn slot_expectation(vault_id: [u8; 16], slot_type: SlotType) -> KeySlotExpectation {
@@ -37,7 +73,7 @@ fn slot_expectation(vault_id: [u8; 16], slot_type: SlotType) -> KeySlotExpectati
 
 fn main() -> Result<(), Box<dyn Error>> {
     let log_directory = ServerLogConfig::from_env().directory;
-    let mut server = MinimalServer::new()?;
+    let mut server = ServerCore::new()?;
     println!("   server log directory: {}", log_directory.display());
     let username = "alice";
     let password = b"correct horse battery staple";
@@ -45,12 +81,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("1. Authorized dual-credential setup");
     let (pending, request) = registration_start(password)?;
-    let started = server.register_start(username, SlotType::Master, None, &request)?;
+    let started = server.register_start(username, SlotType::Master, None, None, &request)?;
+    let setup_id = started.setup_id.clone();
+    let setup_token = started
+        .setup_token
+        .clone()
+        .ok_or("initial setup token missing")?;
     let registered = registration_finish(pending, password, &started.message)?;
     server.register_finish(
-        username,
+        &setup_id,
         SlotType::Master,
-        &started.setup_token,
+        &setup_token,
         &registered.upload,
     )?;
 
@@ -58,14 +99,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let recovery_started = server.register_start(
         username,
         SlotType::Recovery,
-        Some(&started.setup_token),
+        Some(&setup_id),
+        Some(&setup_token),
         &request,
     )?;
     let recovery_registered = registration_finish(pending, recovery, &recovery_started.message)?;
     server.register_finish(
-        username,
+        &setup_id,
         SlotType::Recovery,
-        &started.setup_token,
+        &setup_token,
         &recovery_registered.upload,
     )?;
 
@@ -102,12 +144,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         b"{\"categories\":[],\"tags\":[]}",
     )?;
-    server.setup_vault(
-        username,
-        &started.setup_token,
-        [master_slot, recovery_slot],
-        manifest,
+    let setup: SetupFinishResponse = server.setup_finish(
+        &setup_id,
+        &setup_token,
+        SetupFinishRequest {
+            mode: SetupMode::Empty,
+            vault_id,
+            slots: vec![master_slot, recovery_slot],
+            initial_manifest: Some(manifest),
+        },
     )?;
+    assert_eq!(setup.vault.current_revision, 1);
 
     println!("2. OPAQUE login and export-key/DEK unwrap");
     let (session, export_key) = login(&mut server, username, password, SlotType::Master)?;
@@ -131,8 +178,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let plaintext = b"{\"title\":\"GitHub\",\"password\":\"secret\"}";
     let record = EncryptedRecord::seal(&dek, meta, plaintext)?;
-    let revision = server.put_record(&session, 0, record)?;
-    let fetched = server.get_record(&session, &record_id)?;
+    let result = put_record(&mut server, &session, vault_id, 1, 0, record)?;
+    let revision = result.vault_revision;
+    let fetched = server.get_record(&session, vault_id, record_id)?;
     assert_eq!(fetched.open(&dek)?.as_slice(), plaintext);
     println!("   revision = {revision}, plaintext bytes = {}", plaintext.len());
 
@@ -142,7 +190,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dek_b = slot_b
         .open_dek_checked(&export_key_b, &slot_expectation(vault_id, SlotType::Master))?;
     assert_eq!(dek_b.as_ref(), &dek);
-    let fetched_b = server.get_record(&session_b, &record_id)?;
+    let fetched_b = server.get_record(&session_b, vault_id, record_id)?;
     assert_eq!(fetched_b.open(&dek_b)?.as_slice(), plaintext);
 
     println!("5. Recovery credential can also unlock the same DEK");
@@ -156,6 +204,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &dek
     );
 
-    println!("0.0.0 vertical slice OK: authorized setup + single password login/unlock + E2EE + CAS");
+    server.logout(&recovery_session)?;
+    println!("vertical slice OK: authorized setup + single password login/unlock + E2EE + CAS");
     Ok(())
 }
