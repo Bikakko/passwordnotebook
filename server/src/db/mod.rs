@@ -2,6 +2,7 @@
 
 mod migration;
 mod records;
+mod rotation;
 
 use std::collections::HashMap;
 use std::env;
@@ -55,6 +56,7 @@ struct PendingLogin {
 struct PendingReauth {
     account_id: [u8; 16],
     vault_id: [u8; 16],
+    session_id: [u8; 16],
     slot_type: SlotType,
     credential_generation: u64,
     purpose: MaintenancePurpose,
@@ -1685,6 +1687,7 @@ impl PostgresBackend {
                 PendingReauth {
                     account_id: auth.account_id,
                     vault_id: auth.vault_id,
+                    session_id: auth.session_id,
                     slot_type: request.slot_type,
                     credential_generation: generation.max(0) as u64,
                     purpose: request.purpose,
@@ -1719,7 +1722,10 @@ impl PostgresBackend {
             pending.remove(&request.login_id)
         }
         .ok_or(ServerError::InvalidLogin)?;
-        if pending.account_id != auth.account_id || pending.vault_id != auth.vault_id {
+        if pending.account_id != auth.account_id
+            || pending.vault_id != auth.vault_id
+            || pending.session_id != auth.session_id
+        {
             return Err(ServerError::InvalidLogin);
         }
         let finalization =
@@ -2096,6 +2102,49 @@ impl ServerBackend for PostgresBackend {
         PostgresBackend::reauth_finish(self, access_token, request).await
     }
 
+    async fn rotate_start(
+        &self,
+        access_token: &str,
+        maintenance_token: &str,
+        slot_type: SlotType,
+        request: &[u8],
+    ) -> Result<RotateStartResponse, ServerError> {
+        PostgresBackend::rotate_start(self, access_token, maintenance_token, slot_type, request)
+            .await
+    }
+
+    async fn rotate_finish(
+        &self,
+        access_token: &str,
+        maintenance_token: &str,
+        slot_type: SlotType,
+        request: RotateFinishRequest,
+    ) -> Result<RotateFinishResponse, ServerError> {
+        PostgresBackend::rotate_finish(self, access_token, maintenance_token, slot_type, request)
+            .await
+    }
+
+    async fn rotate_status(
+        &self,
+        access_token: &str,
+        slot_type: SlotType,
+        rotation_id: [u8; 16],
+    ) -> Result<RotateFinishResponse, ServerError> {
+        PostgresBackend::rotate_status(self, access_token, slot_type, rotation_id).await
+    }
+
+    async fn list_devices(&self, access_token: &str) -> Result<DevicesResponse, ServerError> {
+        PostgresBackend::list_devices(self, access_token).await
+    }
+
+    async fn delete_device(
+        &self,
+        access_token: &str,
+        session_id: [u8; 16],
+    ) -> Result<EmptyResponse, ServerError> {
+        PostgresBackend::delete_device(self, access_token, session_id).await
+    }
+
     async fn get_current_vault(&self, access_token: &str) -> Result<VaultSummary, ServerError> {
         PostgresBackend::get_current_vault(self, access_token).await
     }
@@ -2363,6 +2412,7 @@ pub(crate) fn purpose_name(purpose: MaintenancePurpose) -> &'static str {
     match purpose {
         MaintenancePurpose::Migration => "migration",
         MaintenancePurpose::Import => "import",
+        MaintenancePurpose::CredentialRotation => "credential_rotation",
     }
 }
 
@@ -2370,6 +2420,7 @@ pub(crate) fn purpose_from_str(value: &str) -> Result<MaintenancePurpose, Server
     match value {
         "migration" => Ok(MaintenancePurpose::Migration),
         "import" => Ok(MaintenancePurpose::Import),
+        "credential_rotation" => Ok(MaintenancePurpose::CredentialRotation),
         _ => Err(ServerError::Io("invalid maintenance purpose in database".into())),
     }
 }
@@ -3010,6 +3061,11 @@ async fn cleanup_expired_state(pool: &PgPool) -> Result<(), ServerError> {
     .execute(pool)
     .await
     .map_err(db_err)?;
+    sqlx::query("DELETE FROM credential_rotations WHERE updated_at <= $1")
+        .bind(now.saturating_sub(TERMINAL_OPERATION_RETENTION_SECONDS))
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
     sqlx::query(
         "DELETE FROM maintenance_sessions ms
          WHERE ms.expires_at <= $1

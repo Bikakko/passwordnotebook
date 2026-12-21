@@ -24,6 +24,7 @@ pub enum ServerError {
     LeaseExpired,
     ChunkHashMismatch,
     VaultNotFound,
+    SessionNotFound,
     VaultNotActive,
     MaintenanceInProgress,
     RecordNotFound,
@@ -76,6 +77,7 @@ impl ServerError {
             Self::LeaseExpired => "lease_expired",
             Self::ChunkHashMismatch => "chunk_hash_mismatch",
             Self::VaultNotFound => "vault_not_found",
+            Self::SessionNotFound => "session_not_found",
             Self::VaultNotActive => "vault_not_active",
             Self::MaintenanceInProgress => "maintenance_in_progress",
             Self::RecordNotFound => "record_not_found",
@@ -112,7 +114,10 @@ impl ServerError {
             | Self::CredentialGenerationChanged
             | Self::InvalidMaintenanceToken
             | Self::MaintenanceTokenExpired => 401,
-            Self::VaultNotFound | Self::RecordNotFound | Self::OperationNotFound => 404,
+            Self::VaultNotFound
+            | Self::RecordNotFound
+            | Self::OperationNotFound
+            | Self::SessionNotFound => 404,
             Self::BatchTooLarge | Self::PayloadTooLarge => 413,
             Self::MaintenanceInProgress => 423,
             Self::RateLimited { .. } => 429,
@@ -219,6 +224,7 @@ impl fmt::Display for ServerError {
             Self::LeaseExpired => f.write_str("maintenance lease expired"),
             Self::ChunkHashMismatch => f.write_str("chunk hash mismatch"),
             Self::VaultNotFound => f.write_str("vault not found"),
+            Self::SessionNotFound => f.write_str("session not found"),
             Self::VaultNotActive => f.write_str("vault is not active"),
             Self::MaintenanceInProgress => f.write_str("vault maintenance in progress"),
             Self::RecordNotFound => f.write_str("record not found"),

@@ -96,6 +96,37 @@ pub trait ServerBackend: Send + Sync {
         request: ReauthFinishRequest,
     ) -> Result<ReauthFinishResponse, ServerError>;
 
+    async fn rotate_start(
+        &self,
+        access_token: &str,
+        maintenance_token: &str,
+        slot_type: SlotType,
+        request: &[u8],
+    ) -> Result<RotateStartResponse, ServerError>;
+
+    async fn rotate_finish(
+        &self,
+        access_token: &str,
+        maintenance_token: &str,
+        slot_type: SlotType,
+        request: RotateFinishRequest,
+    ) -> Result<RotateFinishResponse, ServerError>;
+
+    async fn rotate_status(
+        &self,
+        access_token: &str,
+        slot_type: SlotType,
+        rotation_id: [u8; 16],
+    ) -> Result<RotateFinishResponse, ServerError>;
+
+    async fn list_devices(&self, access_token: &str) -> Result<DevicesResponse, ServerError>;
+
+    async fn delete_device(
+        &self,
+        access_token: &str,
+        session_id: [u8; 16],
+    ) -> Result<EmptyResponse, ServerError>;
+
     async fn get_current_vault(&self, access_token: &str) -> Result<VaultSummary, ServerError>;
 
     async fn get_vault(
@@ -369,6 +400,52 @@ impl ServerBackend for MemoryBackend {
     ) -> Result<ReauthFinishResponse, ServerError> {
         let mut core = self.core.lock().await;
         core.reauth_finish(access_token, request)
+    }
+
+    async fn rotate_start(
+        &self,
+        access_token: &str,
+        maintenance_token: &str,
+        slot_type: SlotType,
+        request: &[u8],
+    ) -> Result<RotateStartResponse, ServerError> {
+        let mut core = self.core.lock().await;
+        core.rotate_start(access_token, maintenance_token, slot_type, request)
+    }
+
+    async fn rotate_finish(
+        &self,
+        access_token: &str,
+        maintenance_token: &str,
+        slot_type: SlotType,
+        request: RotateFinishRequest,
+    ) -> Result<RotateFinishResponse, ServerError> {
+        let mut core = self.core.lock().await;
+        core.rotate_finish(access_token, maintenance_token, slot_type, request)
+    }
+
+    async fn rotate_status(
+        &self,
+        access_token: &str,
+        slot_type: SlotType,
+        rotation_id: [u8; 16],
+    ) -> Result<RotateFinishResponse, ServerError> {
+        let core = self.core.lock().await;
+        core.rotate_status(access_token, slot_type, rotation_id)
+    }
+
+    async fn list_devices(&self, access_token: &str) -> Result<DevicesResponse, ServerError> {
+        let core = self.core.lock().await;
+        core.list_devices(access_token)
+    }
+
+    async fn delete_device(
+        &self,
+        access_token: &str,
+        session_id: [u8; 16],
+    ) -> Result<EmptyResponse, ServerError> {
+        let mut core = self.core.lock().await;
+        core.delete_device(access_token, session_id)
     }
 
     async fn get_current_vault(&self, access_token: &str) -> Result<VaultSummary, ServerError> {

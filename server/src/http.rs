@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use pnb_protocol::api::*;
+use pnb_protocol::keyslot::SlotType;
 use pnb_protocol::random_array;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -128,6 +129,8 @@ fn rate_limit_class(path: &str) -> Option<&'static str> {
         Some("refresh")
     } else if path.starts_with("/v1/auth/opaque/") || path.starts_with("/v1/auth/reauth/") {
         Some("auth")
+    } else if path == "/v1/devices" || path.starts_with("/v1/devices/") {
+        Some("devices")
     } else if path.starts_with("/v1/setup/") {
         Some("setup")
     } else {
@@ -218,7 +221,24 @@ fn router_with_state(state: AppState, max_body_bytes: usize) -> Router {
         )
         .route("/v1/auth/refresh", post(refresh).layer(auth_limit()))
         .route("/v1/auth/logout", post(logout).layer(auth_limit()))
+        .route(
+            "/v1/auth/opaque/credentials/{slot_type}/rotate/start",
+            post(rotate_start).layer(auth_limit()),
+        )
+        .route(
+            "/v1/auth/opaque/credentials/{slot_type}/rotate/finish",
+            post(rotate_finish).layer(auth_limit()),
+        )
+        .route(
+            "/v1/auth/opaque/credentials/{slot_type}/rotate/{rotation_id}",
+            get(rotate_status).layer(auth_limit()),
+        )
         .route("/v1/account", delete(delete_account).layer(auth_limit()))
+        .route("/v1/devices", get(list_devices).layer(auth_limit()))
+        .route(
+            "/v1/devices/{session_id}",
+            delete(delete_device).layer(auth_limit()),
+        )
         .route("/v1/setup/{operation_id}", get(setup_status))
         .route(
             "/v1/setup/{operation_id}/finish",
@@ -281,7 +301,8 @@ fn router_with_state(state: AppState, max_body_bytes: usize) -> Router {
 fn path_may_use_access_token(path: &str) -> bool {
     !(path == "/v1/protocol/params"
         || path == "/v1/auth/refresh"
-        || path.starts_with("/v1/auth/opaque/")
+        || (path.starts_with("/v1/auth/opaque/")
+            && !path.starts_with("/v1/auth/opaque/credentials/"))
         || path.starts_with("/v1/setup/"))
 }
 
@@ -363,6 +384,8 @@ async fn access_log(
         || status == StatusCode::METHOD_NOT_ALLOWED
         || status == StatusCode::TOO_MANY_REQUESTS
         || status == StatusCode::PAYLOAD_TOO_LARGE
+        || (status == StatusCode::BAD_REQUEST
+            && raw_path.starts_with("/v1/auth/opaque/credentials/"))
     {
         None
     } else {
@@ -759,6 +782,95 @@ async fn reauth_finish(
     }
     .await;
     respond(result)
+}
+
+fn parse_path_slot_type(value: &str) -> Result<SlotType, ServerError> {
+    match value {
+        "master" => Ok(SlotType::Master),
+        "recovery" => Ok(SlotType::Recovery),
+        _ => Err(ServerError::InvalidInput("invalid slot type".into())),
+    }
+}
+
+async fn rotate_start(
+    State(state): State<AppState>,
+    Path(slot_type): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let token = require_bearer(&headers)?;
+        let maintenance = require_maintenance_token(&headers)?;
+        let slot_type = parse_path_slot_type(&slot_type)?;
+        let request: RotateStartRequest = parse_json(&body)?;
+        state
+            .backend
+            .rotate_start(&token, &maintenance, slot_type, &request.request)
+            .await
+    }
+    .await;
+    respond(result)
+}
+
+async fn rotate_finish(
+    State(state): State<AppState>,
+    Path(slot_type): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let token = require_bearer(&headers)?;
+        let maintenance = require_maintenance_token(&headers)?;
+        let slot_type = parse_path_slot_type(&slot_type)?;
+        let request: RotateFinishRequest = parse_json(&body)?;
+        state
+            .backend
+            .rotate_finish(&token, &maintenance, slot_type, request)
+            .await
+    }
+    .await;
+    respond(result)
+}
+
+async fn rotate_status(
+    State(state): State<AppState>,
+    Path((slot_type, rotation_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let result = async {
+        let token = require_bearer(&headers)?;
+        let slot_type = parse_path_slot_type(&slot_type)?;
+        let rotation_id = parse_id(&rotation_id)?;
+        state
+            .backend
+            .rotate_status(&token, slot_type, rotation_id)
+            .await
+    }
+    .await;
+    respond(result)
+}
+
+async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let result = async {
+        let token = require_bearer(&headers)?;
+        state.backend.list_devices(&token).await
+    }
+    .await;
+    respond(result)
+}
+
+async fn delete_device(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let result = async {
+        let token = require_bearer(&headers)?;
+        let session_id = parse_id(&session_id)?;
+        state.backend.delete_device(&token, session_id).await
+    }
+    .await;
+    respond(result.map(|_| EmptyResponse {}))
 }
 
 async fn get_current_vault(State(state): State<AppState>, headers: HeaderMap) -> Response {

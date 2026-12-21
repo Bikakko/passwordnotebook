@@ -275,6 +275,7 @@ pub struct RefreshResponse {
 pub enum MaintenancePurpose {
     Migration,
     Import,
+    CredentialRotation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +308,66 @@ pub struct ReauthFinishRequest {
 pub struct ReauthFinishResponse {
     pub maintenance_token: String,
     pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateStartRequest {
+    #[serde(with = "crate::base64_serde::vec_u8")]
+    pub request: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateStartResponse {
+    #[serde(with = "crate::base64_serde::array16")]
+    pub rotation_id: [u8; ID_LEN],
+    #[serde(with = "crate::base64_serde::vec_u8")]
+    pub message: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateFinishRequest {
+    #[serde(with = "crate::base64_serde::array16")]
+    pub rotation_id: [u8; ID_LEN],
+    #[serde(with = "crate::base64_serde::vec_u8")]
+    pub upload: Vec<u8>,
+    pub slot: KeySlot,
+    pub expected_credential_generation: u64,
+    pub expected_slot_generation: u64,
+    pub expected_key_version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateFinishResponse {
+    #[serde(with = "crate::base64_serde::array16")]
+    pub rotation_id: [u8; ID_LEN],
+    pub slot_type: SlotType,
+    pub vault: VaultSummary,
+    pub slot: KeySlot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSummary {
+    #[serde(with = "crate::base64_serde::array16")]
+    pub session_id: [u8; ID_LEN],
+    pub device_id: String,
+    pub device_name: String,
+    pub slot_type: SlotType,
+    pub current: bool,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refreshed_at: Option<u64>,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevicesResponse {
+    pub devices: Vec<DeviceSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,5 +732,86 @@ mod tests {
         );
         public_value["extra_public"] = serde_json::Value::Bool(true);
         assert!(serde_json::from_value::<PublicProtocolParams>(public_value).is_err());
+    }
+
+    #[test]
+    fn rotation_and_device_dtos_are_strict_and_base64() {
+        assert_eq!(
+            serde_json::to_string(&MaintenancePurpose::CredentialRotation).unwrap(),
+            "\"credential_rotation\""
+        );
+        let slot = KeySlot::seal_dek(
+            &[0x55; 64],
+            [7; ID_LEN],
+            SlotType::Master,
+            2,
+            1,
+            2,
+            &[0x66; 32],
+        )
+        .unwrap();
+        let finish = RotateFinishRequest {
+            rotation_id: [3; ID_LEN],
+            upload: vec![1, 2, 3],
+            slot: slot.clone(),
+            expected_credential_generation: 1,
+            expected_slot_generation: 1,
+            expected_key_version: 1,
+        };
+        let mut value = serde_json::to_value(&finish).unwrap();
+        assert!(value["rotation_id"].is_string());
+        assert!(value["upload"].is_string());
+        assert_eq!(
+            serde_json::from_value::<RotateFinishRequest>(value.clone()).unwrap(),
+            finish
+        );
+        value["extra"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<RotateFinishRequest>(value).is_err());
+
+        let response = RotateFinishResponse {
+            rotation_id: [3; ID_LEN],
+            slot_type: SlotType::Master,
+            vault: VaultSummary {
+                vault_id: [7; ID_LEN],
+                state: VaultState::Active,
+                current_revision: 1,
+                min_retained_revision: 0,
+                restore_epoch: [8; ID_LEN],
+                key_version: 1,
+                password_generation: 2,
+                recovery_generation: 1,
+            },
+            slot,
+        };
+        let mut value = serde_json::to_value(&response).unwrap();
+        assert!(value["rotation_id"].is_string());
+        assert_eq!(
+            serde_json::from_value::<RotateFinishResponse>(value.clone()).unwrap(),
+            response
+        );
+        value["slot"]["extra_slot"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<RotateFinishResponse>(value).is_err());
+
+        let device = DeviceSummary {
+            session_id: [4; ID_LEN],
+            device_id: "device-1".into(),
+            device_name: "Device One".into(),
+            slot_type: SlotType::Master,
+            current: true,
+            created_at: 10,
+            last_refreshed_at: None,
+            expires_at: 20,
+        };
+        let devices = DevicesResponse {
+            devices: vec![device],
+        };
+        let mut value = serde_json::to_value(&devices).unwrap();
+        assert!(value["devices"][0]["session_id"].is_string());
+        assert_eq!(
+            serde_json::from_value::<DevicesResponse>(value.clone()).unwrap(),
+            devices
+        );
+        value["devices"][0]["extra"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<DevicesResponse>(value).is_err());
     }
 }

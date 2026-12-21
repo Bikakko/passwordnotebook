@@ -475,6 +475,25 @@ async fn login_http(
     slot_type: SlotType,
     device_id: &str,
 ) -> (LoginFinishResponse, Zeroizing<Vec<u8>>) {
+    login_http_with_name(
+        client,
+        username,
+        password,
+        slot_type,
+        device_id,
+        "PostgreSQL Test Device",
+    )
+    .await
+}
+
+async fn login_http_with_name(
+    client: &Client,
+    username: &str,
+    password: &[u8],
+    slot_type: SlotType,
+    device_id: &str,
+    device_name: &str,
+) -> (LoginFinishResponse, Zeroizing<Vec<u8>>) {
     let (pending, request) = login_start(password).expect("login start");
     let login_started: LoginStartResponse = client
         .json(
@@ -503,7 +522,7 @@ async fn login_http(
                     login_id: login_started.login_id,
                     finalization: finished.finalization,
                     device_id: Some(device_id.into()),
-                    device_name: Some("PostgreSQL Test Device".into()),
+                    device_name: Some(device_name.into()),
                 })
                 .expect("serialize login finish"),
             ),
@@ -530,8 +549,18 @@ async fn reauth_maintenance(
     access: &str,
     purpose: MaintenancePurpose,
 ) -> ReauthFinishResponse {
+    reauth_maintenance_with_password(client, access, PASSWORD, SlotType::Master, purpose).await
+}
+
+async fn reauth_maintenance_with_password(
+    client: &Client,
+    access: &str,
+    password: &[u8],
+    slot_type: SlotType,
+    purpose: MaintenancePurpose,
+) -> ReauthFinishResponse {
     let auth = [bearer(access)];
-    let (pending, request) = login_start(PASSWORD).expect("reauth client start");
+    let (pending, request) = login_start(password).expect("reauth client start");
     let started: ReauthStartResponse = client
         .json(
             Method::POST,
@@ -539,7 +568,7 @@ async fn reauth_maintenance(
             &auth,
             Some(
                 serde_json::to_vec(&ReauthStartRequest {
-                    slot_type: SlotType::Master,
+                    slot_type,
                     request,
                     purpose,
                 })
@@ -548,7 +577,7 @@ async fn reauth_maintenance(
         )
         .await;
     let finished =
-        login_finish(pending, PASSWORD, &started.message).expect("reauth client finish");
+        login_finish(pending, password, &started.message).expect("reauth client finish");
     client
         .json(
             Method::POST,
@@ -2961,6 +2990,541 @@ async fn postgres_snapshot_isolation_and_cross_account_rejection() {
         .await;
     assert_eq!(bob_summary.vault_id, bob.vault_id);
     assert_eq!(bob_summary.current_revision, 1);
+
+    drop(client);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_credential_rotation_and_devices() {
+    const NEW_MASTER: &[u8] = b"rotated postgres master password";
+    const NEW_RECOVERY: &[u8] = b"rotated postgres recovery code";
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("rotation-devices");
+    let setup = setup_bytes();
+    let backend = connect_backend(&db.url, &log_dir, &setup).await;
+    let client = Client::new(build_router(&backend));
+    let vault = create_empty_vault(&client, "Alice").await;
+
+    let maint = reauth_maintenance_with_password(
+        &client,
+        &vault.access_token,
+        PASSWORD,
+        SlotType::Master,
+        MaintenancePurpose::CredentialRotation,
+    )
+    .await;
+    let (pending, request) = registration_start(NEW_MASTER).expect("rotation registration start");
+    let started: RotateStartResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/master/rotate/start",
+            &[bearer(&vault.access_token), maintenance(&maint.maintenance_token)],
+            Some(
+                serde_json::to_vec(&RotateStartRequest { request })
+                    .expect("serialize rotate start"),
+            ),
+        )
+        .await;
+    client
+        .error(
+            Method::GET,
+            &format!(
+                "/v1/auth/opaque/credentials/master/rotate/{}",
+                encode_id_hex(&started.rotation_id)
+            ),
+            &[bearer(&vault.access_token)],
+            None,
+            409,
+            "operation_state_conflict",
+        )
+        .await;
+    let registered = registration_finish(pending, NEW_MASTER, &started.message)
+        .expect("rotation registration finish");
+    let new_master_slot = KeySlot::seal_dek(
+        &registered.export_key,
+        vault.vault_id,
+        SlotType::Master,
+        2,
+        1,
+        2,
+        &vault.dek,
+    )
+    .expect("seal rotated master slot");
+    let rotated: RotateFinishResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/master/rotate/finish",
+            &[bearer(&vault.access_token), maintenance(&maint.maintenance_token)],
+            Some(
+                serde_json::to_vec(&RotateFinishRequest {
+                    rotation_id: started.rotation_id,
+                    upload: registered.upload,
+                    slot: new_master_slot.clone(),
+                    expected_credential_generation: 1,
+                    expected_slot_generation: 1,
+                    expected_key_version: 1,
+                })
+                .expect("serialize rotate finish"),
+            ),
+        )
+        .await;
+    assert_eq!(rotated.vault.password_generation, 2);
+    assert_eq!(rotated.vault.recovery_generation, 1);
+    assert_eq!(rotated.slot.credential_generation, 2);
+    assert_eq!(rotated.slot.slot_generation, 2);
+
+    client
+        .error(
+            Method::GET,
+            "/v1/vault",
+            &[bearer(&vault.access_token)],
+            None,
+            401,
+            "session_revoked",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            "/v1/auth/refresh",
+            &[],
+            Some(
+                serde_json::to_vec(&RefreshRequest {
+                    refresh_token: vault.refresh_token.clone(),
+                })
+                .expect("serialize revoked refresh"),
+            ),
+            401,
+            "session_revoked",
+        )
+        .await;
+    let (old_pending, old_request) = login_start(PASSWORD).expect("old password login start");
+    let old_started: LoginStartResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/login/start",
+            &[],
+            Some(
+                serde_json::to_vec(&LoginStartRequest {
+                    username: "Alice".into(),
+                    slot_type: SlotType::Master,
+                    request: old_request,
+                })
+                .expect("serialize old login start"),
+            ),
+        )
+        .await;
+    if let Ok(old_finished) = login_finish(old_pending, PASSWORD, &old_started.message) {
+        client
+            .error(
+                Method::POST,
+                "/v1/auth/opaque/login/finish",
+                &[],
+                Some(
+                    serde_json::to_vec(&LoginFinishRequest {
+                        login_id: old_started.login_id,
+                        finalization: old_finished.finalization,
+                        device_id: Some("pg-old-master".into()),
+                        device_name: Some("Old Master".into()),
+                    })
+                    .expect("serialize old login finish"),
+                ),
+                401,
+                "invalid_credentials",
+            )
+            .await;
+    }
+
+    let (new_master, new_master_export) = login_http_with_name(
+        &client,
+        "Alice",
+        NEW_MASTER,
+        SlotType::Master,
+        "pg-rotated-master",
+        "Rotated Master",
+    )
+    .await;
+    assert_eq!(
+        rotated
+            .slot
+            .open_dek(&new_master_export)
+            .expect("open rotated master slot")
+            .as_slice(),
+        vault.dek
+    );
+    let status: RotateFinishResponse = client
+        .json(
+            Method::GET,
+            &format!(
+                "/v1/auth/opaque/credentials/master/rotate/{}",
+                encode_id_hex(&rotated.rotation_id)
+            ),
+            &[bearer(&new_master.access_token)],
+            None,
+        )
+        .await;
+    assert_eq!(status, rotated);
+
+    let (old_recovery_session, _) = login_http_with_name(
+        &client,
+        "Alice",
+        RECOVERY,
+        SlotType::Recovery,
+        "pg-old-recovery",
+        "Old Recovery",
+    )
+    .await;
+    let rec_maint = reauth_maintenance_with_password(
+        &client,
+        &new_master.access_token,
+        NEW_MASTER,
+        SlotType::Master,
+        MaintenancePurpose::CredentialRotation,
+    )
+    .await;
+    let (rec_pending, rec_request) =
+        registration_start(NEW_RECOVERY).expect("recovery rotation registration start");
+    let rec_started: RotateStartResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/recovery/rotate/start",
+            &[
+                bearer(&new_master.access_token),
+                maintenance(&rec_maint.maintenance_token),
+            ],
+            Some(
+                serde_json::to_vec(&RotateStartRequest {
+                    request: rec_request,
+                })
+                .expect("serialize recovery rotate start"),
+            ),
+        )
+        .await;
+    let rec_registered = registration_finish(rec_pending, NEW_RECOVERY, &rec_started.message)
+        .expect("recovery rotation registration finish");
+    let new_recovery_slot = KeySlot::seal_dek(
+        &rec_registered.export_key,
+        vault.vault_id,
+        SlotType::Recovery,
+        2,
+        1,
+        2,
+        &vault.dek,
+    )
+    .expect("seal rotated recovery slot");
+    let rec_upload = rec_registered.upload.clone();
+    let rec_slot = new_recovery_slot.clone();
+    let (pending_master_login, pending_login_request) =
+        login_start(NEW_MASTER).expect("pending master login start");
+    let pending_login_started: LoginStartResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/login/start",
+            &[],
+            Some(
+                serde_json::to_vec(&LoginStartRequest {
+                    username: "Alice".into(),
+                    slot_type: SlotType::Master,
+                    request: pending_login_request,
+                })
+                .expect("serialize pending login start"),
+            ),
+        )
+        .await;
+    let (pending_master_reauth, pending_reauth_request) =
+        login_start(NEW_MASTER).expect("pending master reauth start");
+    let pending_reauth_started: ReauthStartResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/reauth/start",
+            &[bearer(&new_master.access_token)],
+            Some(
+                serde_json::to_vec(&ReauthStartRequest {
+                    slot_type: SlotType::Master,
+                    request: pending_reauth_request,
+                    purpose: MaintenancePurpose::CredentialRotation,
+                })
+                .expect("serialize pending reauth start"),
+            ),
+        )
+        .await;
+    let rec_rotated: RotateFinishResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/recovery/rotate/finish",
+            &[
+                bearer(&new_master.access_token),
+                maintenance(&rec_maint.maintenance_token),
+            ],
+            Some(
+                serde_json::to_vec(&RotateFinishRequest {
+                    rotation_id: rec_started.rotation_id,
+                    upload: rec_upload.clone(),
+                    slot: rec_slot.clone(),
+                    expected_credential_generation: 1,
+                    expected_slot_generation: 1,
+                    expected_key_version: 1,
+                })
+                .expect("serialize recovery rotate finish"),
+            ),
+        )
+        .await;
+    assert_eq!(rec_rotated.vault.password_generation, 2);
+    assert_eq!(rec_rotated.vault.recovery_generation, 2);
+    client
+        .error(
+            Method::POST,
+            "/v1/auth/opaque/credentials/recovery/rotate/finish",
+            &[
+                bearer(&new_master.access_token),
+                maintenance(&rec_maint.maintenance_token),
+            ],
+            Some(
+                serde_json::to_vec(&RotateFinishRequest {
+                    rotation_id: rec_started.rotation_id,
+                    upload: rec_upload,
+                    slot: rec_slot,
+                    expected_credential_generation: 99,
+                    expected_slot_generation: 1,
+                    expected_key_version: 1,
+                })
+                .expect("serialize mismatched recovery rotate finish"),
+            ),
+            409,
+            "operation_state_conflict",
+        )
+        .await;
+    let pending_login_finished = login_finish(
+        pending_master_login,
+        NEW_MASTER,
+        &pending_login_started.message,
+    )
+    .expect("pending master login client finish");
+    let pending_session: LoginFinishResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/login/finish",
+            &[],
+            Some(
+                serde_json::to_vec(&LoginFinishRequest {
+                    login_id: pending_login_started.login_id,
+                    finalization: pending_login_finished.finalization,
+                    device_id: Some("pg-pending-master".into()),
+                    device_name: Some("Pending Master".into()),
+                })
+                .expect("serialize pending login finish"),
+            ),
+        )
+        .await;
+    let pending_reauth_finished = login_finish(
+        pending_master_reauth,
+        NEW_MASTER,
+        &pending_reauth_started.message,
+    )
+    .expect("pending master reauth client finish");
+    let _: ReauthFinishResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/reauth/finish",
+            &[bearer(&new_master.access_token)],
+            Some(
+                serde_json::to_vec(&ReauthFinishRequest {
+                    login_id: pending_reauth_started.login_id,
+                    finalization: pending_reauth_finished.finalization,
+                })
+                .expect("serialize pending reauth finish"),
+            ),
+        )
+        .await;
+    let summary: VaultSummary = client
+        .json(
+            Method::GET,
+            "/v1/vault",
+            &[bearer(&new_master.access_token)],
+            None,
+        )
+        .await;
+    assert_eq!(summary.recovery_generation, 2);
+    client
+        .error(
+            Method::GET,
+            "/v1/vault",
+            &[bearer(&old_recovery_session.access_token)],
+            None,
+            401,
+            "session_revoked",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            "/v1/auth/refresh",
+            &[],
+            Some(
+                serde_json::to_vec(&RefreshRequest {
+                    refresh_token: old_recovery_session.refresh_token.clone(),
+                })
+                .expect("serialize old recovery refresh"),
+            ),
+            401,
+            "session_revoked",
+        )
+        .await;
+    let (new_recovery, new_recovery_export) = login_http_with_name(
+        &client,
+        "Alice",
+        NEW_RECOVERY,
+        SlotType::Recovery,
+        "pg-rotated-recovery",
+        "Rotated Recovery",
+    )
+    .await;
+    assert_eq!(
+        rec_rotated
+            .slot
+            .open_dek(&new_recovery_export)
+            .expect("open rotated recovery slot")
+            .as_slice(),
+        vault.dek
+    );
+
+    let (second_device, _) = login_http_with_name(
+        &client,
+        "Alice",
+        NEW_MASTER,
+        SlotType::Master,
+        "pg-second-device",
+        "Second Device",
+    )
+    .await;
+    let devices: DevicesResponse = client
+        .json(
+            Method::GET,
+            "/v1/devices",
+            &[bearer(&new_master.access_token)],
+            None,
+        )
+        .await;
+    assert_eq!(devices.devices.len(), 4);
+    assert_eq!(
+        devices
+            .devices
+            .iter()
+            .filter(|device| device.current)
+            .map(|device| device.session_id)
+            .collect::<Vec<_>>(),
+        vec![new_master.session_id]
+    );
+    assert!(devices.devices.iter().any(|device| {
+        device.session_id == second_device.session_id
+            && device.device_id == "pg-second-device"
+            && device.device_name == "Second Device"
+    }));
+    assert!(devices.devices.iter().any(|device| {
+        device.session_id == new_recovery.session_id && device.slot_type == SlotType::Recovery
+    }));
+    assert!(devices.devices.iter().any(|device| {
+        device.session_id == pending_session.session_id
+            && device.device_id == "pg-pending-master"
+    }));
+    client
+        .json::<EmptyResponse>(
+            Method::DELETE,
+            &format!("/v1/devices/{}", encode_id_hex(&second_device.session_id)),
+            &[bearer(&new_master.access_token)],
+            None,
+        )
+        .await;
+    client
+        .json::<EmptyResponse>(
+            Method::DELETE,
+            &format!("/v1/devices/{}", encode_id_hex(&second_device.session_id)),
+            &[bearer(&new_master.access_token)],
+            None,
+        )
+        .await;
+    client
+        .error(
+            Method::GET,
+            "/v1/vault",
+            &[bearer(&second_device.access_token)],
+            None,
+            401,
+            "session_revoked",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            "/v1/auth/refresh",
+            &[],
+            Some(
+                serde_json::to_vec(&RefreshRequest {
+                    refresh_token: second_device.refresh_token.clone(),
+                })
+                .expect("serialize removed device refresh"),
+            ),
+            401,
+            "session_revoked",
+        )
+        .await;
+    let bob = create_empty_vault(&client, "Bob").await;
+    client
+        .error(
+            Method::DELETE,
+            &format!("/v1/devices/{}", encode_id_hex(&new_recovery.session_id)),
+            &[bearer(&bob.access_token)],
+            None,
+            404,
+            "session_not_found",
+        )
+        .await;
+
+    let verify_pool = PgPool::connect(&db.url)
+        .await
+        .expect("connect verification pool");
+    let rotation_state: String = sqlx::query_scalar(
+        "SELECT state FROM credential_rotations WHERE id = $1",
+    )
+    .bind(rotated.rotation_id.as_slice())
+    .fetch_one(&verify_pool)
+    .await
+    .expect("rotation state");
+    assert_eq!(rotation_state, "active");
+    let stored_result: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT result FROM credential_rotations WHERE id = $1",
+    )
+    .bind(rotated.rotation_id.as_slice())
+    .fetch_one(&verify_pool)
+    .await
+    .expect("rotation result");
+    assert!(stored_result.is_some());
+    let slot_generations: Vec<i64> = sqlx::query_scalar(
+        "SELECT slot_generation FROM key_slots WHERE vault_id = $1 ORDER BY slot_type",
+    )
+    .bind(vault.vault_id.as_slice())
+    .fetch_all(&verify_pool)
+    .await
+    .expect("slot generations");
+    assert_eq!(slot_generations, vec![2, 2]);
+    let (active_credentials, revoked_credentials): (i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*) FILTER (WHERE c.status = 'active'),
+            COUNT(*) FILTER (WHERE c.status = 'revoked')
+         FROM auth_credentials c
+         JOIN accounts a ON a.id = c.account_id
+         WHERE a.username_normalized = 'alice'",
+    )
+    .fetch_one(&verify_pool)
+    .await
+    .expect("credential counts");
+    assert_eq!((active_credentials, revoked_credentials), (2, 2));
+    verify_pool.close().await;
 
     drop(client);
     backend.close().await;

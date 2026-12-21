@@ -10,6 +10,7 @@
 
 mod migration;
 mod records;
+mod rotation;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,6 +47,10 @@ pub(crate) const MAX_PENDING_PER_SUBJECT: usize = 64;
 pub(crate) const MAX_SETUPS: usize = 10_000;
 pub(crate) const MAX_SESSIONS: usize = 100_000;
 pub(crate) const MAX_MAINTENANCE_SESSIONS: usize = 100_000;
+pub(crate) const MAX_DEVICE_LIST: usize = 1_000;
+pub(crate) const MAX_CREDENTIAL_ROTATIONS: usize = 10_000;
+pub(crate) const MAX_CREDENTIAL_ROTATIONS_PER_ACCOUNT: usize = 64;
+pub(crate) const CREDENTIAL_ROTATION_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 const MAX_CONFIG_TTL_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
 const CLEANUP_INTERVAL_SECONDS: u64 = 60;
 const MIGRATION_TERMINAL_RETENTION_SECONDS: u64 = 24 * 60 * 60;
@@ -258,6 +263,29 @@ struct Vault {
     idempotency: HashMap<[u8; 16], IdempotencyEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RotationState {
+    Staged,
+    Active,
+    Aborted,
+}
+
+#[derive(Clone, Debug)]
+struct CredentialRotation {
+    id: [u8; 16],
+    account_id: [u8; 16],
+    vault_id: [u8; 16],
+    slot_type: SlotType,
+    state: RotationState,
+    expected_credential_generation: u64,
+    expected_slot_generation: u64,
+    expected_key_version: u64,
+    request_hash: Option<[u8; 32]>,
+    result: Option<RotateFinishResponse>,
+    updated_at: u64,
+    consumed_at: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 struct Session {
     id: [u8; 16],
@@ -266,6 +294,7 @@ struct Session {
     device_id: String,
     device_name: String,
     family_id: [u8; 16],
+    created_at: u64,
     access_token_hash: [u8; 32],
     access_token_expires_at: u64,
     refresh_token_hash: [u8; 32],
@@ -319,6 +348,7 @@ struct PendingLogin {
 struct PendingReauth {
     account_id: [u8; 16],
     vault_id: [u8; 16],
+    session_id: [u8; 16],
     slot_type: SlotType,
     credential_generation: u64,
     purpose: MaintenancePurpose,
@@ -376,6 +406,7 @@ pub struct ServerCore {
     pending_reauths: HashMap<String, PendingReauth>,
     migrations: HashMap<[u8; 16], MigrationOperation>,
     active_migration_by_vault: HashMap<[u8; 16], [u8; 16]>,
+    credential_rotations: HashMap<[u8; 16], CredentialRotation>,
     last_cleanup_at: u64,
     logger: ServerLogger,
 }
@@ -413,6 +444,7 @@ impl ServerCore {
             pending_reauths: HashMap::new(),
             migrations: HashMap::new(),
             active_migration_by_vault: HashMap::new(),
+            credential_rotations: HashMap::new(),
             last_cleanup_at: 0,
             logger,
         };
@@ -1196,6 +1228,7 @@ impl ServerCore {
                 device_id: device_id.clone(),
                 device_name: device_name.clone(),
                 family_id,
+                created_at: now,
                 access_token_hash,
                 access_token_expires_at: access_expires_at,
                 refresh_token_hash,
@@ -1498,6 +1531,8 @@ impl ServerCore {
         self.migrations.retain(|id, _| !migration_ids.contains(id));
         self.active_migration_by_vault
             .retain(|_, id| !migration_ids.contains(id));
+        self.credential_rotations
+            .retain(|_, rotation| rotation.account_id != auth.account_id);
         self.vaults.remove(&vault_id);
         self.accounts.remove(&auth.account_id);
         self.accounts_by_username.remove(&username);
@@ -1597,6 +1632,7 @@ impl ServerCore {
             PendingReauth {
                 account_id: auth.account_id,
                 vault_id: auth.vault_id,
+                session_id: auth.session_id,
                 slot_type: request.slot_type,
                 credential_generation: credential.credential_generation,
                 purpose: request.purpose,
@@ -1631,6 +1667,7 @@ impl ServerCore {
         if pending.expires_at <= now
             || pending.account_id != auth.account_id
             || pending.vault_id != auth.vault_id
+            || pending.session_id != auth.session_id
         {
             return Err(ServerError::InvalidLogin);
         }
@@ -2006,6 +2043,9 @@ impl ServerCore {
             self.active_migration_by_vault
                 .retain(|_, id| !expired_migrations.contains(id));
         }
+        let rotation_cutoff = now.saturating_sub(CREDENTIAL_ROTATION_RETENTION_SECONDS);
+        self.credential_rotations
+            .retain(|_, rotation| rotation.updated_at > rotation_cutoff);
         self.last_cleanup_at = now;
     }
 

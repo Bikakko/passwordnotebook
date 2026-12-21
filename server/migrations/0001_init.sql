@@ -267,7 +267,7 @@ CREATE TABLE maintenance_sessions (
     session_epoch BIGINT NOT NULL DEFAULT 1 CHECK (session_epoch > 0),
     account_id BYTEA NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     vault_id BYTEA NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
-    purpose TEXT NOT NULL CHECK (purpose IN ('migration', 'import')),
+    purpose TEXT NOT NULL CHECK (purpose IN ('migration', 'import', 'credential_rotation')),
     slot_type SMALLINT NOT NULL CHECK (slot_type IN (1, 2)),
     credential_generation BIGINT NOT NULL CHECK (credential_generation > 0),
     token_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
@@ -290,8 +290,9 @@ CREATE TABLE credential_rotations (
     expected_credential_generation BIGINT NOT NULL,
     expected_slot_generation BIGINT NOT NULL,
     expected_key_version BIGINT NOT NULL,
-    staged_registration BYTEA NOT NULL,
-    staged_wrapped_dek BYTEA NOT NULL CHECK (octet_length(staged_wrapped_dek) = 48),
+    staged_registration BYTEA,
+    staged_wrapped_dek BYTEA CHECK (staged_wrapped_dek IS NULL OR octet_length(staged_wrapped_dek) = 48),
+    request_hash BYTEA CHECK (request_hash IS NULL OR octet_length(request_hash) = 32),
     result BYTEA,
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
@@ -301,6 +302,8 @@ CREATE TABLE credential_rotations (
 CREATE UNIQUE INDEX credential_rotations_one_staged_idx
     ON credential_rotations (vault_id, slot_type)
     WHERE state = 'staged';
+CREATE INDEX credential_rotations_account_idx
+    ON credential_rotations (account_id);
 
 CREATE TABLE oprf_recovery_tickets (
     id BYTEA PRIMARY KEY CHECK (octet_length(id) = 16),

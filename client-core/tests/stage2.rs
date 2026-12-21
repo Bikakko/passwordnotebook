@@ -1199,3 +1199,491 @@ fn duplicate_vault_id_is_rejected_and_provisioning_account_can_be_deleted() {
     drop(server);
     let _ = std::fs::remove_dir_all(&log_dir);
 }
+
+fn try_login_named(
+    server: &mut ServerCore,
+    username: &str,
+    password: &[u8],
+    slot_type: SlotType,
+    device_id: &str,
+    device_name: &str,
+) -> Result<(LoginFinishResponse, Zeroizing<Vec<u8>>), ServerError> {
+    let (pending, request) = login_start(password).expect("login start");
+    let started = server.login_start(username, slot_type, &request)?;
+    let finished = match login_finish(pending, password, &started.message) {
+        Ok(finished) => finished,
+        Err(_) => return Err(ServerError::InvalidCredentials),
+    };
+    let login = server.login_finish_with_device(
+        &started.login_id,
+        &finished.finalization,
+        Some(device_id),
+        Some(device_name),
+    )?;
+    Ok((login, finished.export_key))
+}
+
+fn reauth_for_purpose(
+    server: &mut ServerCore,
+    access_token: &str,
+    password: &[u8],
+    purpose: MaintenancePurpose,
+) -> Result<ReauthFinishResponse, ServerError> {
+    let (pending, request) = login_start(password).expect("reauth start");
+    let started = server.reauth_start(
+        access_token,
+        ReauthStartRequest {
+            slot_type: SlotType::Master,
+            request,
+            purpose,
+        },
+    )?;
+    let finished = match login_finish(pending, password, &started.message) {
+        Ok(finished) => finished,
+        Err(_) => return Err(ServerError::InvalidCredentials),
+    };
+    server.reauth_finish(
+        access_token,
+        ReauthFinishRequest {
+            login_id: started.login_id,
+            finalization: finished.finalization,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_rotation(
+    server: &mut ServerCore,
+    access_token: &str,
+    maintenance_token: &str,
+    slot_type: SlotType,
+    password: &[u8],
+    vault_id: [u8; 16],
+    dek: &[u8; 32],
+    credential_generation: u64,
+    slot_generation: u64,
+    key_version: u64,
+) -> RotateFinishResponse {
+    let (pending, request) = registration_start(password).expect("rotation registration start");
+    let started = server
+        .rotate_start(access_token, maintenance_token, slot_type, &request)
+        .expect("server rotate start");
+    assert_eq!(
+        server.rotate_status(access_token, slot_type, started.rotation_id),
+        Err(ServerError::OperationStateConflict)
+    );
+    let registered =
+        registration_finish(pending, password, &started.message).expect("rotation finish client");
+    let slot = KeySlot::seal_dek(
+        &registered.export_key,
+        vault_id,
+        slot_type,
+        credential_generation,
+        key_version,
+        slot_generation,
+        dek,
+    )
+    .expect("seal rotated slot");
+    server
+        .rotate_finish(
+            access_token,
+            maintenance_token,
+            slot_type,
+            RotateFinishRequest {
+                rotation_id: started.rotation_id,
+                upload: registered.upload,
+                slot,
+                expected_credential_generation: credential_generation - 1,
+                expected_slot_generation: slot_generation - 1,
+                expected_key_version: key_version,
+            },
+        )
+        .expect("server rotate finish")
+}
+
+#[test]
+fn credential_rotation_and_device_management() {
+    const NEW_MASTER: &[u8] = b"rotated master password for tests";
+    const NEW_RECOVERY: &[u8] = b"rotated recovery code for tests";
+    let (mut server, log_dir) = new_server("rotation-devices", ServerConfig::default());
+    let fixture = setup_empty(&mut server, "Alice");
+    let vault_id = fixture.vault_id;
+    let dek = fixture.dek;
+    let initial_access = fixture.access_token.clone();
+    let initial_refresh = fixture.refresh_token.clone();
+
+    let migration_maint = reauth_for_purpose(
+        &mut server,
+        &initial_access,
+        PASSWORD,
+        MaintenancePurpose::Migration,
+    )
+    .expect("migration reauth")
+    .maintenance_token;
+    let (pending, request) = registration_start(NEW_MASTER).expect("rotation registration start");
+    assert_eq!(
+        server.rotate_start(
+            &initial_access,
+            &migration_maint,
+            SlotType::Master,
+            &request,
+        ),
+        Err(ServerError::InvalidMaintenanceToken)
+    );
+    drop(pending);
+
+    let rotation_maint = reauth_for_purpose(
+        &mut server,
+        &initial_access,
+        PASSWORD,
+        MaintenancePurpose::CredentialRotation,
+    )
+    .expect("rotation reauth")
+    .maintenance_token;
+    let master_rotated = finish_rotation(
+        &mut server,
+        &initial_access,
+        &rotation_maint,
+        SlotType::Master,
+        NEW_MASTER,
+        vault_id,
+        &dek,
+        2,
+        2,
+        1,
+    );
+    assert_eq!(master_rotated.vault.password_generation, 2);
+    assert_eq!(master_rotated.vault.recovery_generation, 1);
+    assert_eq!(master_rotated.slot.credential_generation, 2);
+    assert_eq!(master_rotated.slot.slot_generation, 2);
+    assert_eq!(
+        server.get_vault(&initial_access, vault_id),
+        Err(ServerError::SessionRevoked)
+    );
+    assert_eq!(
+        server.refresh(&initial_refresh),
+        Err(ServerError::SessionRevoked)
+    );
+    assert_eq!(
+        try_login_named(
+            &mut server,
+            "Alice",
+            PASSWORD,
+            SlotType::Master,
+            "old-master-device",
+            "Old Master"
+        ),
+        Err(ServerError::InvalidCredentials)
+    );
+    let (new_master, new_master_export) = try_login_named(
+        &mut server,
+        "Alice",
+        NEW_MASTER,
+        SlotType::Master,
+        "new-master-device",
+        "New Master",
+    )
+    .expect("login with rotated master");
+    assert_eq!(new_master.device_id, "new-master-device");
+    assert_eq!(
+        master_rotated
+            .slot
+            .open_dek(&new_master_export)
+            .expect("open rotated slot")
+            .as_slice(),
+        dek
+    );
+    assert_eq!(
+        server.rotate_status(
+            &new_master.access_token,
+            SlotType::Master,
+            master_rotated.rotation_id
+        ),
+        Ok(master_rotated.clone())
+    );
+
+    let (recovery_session, _) = try_login_named(
+        &mut server,
+        "Alice",
+        RECOVERY,
+        SlotType::Recovery,
+        "recovery-device",
+        "Recovery Device",
+    )
+    .expect("recovery login");
+    let recovery_maint = reauth_for_purpose(
+        &mut server,
+        &new_master.access_token,
+        NEW_MASTER,
+        MaintenancePurpose::CredentialRotation,
+    )
+    .expect("recovery rotation reauth")
+    .maintenance_token;
+    let (pending_master_login, pending_login_request) =
+        login_start(NEW_MASTER).expect("pending master login");
+    let pending_login_started = server
+        .login_start("Alice", SlotType::Master, &pending_login_request)
+        .expect("pending server login start");
+    let (pending_master_reauth, pending_reauth_request) =
+        login_start(NEW_MASTER).expect("pending master reauth");
+    let pending_reauth_started = server
+        .reauth_start(
+            &new_master.access_token,
+            ReauthStartRequest {
+                slot_type: SlotType::Master,
+                request: pending_reauth_request,
+                purpose: MaintenancePurpose::CredentialRotation,
+            },
+        )
+        .expect("pending server reauth start");
+    let recovery_rotated = finish_rotation(
+        &mut server,
+        &new_master.access_token,
+        &recovery_maint,
+        SlotType::Recovery,
+        NEW_RECOVERY,
+        vault_id,
+        &dek,
+        2,
+        2,
+        1,
+    );
+    assert_eq!(recovery_rotated.vault.password_generation, 2);
+    assert_eq!(recovery_rotated.vault.recovery_generation, 2);
+    assert!(server.get_vault(&new_master.access_token, vault_id).is_ok());
+    assert_eq!(
+        server.get_vault(&recovery_session.access_token, vault_id),
+        Err(ServerError::SessionRevoked)
+    );
+    assert_eq!(
+        try_login_named(
+            &mut server,
+            "Alice",
+            RECOVERY,
+            SlotType::Recovery,
+            "old-recovery-device",
+            "Old Recovery"
+        ),
+        Err(ServerError::InvalidCredentials)
+    );
+    let (new_recovery, new_recovery_export) = try_login_named(
+        &mut server,
+        "Alice",
+        NEW_RECOVERY,
+        SlotType::Recovery,
+        "new-recovery-device",
+        "New Recovery",
+    )
+    .expect("login with rotated recovery");
+    assert_eq!(
+        recovery_rotated
+            .slot
+            .open_dek(&new_recovery_export)
+            .expect("open rotated recovery slot")
+            .as_slice(),
+        dek
+    );
+    assert_eq!(
+        server.rotate_finish(
+            &new_master.access_token,
+            &recovery_maint,
+            SlotType::Recovery,
+            RotateFinishRequest {
+                rotation_id: recovery_rotated.rotation_id,
+                upload: vec![9],
+                slot: recovery_rotated.slot.clone(),
+                expected_credential_generation: 1,
+                expected_slot_generation: 1,
+                expected_key_version: 1,
+            },
+        ),
+        Err(ServerError::OperationStateConflict)
+    );
+    let pending_login_finished = login_finish(
+        pending_master_login,
+        NEW_MASTER,
+        &pending_login_started.message,
+    )
+    .expect("pending master login finish");
+    let pending_session = server
+        .login_finish_with_device(
+            &pending_login_started.login_id,
+            &pending_login_finished.finalization,
+            Some("pending-master-device"),
+            Some("Pending Master"),
+        )
+        .expect("master login pending survives recovery rotation");
+    let pending_reauth_finished = login_finish(
+        pending_master_reauth,
+        NEW_MASTER,
+        &pending_reauth_started.message,
+    )
+    .expect("pending master reauth finish");
+    server
+        .reauth_finish(
+            &new_master.access_token,
+            ReauthFinishRequest {
+                login_id: pending_reauth_started.login_id,
+                finalization: pending_reauth_finished.finalization,
+            },
+        )
+        .expect("master reauth pending survives recovery rotation");
+    let slots = server
+        .get_key_slots(&new_master.access_token, vault_id)
+        .expect("key slots");
+    let master_slot = slots
+        .slots
+        .iter()
+        .find(|slot| slot.slot_type == SlotType::Master)
+        .expect("master slot");
+    let recovery_slot = slots
+        .slots
+        .iter()
+        .find(|slot| slot.slot_type == SlotType::Recovery)
+        .expect("recovery slot");
+    assert_eq!(master_slot.slot_generation, 2);
+    assert_eq!(recovery_slot.slot_generation, 2);
+    assert_eq!(
+        master_slot
+            .open_dek(&new_master_export)
+            .expect("master slot still opens")
+            .as_slice(),
+        dek
+    );
+
+    let reauth_pending = reauth_for_purpose(
+        &mut server,
+        &new_master.access_token,
+        NEW_MASTER,
+        MaintenancePurpose::CredentialRotation,
+    )
+    .expect("supersede reauth")
+    .maintenance_token;
+    let (pending_a, request_a) = registration_start(b"third master password").expect("start a");
+    let started_a = server
+        .rotate_start(
+            &new_master.access_token,
+            &reauth_pending,
+            SlotType::Master,
+            &request_a,
+        )
+        .expect("start a");
+    let (pending_b, request_b) = registration_start(b"fourth master password").expect("start b");
+    let started_b = server
+        .rotate_start(
+            &new_master.access_token,
+            &reauth_pending,
+            SlotType::Master,
+            &request_b,
+        )
+        .expect("start b");
+    let registered_a = registration_finish(
+        pending_a,
+        b"third master password",
+        &started_a.message,
+    )
+    .expect("finish client a");
+    let stale_slot = KeySlot::seal_dek(
+        &registered_a.export_key,
+        vault_id,
+        SlotType::Master,
+        3,
+        1,
+        3,
+        &dek,
+    )
+    .expect("stale slot");
+    assert_eq!(
+        server.rotate_finish(
+            &new_master.access_token,
+            &reauth_pending,
+            SlotType::Master,
+            RotateFinishRequest {
+                rotation_id: started_a.rotation_id,
+                upload: registered_a.upload,
+                slot: stale_slot,
+                expected_credential_generation: 2,
+                expected_slot_generation: 2,
+                expected_key_version: 1,
+            },
+        ),
+        Err(ServerError::OperationStateConflict)
+    );
+    assert_eq!(
+        server.rotate_status(
+            &new_master.access_token,
+            SlotType::Master,
+            started_a.rotation_id
+        ),
+        Err(ServerError::OperationStateConflict)
+    );
+    drop(started_b);
+    drop(pending_b);
+
+    let (second_device, _) = try_login_named(
+        &mut server,
+        "Alice",
+        NEW_MASTER,
+        SlotType::Master,
+        "second-device",
+        "Second Device",
+    )
+    .expect("second device login");
+    let devices = server
+        .list_devices(&new_master.access_token)
+        .expect("list devices");
+    assert_eq!(devices.devices.len(), 4);
+    assert_eq!(
+        devices
+            .devices
+            .iter()
+            .filter(|device| device.current)
+            .map(|device| device.session_id)
+            .collect::<Vec<_>>(),
+        vec![new_master.session_id]
+    );
+    assert!(devices.devices.iter().any(|device| {
+        device.session_id == second_device.session_id
+            && device.device_id == "second-device"
+            && device.device_name == "Second Device"
+    }));
+    assert!(devices.devices.iter().any(|device| {
+        device.session_id == new_recovery.session_id && device.slot_type == SlotType::Recovery
+    }));
+    assert!(devices.devices.iter().any(|device| {
+        device.session_id == pending_session.session_id && device.device_id == "pending-master-device"
+    }));
+    server
+        .delete_device(&new_master.access_token, second_device.session_id)
+        .expect("delete second device");
+    assert_eq!(
+        server.get_vault(&second_device.access_token, vault_id),
+        Err(ServerError::SessionRevoked)
+    );
+    assert_eq!(
+        server.refresh(&second_device.refresh_token),
+        Err(ServerError::SessionRevoked)
+    );
+    assert_eq!(
+        server.delete_device(&new_master.access_token, second_device.session_id),
+        Ok(EmptyResponse {})
+    );
+    let devices_after = server
+        .list_devices(&new_master.access_token)
+        .expect("list devices after delete");
+    assert!(
+        !devices_after
+            .devices
+            .iter()
+            .any(|device| device.session_id == second_device.session_id)
+    );
+
+    let bob_fixture = setup_empty(&mut server, "Bob");
+    assert_eq!(
+        server.delete_device(&bob_fixture.access_token, new_recovery.session_id),
+        Err(ServerError::SessionNotFound)
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&log_dir);
+}

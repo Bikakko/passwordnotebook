@@ -706,6 +706,21 @@ async fn http_vertical_slice_setup_login_sync_refresh_and_logs() {
         )
         .await;
 
+    // Path validation failures under rotation routes also skip token lookup in logs.
+    client
+        .error(
+            Method::POST,
+            "/v1/auth/opaque/credentials/invalid/rotate/start",
+            &[
+                ("authorization", format!("Bearer {}", refreshed.access_token)),
+                ("x-maintenance-token", "fake".into()),
+            ],
+            None,
+            400,
+            "invalid_input",
+        )
+        .await;
+
     // Percent-encoded paths are rejected before authentication and must not resolve tokens in logs.
     client
         .error(
@@ -766,6 +781,16 @@ async fn http_vertical_slice_setup_login_sync_refresh_and_logs() {
         .expect("percent-encoded request log");
     assert!(!percent_log.contains("\"account_id\""));
     assert!(!percent_log.contains("\"device_id\""));
+    let invalid_rotation_log = logs
+        .lines()
+        .find(|line| {
+            line.contains("\"event\":\"http_request\"")
+                && line.contains("/rotate/start")
+                && line.contains("\"status\":400")
+        })
+        .expect("invalid rotation request log");
+    assert!(!invalid_rotation_log.contains("\"account_id\""));
+    assert!(!invalid_rotation_log.contains("\"device_id\""));
     for secret in [
         access.as_str(),
         refresh.as_str(),

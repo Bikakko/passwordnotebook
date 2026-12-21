@@ -900,5 +900,6 @@ fn maintenance_purpose_name(purpose: MaintenancePurpose) -> &'static str {
     match purpose {
         MaintenancePurpose::Migration => "migration",
         MaintenancePurpose::Import => "import",
+        MaintenancePurpose::CredentialRotation => "credential_rotation",
     }
 }
