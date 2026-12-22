@@ -8,15 +8,26 @@
 pub mod api;
 pub mod error;
 pub mod flows;
+pub mod record_codec;
 pub mod secret_store;
 pub mod session;
 pub mod transport;
 pub mod vault_keys;
+pub mod write;
 pub mod ws;
 
 pub use api::{
     LoginSession, LoginTokens, ReauthResult, RefreshTokens, RemoteClient, SecretString,
     SetupFinish, SetupStart, WsTicket,
+};
+pub use record_codec::{
+    DecodedRecord, EntryPayload, ManifestPayload, PurgeTombstonePayload, RecordCodec,
+    SharedSettings, open_record, read_current_record, seal_entry, seal_manifest,
+    seal_purge_tombstone,
+};
+pub use write::{
+    BatchChangeInput, ConflictKind, MutationResult, PreparedMutation, WriteConflict,
+    WriteOutcome,
 };
 pub use error::{
     ApiError, ClientError, TransportError, TransportErrorKind, WsCloseReason, WsError, codes,

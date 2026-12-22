@@ -9,22 +9,29 @@ use std::fmt;
 
 use pnb_protocol::ID_LEN;
 use pnb_protocol::api::{
-    DeleteAccountRequest, DevicesResponse, EmptyResponse, KeySlotsResponse, LoginFinishRequest,
-    LoginFinishResponse, LoginStartRequest, LoginStartResponse, PublicProtocolParams,
+    BatchWriteRequest, BatchWriteResponse, DeleteAccountRequest, DeltaResponse, DevicesResponse,
+    EmptyResponse, KeySlotsResponse, LoginFinishRequest, LoginFinishResponse, LoginStartRequest,
+    LoginStartResponse, PublicProtocolParams, PutRecordRequest, PutRecordResponse,
     ReauthFinishRequest, ReauthFinishResponse, ReauthStartRequest, ReauthStartResponse,
     RefreshRequest, RefreshResponse, RegisterFinishRequest, RegisterStartRequest,
     RegisterStartResponse, RotateFinishRequest, RotateFinishResponse, RotateStartRequest,
     RotateStartResponse, SetupFinishRequest, SetupFinishResponse, SetupStatusResponse,
-    VaultSummary, WsTicketRequest, WsTicketResponse, decode_id_hex, encode_id_hex,
+    SnapshotResponse, VaultSummary, WsTicketRequest, WsTicketResponse, decode_id_hex,
+    encode_id_hex,
 };
+use pnb_protocol::envelope::EncryptedRecord;
 use pnb_protocol::keyslot::SlotType;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::ClientError;
 use crate::transport::{
-    HttpTransport, Method, RemoteEndpoint, RequestOptions, RetryMode, TransportConfig,
+    DataQuery, HttpTransport, Method, RemoteEndpoint, RequestOptions, RetryMode, TransportConfig,
 };
 use crate::validate_public_protocol_params;
+use crate::write::{
+    ExpectedRecord, WriteOutcome, classify_batch_response, classify_put_response,
+    encode_batch_request, encode_put_request,
+};
 use crate::ws::WsClient;
 
 const REDACTED: &str = "<redacted>";
@@ -823,6 +830,156 @@ impl RemoteClient {
         self.transport
             .send_no_body(Method::GET, &path, RequestOptions::new().bearer(access_token))
             .await
+    }
+
+    /// `GET /v1/vault/{vault_id}/records/{record_id}` (Bearer access token,
+    /// safe GET retry).
+    pub async fn get_record(
+        &self,
+        access_token: &str,
+        vault_id: [u8; ID_LEN],
+        record_id: [u8; ID_LEN],
+    ) -> Result<EncryptedRecord, ClientError> {
+        let path = format!(
+            "/v1/vault/{}/records/{}",
+            encode_id_hex(&vault_id),
+            encode_id_hex(&record_id)
+        );
+        let record: EncryptedRecord = self
+            .transport
+            .send_no_body(
+                Method::GET,
+                &path,
+                RequestOptions::new().bearer(access_token),
+            )
+            .await?;
+        if record.vault_id != vault_id || record.record_id != record_id {
+            return Err(ClientError::InvalidResponse(
+                "record response does not match request",
+            ));
+        }
+        Ok(record)
+    }
+
+    /// `GET /v1/vault/{vault_id}/records/snapshot` with the fixed typed query
+    /// `snapshot_revision=<u64>[&after_record_id=<hex>&]limit=<u32>` (safe
+    /// GET retry). The token stays in the `Authorization` header; `limit` must
+    /// be positive.
+    pub async fn snapshot(
+        &self,
+        access_token: &str,
+        vault_id: [u8; ID_LEN],
+        snapshot_revision: u64,
+        after_record_id: Option<[u8; ID_LEN]>,
+        limit: u32,
+    ) -> Result<SnapshotResponse, ClientError> {
+        let path = format!(
+            "/v1/vault/{}/records/snapshot",
+            encode_id_hex(&vault_id)
+        );
+        let query = DataQuery::Snapshot {
+            snapshot_revision,
+            after_record_id,
+            limit,
+        };
+        self.transport
+            .send_get_data(
+                &path,
+                &query,
+                RequestOptions::new().bearer(access_token),
+            )
+            .await
+    }
+
+    /// `GET /v1/vault/{vault_id}/records/delta` with the fixed typed query
+    /// `since=<u64>&limit=<u32>` (safe GET retry). `limit` must be positive.
+    pub async fn delta(
+        &self,
+        access_token: &str,
+        vault_id: [u8; ID_LEN],
+        since: u64,
+        limit: u32,
+    ) -> Result<DeltaResponse, ClientError> {
+        let path = format!("/v1/vault/{}/records/delta", encode_id_hex(&vault_id));
+        let query = DataQuery::Delta { since, limit };
+        self.transport
+            .send_get_data(
+                &path,
+                &query,
+                RequestOptions::new().bearer(access_token),
+            )
+            .await
+    }
+
+    /// `PUT /v1/vault/{vault_id}/records/{record_id}` with the locally
+    /// validated, once-serialized body and `Idempotency-Key` equal to the hex
+    /// `mutation_id`. Retryable transport failures reuse the exact same bytes
+    /// and key; 409 `version_conflict`/`manifest_conflict` map to
+    /// [`WriteOutcome::Conflict`] without automatic retry.
+    pub async fn put_record(
+        &self,
+        access_token: &str,
+        vault_id: [u8; ID_LEN],
+        request: &PutRecordRequest,
+    ) -> Result<WriteOutcome<PutRecordResponse>, ClientError> {
+        let (mutation_id, body) = encode_put_request(vault_id, request)?;
+        let expected = ExpectedRecord {
+            record_id: request.record.record_id,
+            record_version: request.record.record_version,
+        };
+        let idempotency_key = encode_id_hex(&mutation_id);
+        let path = format!(
+            "/v1/vault/{}/records/{}",
+            encode_id_hex(&vault_id),
+            encode_id_hex(&request.record.record_id)
+        );
+        let options = RequestOptions::new()
+            .bearer(access_token)
+            .idempotency_key(&idempotency_key)
+            .retry_mode(RetryMode::Idempotent);
+        let result = self
+            .transport
+            .send_encoded_json::<PutRecordResponse>(
+                Method::PUT,
+                &path,
+                options,
+                body.as_slice(),
+            )
+            .await;
+        classify_put_response(result, mutation_id, expected)
+    }
+
+    /// `POST /v1/vault/{vault_id}/batches` with the locally validated,
+    /// once-serialized body and `Idempotency-Key` equal to the hex batch
+    /// `mutation_id`. Retryable transport failures reuse the exact same bytes
+    /// and key; 409 `version_conflict`/`manifest_conflict` map to
+    /// [`WriteOutcome::Conflict`] without automatic retry.
+    pub async fn write_batch(
+        &self,
+        access_token: &str,
+        vault_id: [u8; ID_LEN],
+        request: &BatchWriteRequest,
+    ) -> Result<WriteOutcome<BatchWriteResponse>, ClientError> {
+        let (mutation_id, body) = encode_batch_request(vault_id, request)?;
+        let expected: Vec<ExpectedRecord> = request
+            .changes
+            .iter()
+            .map(|change| ExpectedRecord {
+                record_id: change.record_id,
+                record_version: change.record.record_version,
+            })
+            .collect();
+        let idempotency_key = encode_id_hex(&mutation_id);
+        let path = format!("/v1/vault/{}/batches", encode_id_hex(&vault_id));
+        let options = RequestOptions::new()
+            .bearer(access_token)
+            .idempotency_key(&idempotency_key)
+            .retry_mode(RetryMode::Idempotent);
+        let result = self
+            .transport
+            .send_encoded_json::<BatchWriteResponse>(Method::POST, &path, options, body.as_slice())
+            .await;
+        classify_batch_response(result, mutation_id, &expected)
     }
 
     /// `POST /v1/vault/{vault_id}/ws-ticket` (Bearer access token, body `{}`).

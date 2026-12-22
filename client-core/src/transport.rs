@@ -351,6 +351,59 @@ impl fmt::Debug for RequestOptions<'_> {
     }
 }
 
+/// Fixed typed query string for the record snapshot/delta endpoints.
+///
+/// This is crate-private on purpose: there is no public arbitrary query or
+/// raw-URL API. Parameter names are fixed and order is deterministic; values
+/// are typed (`u64` decimal, 32-character lowercase hex ID, positive `limit`).
+/// Query strings never contain tokens or secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataQuery {
+    Snapshot {
+        snapshot_revision: u64,
+        after_record_id: Option<[u8; ID_LEN]>,
+        limit: u32,
+    },
+    Delta {
+        since: u64,
+        limit: u32,
+    },
+}
+
+impl DataQuery {
+    pub(crate) fn encode(&self) -> Result<String, ClientError> {
+        match self {
+            Self::Snapshot {
+                snapshot_revision,
+                after_record_id,
+                limit,
+            } => {
+                if *limit == 0 {
+                    return Err(ClientError::InvalidInput(
+                        "limit must be a positive integer",
+                    ));
+                }
+                let mut encoded = format!("snapshot_revision={snapshot_revision}");
+                if let Some(after_record_id) = after_record_id {
+                    encoded.push_str("&after_record_id=");
+                    encoded.push_str(&encode_id_hex(after_record_id));
+                }
+                encoded.push_str("&limit=");
+                encoded.push_str(&limit.to_string());
+                Ok(encoded)
+            }
+            Self::Delta { since, limit } => {
+                if *limit == 0 {
+                    return Err(ClientError::InvalidInput(
+                        "limit must be a positive integer",
+                    ));
+                }
+                Ok(format!("since={since}&limit={limit}"))
+            }
+        }
+    }
+}
+
 /// HTTP client used by [`crate::api::RemoteClient`].
 #[derive(Clone)]
 pub struct HttpTransport {
@@ -404,7 +457,7 @@ impl HttpTransport {
         options: RequestOptions<'_>,
         body: &B,
     ) -> Result<R, ClientError> {
-        self.send_internal(method, path, options, Some(body), false)
+        self.send_json_internal(method, path, options, Some(body), false)
             .await
     }
 
@@ -416,7 +469,7 @@ impl HttpTransport {
         options: RequestOptions<'_>,
         body: &B,
     ) -> Result<R, ClientError> {
-        self.send_internal(method, path, options, Some(body), true)
+        self.send_json_internal(method, path, options, Some(body), true)
             .await
     }
 
@@ -428,7 +481,7 @@ impl HttpTransport {
         path: &str,
         options: RequestOptions<'_>,
     ) -> Result<R, ClientError> {
-        self.send_internal::<(), R>(method, path, options, None, false)
+        self.send_json_internal::<(), R>(method, path, options, None, false)
             .await
     }
 
@@ -439,7 +492,39 @@ impl HttpTransport {
         path: &str,
         options: RequestOptions<'_>,
     ) -> Result<R, ClientError> {
-        self.send_internal::<(), R>(method, path, options, None, true)
+        self.send_json_internal::<(), R>(method, path, options, None, true)
+            .await
+    }
+
+    /// Crate-internal entry for write requests whose JSON bytes were already
+    /// validated and serialized exactly once into a zeroizing buffer. The
+    /// exact bytes (and the caller-supplied `Idempotency-Key`) are replayed on
+    /// every automatic retry; this method never validates or logs the body.
+    pub(crate) async fn send_encoded_json<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        options: RequestOptions<'_>,
+        encoded_body: &[u8],
+    ) -> Result<R, ClientError> {
+        validate_path(path)?;
+        self.send_serialized_internal(method, path, options, Some(encoded_body), false)
+            .await
+    }
+
+    /// Crate-internal safe GET with a fixed typed query. The path is still
+    /// validated by [`validate_path`]; only [`DataQuery`] can append a query
+    /// string (never arbitrary parameters or secrets).
+    pub(crate) async fn send_get_data<R: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &DataQuery,
+        options: RequestOptions<'_>,
+    ) -> Result<R, ClientError> {
+        validate_path(path)?;
+        let encoded_query = query.encode()?;
+        let target = format!("{path}?{encoded_query}");
+        self.send_serialized_internal(Method::GET, &target, options, None, false)
             .await
     }
 
@@ -452,7 +537,7 @@ impl HttpTransport {
         ws::connect_ws(&self.endpoint, &self.config, vault_id, ticket).await
     }
 
-    async fn send_internal<B: Serialize, R: DeserializeOwned>(
+    async fn send_json_internal<B: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -461,16 +546,29 @@ impl HttpTransport {
         force_once: bool,
     ) -> Result<R, ClientError> {
         validate_path(path)?;
-        let headers = build_headers(&options, body.is_some())?;
         let serialized: Option<Zeroizing<Vec<u8>>> = match body {
             Some(value) => {
-                let bytes = serde_json::to_vec(value)
+                let mut buffer = Zeroizing::new(Vec::new());
+                serde_json::to_writer(&mut *buffer, value)
                     .map_err(|_| ClientError::InvalidInput("failed to serialize JSON request"))?;
-                Some(Zeroizing::new(bytes))
+                Some(buffer)
             }
             None => None,
         };
         let body_bytes = serialized.as_deref().map(Vec::as_slice);
+        self.send_serialized_internal(method, path, options, body_bytes, force_once)
+            .await
+    }
+
+    async fn send_serialized_internal<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        target: &str,
+        options: RequestOptions<'_>,
+        body: Option<&[u8]>,
+        force_once: bool,
+    ) -> Result<R, ClientError> {
+        let headers = build_headers(&options, body.is_some())?;
 
         let can_retry = !force_once
             && match options.retry {
@@ -488,7 +586,7 @@ impl HttpTransport {
         let mut total_waited = Duration::ZERO;
         loop {
             match self
-                .execute_once(&method, path, &headers, body_bytes)
+                .execute_once(&method, target, &headers, body)
                 .await
             {
                 Ok(response_body) => return parse_success::<R>(&response_body),
@@ -900,6 +998,70 @@ mod tests {
         assert!(!rendered.contains("secret-access"));
         assert!(!rendered.contains("secret-maintenance"));
         assert!(!rendered.contains("secret-idempotency"));
+    }
+
+    #[test]
+    fn typed_data_query_encodes_fixed_parameters_and_rejects_zero_limit() {
+        let after = [0xab; ID_LEN];
+        assert_eq!(
+            DataQuery::Snapshot {
+                snapshot_revision: 42,
+                after_record_id: None,
+                limit: 500,
+            }
+            .encode()
+            .expect("snapshot query without cursor"),
+            "snapshot_revision=42&limit=500"
+        );
+        assert_eq!(
+            DataQuery::Snapshot {
+                snapshot_revision: 42,
+                after_record_id: Some(after),
+                limit: u32::MAX,
+            }
+            .encode()
+            .expect("snapshot query with cursor"),
+            format!(
+                "snapshot_revision=42&after_record_id={}&limit={}",
+                encode_id_hex(&after),
+                u32::MAX
+            )
+        );
+        assert_eq!(
+            DataQuery::Delta {
+                since: 9,
+                limit: 7,
+            }
+            .encode()
+            .expect("delta query"),
+            "since=9&limit=7"
+        );
+        for query in [
+            DataQuery::Snapshot {
+                snapshot_revision: 0,
+                after_record_id: None,
+                limit: 0,
+            },
+            DataQuery::Delta { since: 0, limit: 0 },
+        ] {
+            assert!(matches!(
+                query.encode(),
+                Err(ClientError::InvalidInput(_))
+            ));
+        }
+        // The generic transport path still rejects arbitrary query strings.
+        let encoded = DataQuery::Snapshot {
+            snapshot_revision: 1,
+            after_record_id: None,
+            limit: 10,
+        }
+        .encode()
+        .expect("query");
+        let raw_path = format!("/v1/vault/{}/records/snapshot?{encoded}", encode_id_hex(&after));
+        assert!(matches!(
+            validate_path(&raw_path),
+            Err(ClientError::InvalidInput(_))
+        ));
     }
 
     #[test]
