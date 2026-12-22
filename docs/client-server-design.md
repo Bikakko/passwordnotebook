@@ -614,7 +614,11 @@ Idempotency-Key: <batch-mutation-id>
 2. 客户端以该 `current_revision` 作为 `snapshot_revision=R` 请求 `GET /records/snapshot?snapshot_revision=R&after_record_id=...&limit=500`；服务端在 PostgreSQL `REPEATABLE READ READ ONLY` 事务（内存后端在同一临界区）中校验 vault 仍为 active、R 不早于 `min_retained_revision` 且 R 不超过当前 head，并返回固定的 R/`restore_epoch`/`min_retained_revision`；校验失败时返回 `snapshot_required` 让客户端重新读取。
 3. 服务端对每个 `record_id` 选择 `change_revision <= R` 的最后一条历史，按 `record_id` 做 keyset 分页；后续并发写入只会追加 `> R` 的历史，不会改变本轮结果。
 4. 每页都返回相同的 `snapshot_revision`、`restore_epoch` 和 `min_retained_revision`，客户端发现任一页不一致立即放弃整轮。
-5. 客户端验证 ID、类型、版本和 AEAD，在新的内存 `Document` 上完整构建；全部成功后原子替换旧状态，并把游标设为 R。
+5. 客户端验证 ID、类型、版本和 AEAD，在新的内存 `SyncedVault` 上完整构建；全部成功后原子替换旧状态，并把游标设为 R。
+6. 客户端在请求快照前校验摘要：只有 `active` 可同步；`vault_id`、`key_version` 必须与当前解锁会话/密钥一致，`current_revision >= min_retained_revision`，且 active 的 `current_revision > 0`。非 active 状态进入 `Inactive(VaultState)` 且不读取快照；`restoring` 且与同绑定检查点的 `restore_epoch` 不同或其它 active 摘要 epoch 变化进入 `RestoreRequired`。
+7. 快照分页全部写入临时 `SyncedVault`：每页必须保持固定的 `snapshot_revision`/`restore_epoch`/`min_retained_revision`；记录在页内和跨页均按 `record_id` 严格递增；`has_more=true` 必须给出与末条相等的 `next_after_record_id`，`has_more=false` 不得携带 `next_after_record_id`；快照必须包含恰好一条固定 ID 的 Manifest，记录 ID 不得重复（条目与墓碑也不得同 ID），总数受 `MAX_SYNC_CHECKPOINT_RECORDS` 约束；任何页校验/AEAD/结构失败都丢弃临时文档，旧内存文档与已存检查点保持不变。
+8. 服务端对无效快照参数返回的 `409 snapshot_required` 允许有界重试（重新读取摘要并重建快照，最多 3 次），超过上限按错误返回；不得在半成品上继续拼接。
+9. 全量快照完成且全部记录校验通过后，先计算并原子写入新检查点，写入成功后才安装新 `SyncedVault`；检查点写失败时旧文档和旧检查点都不被替换。
 
 **快照不变量：**快照中每条记录的状态恰好是其在 R 时的最后状态；`> R` 的信封不得混入，R 之后被修改的记录也不能从快照消失。
 实现上从 `records` 取候选 record_id（Purge 墓碑仍保留在当前行，不会漏；R 之后新建的记录在历史查询中因没有 `change_revision <= R` 的行被跳过），再用 `record_revisions(vault_id, record_id, change_revision DESC)` 复合索引按记录点查 <=R 的最后一行，避免每页对全历史做 `DISTINCT ON` 全表扫描；delta 使用 `(vault_id, change_revision, record_id)` 索引。
@@ -641,7 +645,10 @@ Idempotency-Key: <batch-mutation-id>
 - **响应不变量：应用完一页后的本地状态必须恰好对应 `next_cursor`，不得混入任何更高 revision 的记录。**
 - `cursor < min_retained_revision`、历史缺口、restore epoch 变化或密钥世代不明时停止增量并执行相应恢复/全量流程。
 - 客户端拒绝版本倒退、同版本不同密文、AAD 失败和不符合当前密钥环的记录，不得跳过错误后推进；并在内存中保留墓碑集合（record_id + 最后版本）直到锁定或下一次全量重建，拒收任何更低版本的重放。
-- 每库最高 revision、每记录最高版本及密钥/包裹世代保存在本地防篡改存储；全新设备仍无法仅凭 AEAD 识别恶意服务端整体回滚。
+- 增量响应先做结构校验：`next_cursor` 不得小于 `since` 或大于 `latest_revision`；`has_more` 必须等于 `next_cursor < latest_revision`；仅当 `has_more=false` 且无记录时允许不前进；游标前进必须返回记录，`change_revision` 必须从 `since+1` 连续覆盖到 `next_cursor`（不得有缺口或越界），同一 revision 内记录按 `record_id` 严格递增且不重复，末条 revision 必须等于 `next_cursor`。`restore_epoch` 与本地已加载文档/检查点不一致进入 `RestoreRequired`；`snapshot_required=true` 时若 `latest_revision < max(cursor, 检查点 applied_revision)` 按高水位回退进入 `RestoreRequired`，否则进入 `SnapshotRequired` 并由同步入口执行全量同步。
+- 增量开始前必须验证已加载文档、`bound_generation` 与检查点的绑定（`origin`/`account_id`/`vault_id`）、`key_version`、凭据世代、`restore_epoch`、`applied_revision` 以及所有记录版本映射一致；不一致返回安全错误或进入对应恢复状态，不得带病推进。
+- 每个增量页按 `(change_revision, record_id)` 顺序整体解码并校验：已存在 Manifest/Entry 的版本必须恰好 `+1`，新 Entry 必须从版本 1 开始，PurgeTombstone 只能删除已存在 Entry 且版本恰好 `+1`；与现有记录（含同页覆盖后的状态）同版本且密文完全相同的记录去重，同版本但密文不同、版本倒退、版本跳跃、墓碑后复活写入、非 Manifest 使用固定 Manifest ID、Manifest 冲突或重复均拒绝。只有整页所有记录通过校验后，才先按最终记录版本写入下一检查点（`applied_revision=next_cursor`），再原子应用整页覆盖层并推进游标；存储失败时本页不应用，之前已成功页面保持其已提交游标。AAD/解码失败同样不推进游标且不应用半页。
+- 每库最高 revision、每记录最高版本（含固定 Manifest ID）、绑定信息、密钥/包裹世代与 `restore_epoch` 保存在本地防篡改检查点存储；全新设备仍无法仅凭 AEAD 识别恶意服务端整体回滚，但同绑定检查点可检出 epoch/世代/key version 回退与 revision 倒退。
 
 ### 10.3 历史保留与 GC
 
@@ -701,14 +708,12 @@ VaultService / RemoteVaultService 门面
 ### 11.3 客户端状态机
 
 ```text
-SignedOut
-  -> Authenticating
-  -> Locked
-  -> Unlocking
-  -> FullSync
-  -> Ready
-  -> Reconnecting / Conflict / Locked / Error
+SignedOut -> Authenticating -> Locked -> Unlocking -> FullSync -> Ready
+Ready / Reconnecting / SnapshotRequired / RestoreRequired / Inactive / Error
+  -> Locked / FullSync / Reconnecting
 ```
+
+同步引擎状态为 `Locked`、`FullSync`、`Ready`、`Reconnecting`、`SnapshotRequired`、`RestoreRequired`、`Inactive(VaultState)` 与 `Error`；对外只暴露只读状态与安全错误，网络失败与检查点失败都不得伪装成成功。
 
 建议行为：
 
@@ -719,6 +724,9 @@ SignedOut
 - 网络失败不得自动改写本地 `.pkk` 作为隐形降级，也不能同时维护本地/远程双写。
 - 普通 token 过期先刷新；明确撤销或刷新失败立即清空 DEK 并锁定。Hello/DPAPI 解锁也必须在线验证会话。
 - 自动锁定会清除内存秘密，未成功写入的修改存在丢失风险，必须在 UI 持续提示；持久离线 outbox 不属于一期。
+- 没有内存文档或绑定代次不匹配时只能全量同步；有同代次文档且状态为 `Ready`/`Reconnecting` 时走增量，遇到 `SnapshotRequired` 由 `sync_once` 切回全量；`RestoreRequired` 拒绝普通同步和通知驱动，只有显式 `accept_restore_snapshot` 才清除旧文档与旧检查点并重建。
+- 网络/存储/协议错误分别保留安全错误分类：可重试失败可进入 `Reconnecting` 并保留当前文档只读视图，非致命非重试失败进入 `Error`；`RestoreRequired` 与 `Inactive` 保留原文档与检查点不变。锁定、会话致命错误或会话代次变化立即丢弃内存文档并清空绑定，检查点按会话/存储规则保留或显式清除；不持久保存明文文档缓存。
+- 检查点存储读写失败、损坏编码或清除失败按安全错误返回，不得提前推进内存游标或替换文档；显式接受恢复时清除检查点失败保持 `RestoreRequired`、原文档与已存检查点不变，清除成功后全量同步失败保持空文档与对应可重试/失败状态，重试成功前不安装部分快照。
 
 
 ### 11.4 本地设置与敏感材料
@@ -735,7 +743,7 @@ SignedOut
 - 模型层拆分为 `SharedSettings { bin_retention_days }`（进入加密 Manifest）与 `LocalSettings`（其余字段本地）；同步修改 `dlg_settings.rs` 等逐字段拷贝/设置对话框和迁移映射，并补拆分回归测试。
 - 仅非安全本地偏好保存到 `%LOCALAPPDATA%\PasswordNotebook\client-settings.json`；文件损坏时回退默认值，不影响服务端保险库。本地安全策略另存 DPAPI 认证/加密的本地配置，校验失败或缺失时回退到更保守默认值（要求主密码/恢复码解锁），不能通过改写明文 JSON 关闭 Windows Hello 要求。
 - DPAPI `CurrentUser` 只防其它 Windows 账户与离线篡改，不防同一账户下的恶意进程；缓存同时保存 DEK 与 refresh token 时按同一威胁边界说明，见 §5.2。
-- 默认不在本地保存明文条目数据库或持久密文缓存；高水位和 `restore_epoch` 等同步元数据同安全配置一起防篡改保存。
+- 默认不在本地保存明文条目数据库或持久密文缓存；高水位、revision/记录版本映射、绑定信息、凭据/密钥世代与 `restore_epoch` 以严格二进制同步检查点保存到受保护存储（生产实现须认证加密并原子替换，如 DPAPI 或等效系统保护），不包含 DEK、令牌、条目明文、密文或负载。
 - 搜索、排序和列表展示使用解密后的内存数据。
 - 迁移时只有共享策略进入 Manifest；首台设备可显式选择带入本地显示/安全偏好，其它设备使用自己的默认值。
 - 日志、panic、错误上报不得包含主密码、恢复码、DEK、令牌、条目明文或完整密文。
@@ -848,6 +856,8 @@ GET    /v1/vault/{vault_id}/ws
 - 响应关联校验：`get_record` 收到 `EncryptedRecord` 后必须校验 `record.vault_id == vault_id` 且 `record.record_id == record_id`，不匹配返回固定安全文案的 `ClientError::InvalidResponse`（不含密文或令牌）；`read_current_record` 在解码前防御性重查 `record.vault_id == keys.vault_id()` 与 `record.record_id == record_id`，不得把同库另一条合法记录或错误 vault 的合法密文当作请求记录返回或交给 `open_record`。写入响应关联规则见 §9.4，校验帮助集中在 `write.rs` 并由 `RemoteClient::put_record`/`write_batch` 与 `PreparedMutation::submit` 共用，所有 2xx `Applied` 路径返回前执行；错配不自动重试、不泄露响应体，同一 `PreparedMutation` 仍可复用原字节与原幂等键重新提交。
 - 敏感值与日志：客户端不得记录或打印令牌、WS 票据、密码、恢复码、OPAQUE 消息、密文或请求/响应体；`ApiError`/`TransportError`/`WsError`/`RequestOptions` 的 Debug 与 Display 不包含密钥头或原始错误体。返回调用方的登录结果、刷新结果、setup 结果、reauth 结果与 WS 票据均使用不 Clone、字段私有、以 `Zeroizing<String>` 包装秘密的专用类型，并提供完全脱敏（redacted）Debug（令牌/票据/OPAQUE 消息不出现）；不含 bearer 的普通 DTO 可直接返回但不得打印。请求 JSON 与成功响应缓冲使用零化缓冲；但传输栈所有权边界如下：序列化后的 `Zeroizing<Vec<u8>>` 是本 crate 唯一保证零化的请求副本，交给 `reqwest` 的 owned body（每次尝试均按需构造以支持原字节重试）以及底层 HTTP/TLS 连接缓冲中的副本不受本 crate 的零化保证，令牌/请求体在传输栈内的库拥有副本无法全部由本 crate 控制。因此请求体只允许包含协议必需内容且不得写入或记录日志（请求/响应体与令牌均不打印）；密码与恢复码原文不得直接进入 HTTP 请求体，只能按协议作为 OPAQUE 注册/登录/重认证/轮换消息参与认证（OPAQUE 消息同样不得记录）；access/refresh/维护令牌只放请求头，不进入 URL 或请求体。
 - WebSocket 客户端：握手 URL 为 `/v1/vault/{32 位小写 hex vault_id}/ws` 且不带任何 query；一次性票据只放单一 `Authorization: Bearer <ticket>` 握手头。握手设置独立超时，拒绝 3xx、不做自动重连或用旧票重试；非 101 响应按与 HTTP 相同的错误模型映射为 `ApiError`（含 `Retry-After`；尤其 `429 rate_limited` 时票据已被服务端消费，调用方必须重新调用 `POST /v1/vault/{vault_id}/ws-ticket` 取新票后再连，见 §7.3、§10.4）。依赖边界与二次上限：`tokio-tungstenite 0.29`/`tungstenite 0.29` 在客户端握手中以内部 `AttackCheck` 限制读取（单次读取 4 KiB 缓冲；总读取超 64 KiB、读取次数超 512 或 64 次后平均每次不足 128 字节均报 `AttackAttempt` 并终止握手），本 crate 将 `AttackAttempt` 映射为安全的握手错误；非 101 响应由 tungstenite 在解析完响应头后以 `Error::Http` 返回已缓冲在头部之后的尾部字节（不继续排空完整响应体；无尾字节时 body 为空并按稳定 fallback 处理），所以响应体读取已受依赖 64 KiB 总握手读取上限约束，本 crate 在其返回的受限切片上再以 `max_response_bytes` 做二次长度检查后再映射状态、头与可用 body（错误正文永不进入日志或错误 Debug/Display）。入站 `max_frame_size` 与 `max_message_size` 均设为 64 KiB（`MAX_WS_MESSAGE_BYTES`），超限帧/消息由底层协议栈以容量错误拒绝并映射为非会话致命、可重连的 `WsError::InvalidMessage`，不得无界分配或 panic。连接后客户端不发送任何 Text/Binary 数据帧，仅由底层协议栈自动回复 Ping/Pong 与 Close；读取由 `next_notification` 主动轮询驱动，调用方必须持续轮询且单次等待超时短于服务端心跳/空闲窗口（服务端 `Ping` 间隔 30 秒、空闲超时 90 秒；例如单次等待不超过 30 秒），以便排队的自动 `Pong` 回复在下一次读取轮询时写出并刷新；不得让已连接套接字长期无人轮询。读取循环把严格解析失败的文本帧、Binary 帧、连接断开与超时映射为可重连的 `WsError`（非会话致命）。Close 帧映射与 §7.4 一致：代码 `1008` 且 reason 为 `session_revoked` → `ClientError::SessionRevoked`；`credential_generation_changed` → `ClientError::CredentialGenerationChanged`（两者 `is_session_fatal()`，必须清空 DEK 并锁定）；`unexpected_data_frame` 与其他 Close/EOF/协议错误 → 非致命的可重连分类，不当作静默重连或会话失效处理；收到 Close 后、返回上述映射错误前，先对底层排队的自动 Close 回复执行一次有界（约 1 秒）尽力刷新并忽略刷新错误，不发送任何 Text/Binary 数据帧，刷新失败不得改写映射错误；Close reason 字符串不得进入 Display/Debug/日志。
+
+- 同步引擎与本地检查点：`SyncEngine` 是可克隆 `Arc` 句柄，暴露 `full_sync`/`sync_incremental`/`sync_once`/`accept_restore_snapshot`/`clear`/`clear_checkpoint`/`with_vault` 与只读状态/安全错误；同步网络/存储操作经独立异步闸门串行化，通知处理与全量/增量同步共用闸门，避免通知恢复状态被在途同步提交覆盖；`RestoreRequired`、`Error` 与 `Locked` 为通知终态，`VaultChanged` 与 `VaultStateChanged` 均不得改写其状态或恢复元数据（分别返回安全错误并保持原文档/检查点），仅非终态允许 `Inactive` 与 `Ready`/`FullSync` 往返。`SyncedVault` 不可 `Clone`、`Debug` 脱敏，条目明文、密文与墓碑在丢弃时零化；`SyncCheckpoint` 只含 origin/account/vault 绑定、key/凭据世代、`restore_epoch`、`applied_revision` 与每个记录最高版本（含固定 Manifest），不含 DEK、令牌、条目明文、密文或负载；编解码缓冲零化并严格拒绝损坏、截断、尾部、超限、乱序重复与零世代/零版本，硬上限 4 MiB 与 100,000 条记录；`SyncStateStore` 的同步 load/store/clear 在状态锁内调用并在失败、损坏或清除失败时返回固定安全错误，不得提前推进内存游标或替换文档。提交前在状态锁内复核会话代次，`token_expired` 至多刷新并原请求重放一次，二次过期或会话致命错误清空内存文档并锁定，代次变化丢弃在途结果与旧明文/墓碑；`RestoreRequired` 与 `Inactive` 保留已有文档/检查点，只有显式 `accept_restore_snapshot` 才清除检查点并全量重建。实时驱动先确保可用文档/游标，再为每次连接尝试申请新 WS 票据并连接，断线/可重连的票据/连接失败与限流错误指数退避重连并保留低速轮询兜底，配置/端点/协议等永久性错误直接返回退出，单次读取等待不超过 30 秒以冲刷自动 Pong；通知仅作提示并经 HTTPS 增量/快照验证，重复/乱序/错误库通知忽略，epoch 变化进入 `RestoreRequired` 不自动接受，非 active 状态进入 `Inactive`，会话锁定/致命 Close 立即清理文档并退出，手动停止协作结束驱动并保留当前文档。
 
 ### 12.3 客户端密钥解锁、凭据流程与本地安全缓存
 
@@ -1110,6 +1120,8 @@ PasswordNotebook-rs/
 - 客户端 v1 负载编解码：Entry/Manifest/PurgeTombstone 严格 JSON 往返、缺失/未知字段拒收、`deleted` 显式 `null`、Purge 夹带旧条目字段拒收、Manifest 名称 trim/ASCII 大小写判重与首次拼写（含 `;`/`|`/换行的旧标签必须原样保留并可往返，管理入口分隔符规则不属于编解码层）；信封与明文的 `schema_version`、`record_kind`、`operation`、`id`/`record_id` 不一致必须拒绝；错误密钥/库/`key_version`、AAD 字段篡改、截断、超限与非法 JSON 均安全失败；密码/API 密钥字段与编解码缓冲使用 `Zeroizing`，`EntryPayload`/`PreparedMutation` 不 Clone 且 Debug 脱敏，错误 Debug/Display 不含明文、密文、serde 原始错误或令牌。
 - 客户端数据面与原语：`snapshot`/`delta` 精确固定 query（含/不含 `after_record_id`）、`limit=0` 本地拒绝、通用路径仍拒绝 `?`、URL/query 不含令牌、安全 GET 重试保持 query 一致且响应正确解码；`put_record`/`write_batch`/`PreparedMutation` 成功、`Idempotency-Key == encode_id_hex(mutation_id)`、自动重试与重复 `submit` 复用完全相同字节和幂等键、服务端幂等重放返回相同结果且只分配唯一 revision；本地校验拒绝空批、超过记录/字节上限、重复 `record_id`、`mutation_id`/`vault_id`/信封/Manifest 基准不匹配、`base_version` 溢出与超过 8 MiB 的精确请求体且不发起网络请求；新 PreparedMutation 使用不同随机 `mutation_id`；PreparedMutation 帮助覆盖 Entry 创建/更新、Purge、Manifest 更新和原子批次；409 `version_conflict`/`manifest_conflict` 映射类型化 `WriteConflict`（合并 `conflict`/`conflicts`、安全诊断字段）且不自动重试，其它 409/4xx 仍为错误；批次冲突整批无提交，按 `record_id` 读取当前密文解码后以新 `mutation_id`/新字节重试成功。
 - 客户端响应关联回归：`get_record` 与 `read_current_record` 收到同库另一条合法记录的 200 JSON 或错误 vault 的合法密封记录时必须拒绝为固定安全 `InvalidResponse`，不得返回或解码错配记录；`put_record`/`write_batch`/`PreparedMutation` 收到 200 但 `mutation_id`/`record_id`/`record_version` 不匹配，或批次 `results` 缺失、多余、重复、未知 `record_id`、版本不符时必须返回安全错误且只发出一次请求，错误 Display/Debug/文案不含令牌、明文或密文；合法响应（批次结果乱序）正常通过；错配后同一 `PreparedMutation` 再次 `submit` 复用相同请求体字节与 `Idempotency-Key` 并成功（模拟响应丢失/错配后的幂等重放）。
+
+- 客户端同步状态机与检查点：多页全量快照固定 `snapshot_revision`/`restore_epoch`/`min_retained_revision`、页内跨页记录严格排序与 `next_after_record_id` 校验、缺失/重复 Manifest 拒绝、同版本不同密文拒绝、不同绑定检查点按新基线、所有失败保留旧文档与旧检查点；`SyncCheckpoint` 严格二进制往返、截断/尾部/超限/乱序重复/零世代拒绝与大小/记录数上限、绑定与世代 helper、`MemorySyncStateStore` 替换/清除/脱敏与固定错误文本；增量页版本规则（已有记录恰好 +1、新条目从 1、墓碑仅删除现有条目、同版本相同密文去重、同版本不同密文/版本倒退/跳号/墓碑后复活/固定 Manifest 非 Manifest 冲突/重复 Manifest 拒绝）、`next_cursor`/`latest_revision`/`has_more`/`change_revision` 连续性与记录排序、整页校验后先写检查点再原子应用、存储失败不推进且已提交页面保留；`snapshot_required` 高水位回退进入 `RestoreRequired`、否则自动回退全量、历史缺口与 `min_retained_revision`；`RestoreRequired` 对 epoch/世代/key version/revision 倒退/检查点记录缺失保留高水位与文档且必须显式接受，清除检查点失败保持 `RestoreRequired`，清除后全量失败保持空文档可重试；会话集成覆盖 `token_expired` 原请求刷新重放一次与二次过期锁定清理、致命错误代次感知清理、旧代次在途成功/致命错误不覆盖新会话、代次变化清空旧明文/墓碑、手动锁定保留检查点；实时驱动覆盖先同步再取票、每次连接新票、可重连票务/连接失败退避恢复、永久性票务错误不重试直接退出、WS 与轮询兜底互补、WS 通知触发增量、重复/乱序/错误 vault 通知忽略、终态 `RestoreRequired`/`Error` 不被状态通知改写、状态/epoch 变化不自动接受恢复、手动锁定与撤销 Close 清理退出及可停止。
 
 ### 16.2 服务端集成测试
 

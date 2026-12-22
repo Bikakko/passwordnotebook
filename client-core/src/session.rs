@@ -363,6 +363,20 @@ impl SessionManager {
         state.keys.as_ref().map(VaultKeys::copy_dek)
     }
 
+    /// Constructs a fresh, non-Clone VaultKeys snapshot while holding the
+    /// short session state lock. The snapshot copies the validated metadata
+    /// and a zeroizing DEK copy; callers must hold it only for short local
+    /// decryption/validation work and never across a network await.
+    #[must_use]
+    pub fn copy_vault_keys(&self) -> Option<VaultKeys> {
+        let state = self.lock_state();
+        if state.status != SessionStatus::Unlocked {
+            return None;
+        }
+        let keys = state.keys.as_ref()?;
+        Some(keys.metadata().clone().into_vault_keys(keys.copy_dek()))
+    }
+
     /// Clone of the current validated key metadata, or `None` when locked.
     #[must_use]
     pub fn key_metadata(&self) -> Option<VaultKeyMetadata> {

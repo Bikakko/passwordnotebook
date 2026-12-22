@@ -11,6 +11,8 @@ pub mod flows;
 pub mod record_codec;
 pub mod secret_store;
 pub mod session;
+pub mod sync;
+pub mod sync_checkpoint;
 pub mod transport;
 pub mod vault_keys;
 pub mod write;
@@ -41,6 +43,15 @@ pub use secret_store::{
     SecretStoreError,
 };
 pub use session::{LockReason, SessionConfig, SessionInfo, SessionManager, SessionStatus};
+pub use sync::{
+    RestoreReason, RestoreRequirement, SyncEngine, SyncEngineConfig, SyncError, SyncReport,
+    SyncStatus, SyncedEntry, SyncedTombstone, SyncedVault,
+};
+pub use sync_checkpoint::{
+    MAX_SYNC_CHECKPOINT_BYTES, MAX_SYNC_CHECKPOINT_RECORDS, MemorySyncStateStore,
+    SYNC_CHECKPOINT_VERSION, SyncCheckpoint, SyncCheckpointError, SyncStateStore,
+    SyncStateStoreError,
+};
 pub use transport::{
     HttpTransport, Method, RemoteEndpoint, RequestOptions, RetryConfig, RetryMode,
     TransportConfig,

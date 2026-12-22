@@ -1,7 +1,7 @@
 //! Encrypted record envelope and canonical record AAD.
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     AAD_DOMAIN, CanonicalEncoder, ID_LEN, KEY_LEN, MAX_RECORD_CIPHERTEXT_BYTES,
@@ -108,6 +108,12 @@ pub struct EncryptedRecord {
     pub nonce: [u8; NONCE_LEN],
     #[serde(with = "crate::base64_serde::vec_u8")]
     pub ciphertext: Vec<u8>,
+}
+
+impl Drop for EncryptedRecord {
+    fn drop(&mut self) {
+        self.ciphertext.zeroize();
+    }
 }
 
 impl EncryptedRecord {

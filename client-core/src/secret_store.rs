@@ -600,7 +600,7 @@ fn push_len_prefixed(
     Ok(())
 }
 
-fn validate_origin(origin: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_origin(origin: &str) -> Result<(), &'static str> {
     if origin.is_empty() {
         return Err("cached origin is empty");
     }
