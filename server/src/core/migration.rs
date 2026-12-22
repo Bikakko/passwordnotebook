@@ -78,6 +78,7 @@ impl ServerCore {
                 return Err(ServerError::OperationStateConflict);
             }
         }
+        let operation_id = random_id()?;
         let vault = self
             .vaults
             .get_mut(&vault_id)
@@ -86,8 +87,8 @@ impl ServerCore {
             return Err(ServerError::OperationStateConflict);
         }
         let expected_revision = vault.current_revision;
+        let restore_epoch = vault.restore_epoch;
         vault.state = VaultState::Migrating;
-        let operation_id = random_id()?;
         let lease_expires_at = now.saturating_add(self.config.migration_lease_seconds);
         let operation = MigrationOperation {
             id: operation_id,
@@ -109,6 +110,13 @@ impl ServerCore {
         let response = start_response(&operation);
         self.migrations.insert(operation_id, operation);
         self.active_migration_by_vault.insert(vault_id, operation_id);
+        self.pending_events.push(NotificationEvent::vault_state_changed(
+            maint.account_id,
+            vault_id,
+            VaultState::Migrating,
+            expected_revision,
+            restore_epoch,
+        ));
         Ok(response)
     }
 
@@ -705,6 +713,7 @@ impl ServerCore {
                 }
             }
         }
+        let restore_epoch;
         {
             let vault = self
                 .vaults
@@ -724,6 +733,7 @@ impl ServerCore {
                 finish_revision(vault, revision);
             }
             vault.state = VaultState::Active;
+            restore_epoch = vault.restore_epoch;
         }
         let summary = {
             let vault = self
@@ -746,6 +756,21 @@ impl ServerCore {
         operation.staged_bytes = 0;
         operation.updated_at = now;
         self.active_migration_by_vault.remove(&vault_id);
+        for revision in base_revision.saturating_add(1)..=final_revision {
+            self.pending_events.push(NotificationEvent::vault_changed(
+                maint.account_id,
+                vault_id,
+                revision,
+                restore_epoch,
+            ));
+        }
+        self.pending_events.push(NotificationEvent::vault_state_changed(
+            maint.account_id,
+            vault_id,
+            VaultState::Active,
+            final_revision,
+            restore_epoch,
+        ));
         Ok(MigrationActivateResponse {
             vault: summary,
             final_revision,
@@ -831,12 +856,23 @@ impl ServerCore {
             operation.staged_bytes = 0;
             operation.updated_at = now;
         }
+        let mut state_event = None;
         if let Some(vault) = self.vaults.get_mut(&vault_id)
             && vault.state == VaultState::Migrating
         {
             vault.state = VaultState::Provisioning;
+            state_event = Some((vault.current_revision, vault.restore_epoch));
         }
         self.active_migration_by_vault.remove(&vault_id);
+        if let Some((latest_revision, restore_epoch)) = state_event {
+            self.pending_events.push(NotificationEvent::vault_state_changed(
+                maint.account_id,
+                vault_id,
+                VaultState::Provisioning,
+                latest_revision,
+                restore_epoch,
+            ));
+        }
         Ok(EmptyResponse {})
     }
 }

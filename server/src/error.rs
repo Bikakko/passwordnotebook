@@ -15,6 +15,7 @@ pub enum ServerError {
     InvalidCredentials,
     InvalidLogin,
     InvalidAccessToken,
+    InvalidWsTicket,
     InvalidRefreshToken,
     TokenExpired,
     SessionRevoked,
@@ -68,6 +69,7 @@ impl ServerError {
             Self::InvalidCredentials => "invalid_credentials",
             Self::InvalidLogin => "invalid_login",
             Self::InvalidAccessToken => "unauthorized",
+            Self::InvalidWsTicket => "ws_ticket_invalid",
             Self::InvalidRefreshToken => "invalid_token",
             Self::TokenExpired => "token_expired",
             Self::SessionRevoked => "session_revoked",
@@ -108,6 +110,7 @@ impl ServerError {
             | Self::InvalidLogin => 400,
             Self::InvalidCredentials
             | Self::InvalidAccessToken
+            | Self::InvalidWsTicket
             | Self::InvalidRefreshToken
             | Self::TokenExpired
             | Self::SessionRevoked
@@ -215,6 +218,7 @@ impl fmt::Display for ServerError {
             Self::InvalidCredentials => f.write_str("invalid credentials"),
             Self::InvalidLogin => f.write_str("invalid or expired login attempt"),
             Self::InvalidAccessToken => f.write_str("invalid access token"),
+            Self::InvalidWsTicket => f.write_str("invalid or expired WebSocket ticket"),
             Self::InvalidRefreshToken => f.write_str("invalid refresh token"),
             Self::TokenExpired => f.write_str("access token expired"),
             Self::SessionRevoked => f.write_str("session revoked"),
@@ -303,5 +307,15 @@ mod tests {
             ServerError::VaultNotActive.to_response().retry_after_seconds,
             Some(5)
         );
+    }
+
+    #[test]
+    fn invalid_ws_ticket_is_unauthorized_with_stable_code() {
+        let error = ServerError::InvalidWsTicket;
+        assert_eq!(error.code(), "ws_ticket_invalid");
+        assert_eq!(error.status_code(), 401);
+        let response = error.to_response();
+        assert_eq!(response.code, "ws_ticket_invalid");
+        assert_eq!(response.message, "invalid or expired WebSocket ticket");
     }
 }

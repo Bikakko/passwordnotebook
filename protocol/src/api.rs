@@ -583,6 +583,37 @@ pub struct ErrorResponse {
     pub conflicts: Option<Vec<ConflictDetail>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WsTicketRequest {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WsTicketResponse {
+    pub ticket: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VaultNotification {
+    VaultChanged {
+        #[serde(with = "crate::base64_serde::array16")]
+        vault_id: [u8; ID_LEN],
+        latest_revision: u64,
+        #[serde(with = "crate::base64_serde::array16")]
+        restore_epoch: [u8; ID_LEN],
+    },
+    VaultStateChanged {
+        #[serde(with = "crate::base64_serde::array16")]
+        vault_id: [u8; ID_LEN],
+        state: VaultState,
+        latest_revision: u64,
+        #[serde(with = "crate::base64_serde::array16")]
+        restore_epoch: [u8; ID_LEN],
+    },
+}
+
 impl ErrorResponse {
     #[must_use]
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -813,5 +844,91 @@ mod tests {
         );
         value["devices"][0]["extra"] = serde_json::Value::Bool(true);
         assert!(serde_json::from_value::<DevicesResponse>(value).is_err());
+    }
+
+    #[test]
+    fn ws_ticket_dtos_are_strict() {
+        let request: WsTicketRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(request, WsTicketRequest::default());
+        assert!(serde_json::from_str::<WsTicketRequest>(r#"{"extra":true}"#).is_err());
+
+        let response = WsTicketResponse {
+            ticket: "0123456789abcdef".into(),
+            expires_at: 1_700_000_060,
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 2);
+        assert!(value["ticket"].is_string());
+        assert!(value["expires_at"].is_u64());
+        assert_eq!(
+            serde_json::from_value::<WsTicketResponse>(value.clone()).unwrap(),
+            response
+        );
+        let mut extra = value;
+        extra["extra"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<WsTicketResponse>(extra).is_err());
+    }
+
+    #[test]
+    fn vault_notifications_roundtrip_and_reject_unknown_fields() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let vault_id = [0x11; ID_LEN];
+        let restore_epoch = [0x22; ID_LEN];
+        let changed = VaultNotification::VaultChanged {
+            vault_id,
+            latest_revision: 7,
+            restore_epoch,
+        };
+        let value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(value["type"], "vault_changed");
+        assert_eq!(
+            value["vault_id"],
+            serde_json::Value::String(STANDARD.encode(vault_id))
+        );
+        assert_eq!(
+            value["restore_epoch"],
+            serde_json::Value::String(STANDARD.encode(restore_epoch))
+        );
+        assert_eq!(value["latest_revision"], 7);
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        assert_eq!(
+            serde_json::from_value::<VaultNotification>(value.clone()).unwrap(),
+            changed
+        );
+        let mut extra = value.clone();
+        extra["extra"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<VaultNotification>(extra).is_err());
+        let mut wrong = value;
+        wrong["state"] = serde_json::Value::String("active".into());
+        assert!(serde_json::from_value::<VaultNotification>(wrong).is_err());
+
+        let state_changed = VaultNotification::VaultStateChanged {
+            vault_id,
+            state: VaultState::Migrating,
+            latest_revision: 0,
+            restore_epoch,
+        };
+        let value = serde_json::to_value(&state_changed).unwrap();
+        assert_eq!(value["type"], "vault_state_changed");
+        assert_eq!(value["state"], "migrating");
+        assert_eq!(value.as_object().unwrap().len(), 5);
+        assert_eq!(
+            serde_json::from_value::<VaultNotification>(value.clone()).unwrap(),
+            state_changed
+        );
+        let mut extra = value.clone();
+        extra["extra"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<VaultNotification>(extra).is_err());
+        let mut bad_state = value.clone();
+        bad_state["state"] = serde_json::Value::String("paused".into());
+        assert!(serde_json::from_value::<VaultNotification>(bad_state).is_err());
+        let mut bad_b64 = value;
+        bad_b64["vault_id"] = serde_json::Value::String("not-base64".into());
+        assert!(serde_json::from_value::<VaultNotification>(bad_b64).is_err());
+        let mut unknown_type = serde_json::to_value(&state_changed).unwrap();
+        unknown_type["type"] = serde_json::Value::String("vault_deleted".into());
+        assert!(serde_json::from_value::<VaultNotification>(unknown_type).is_err());
     }
 }

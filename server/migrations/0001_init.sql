@@ -213,6 +213,28 @@ CREATE TABLE outbox (
 CREATE INDEX outbox_unpublished_idx
     ON outbox (vault_id, revision)
     WHERE published_at IS NULL;
+CREATE INDEX outbox_published_idx
+    ON outbox (published_at)
+    WHERE published_at IS NOT NULL;
+
+CREATE TABLE vault_state_events (
+    id BIGSERIAL PRIMARY KEY,
+    vault_id BYTEA NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK (state IN ('provisioning', 'migrating', 'active', 'restoring')),
+    latest_revision BIGINT NOT NULL CHECK (latest_revision >= 0),
+    restore_epoch BYTEA NOT NULL CHECK (octet_length(restore_epoch) = 16),
+    published_at BIGINT,
+    created_at BIGINT NOT NULL
+);
+
+CREATE INDEX vault_state_events_unpublished_idx
+    ON vault_state_events (id)
+    WHERE published_at IS NULL;
+CREATE INDEX vault_state_events_published_idx
+    ON vault_state_events (published_at)
+    WHERE published_at IS NOT NULL;
+CREATE INDEX vault_state_events_vault_idx
+    ON vault_state_events (vault_id);
 
 CREATE TABLE idempotency_keys (
     account_id BYTEA NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -316,6 +338,42 @@ CREATE TABLE oprf_recovery_tickets (
     consumed_at BIGINT,
     created_at BIGINT NOT NULL
 );
+
+CREATE TABLE ws_tickets (
+    token_hash BYTEA PRIMARY KEY CHECK (octet_length(token_hash) = 32),
+    account_id BYTEA NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    vault_id BYTEA NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    session_id BYTEA NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    consumed_at BIGINT
+);
+
+CREATE INDEX ws_tickets_account_idx ON ws_tickets (account_id);
+CREATE INDEX ws_tickets_vault_idx ON ws_tickets (vault_id);
+CREATE INDEX ws_tickets_expires_idx ON ws_tickets (expires_at);
+
+CREATE FUNCTION pnb_ws_tickets_consistent()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM accounts a
+        JOIN vaults v ON v.id = NEW.vault_id AND v.account_id = a.id
+        JOIN sessions s ON s.id = NEW.session_id AND s.account_id = a.id
+        WHERE a.id = NEW.account_id
+    ) THEN
+        RAISE EXCEPTION 'ws ticket account, vault and session are inconsistent';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER ws_tickets_consistent
+    BEFORE INSERT OR UPDATE ON ws_tickets
+    FOR EACH ROW EXECUTE FUNCTION pnb_ws_tickets_consistent();
 
 CREATE TABLE maintenance_operations (
     id BYTEA PRIMARY KEY CHECK (octet_length(id) = 16),

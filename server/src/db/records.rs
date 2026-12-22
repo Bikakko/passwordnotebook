@@ -19,6 +19,7 @@ pub(super) struct LockedVault {
     pub(super) account_id: [u8; 16],
     pub(super) state: VaultState,
     pub(super) current_revision: u64,
+    pub(super) restore_epoch: [u8; 16],
     pub(super) key_version: u64,
 }
 
@@ -37,7 +38,7 @@ pub(super) async fn lock_vault(
     vault_id: [u8; 16],
 ) -> Result<LockedVault, ServerError> {
     let row = sqlx::query(
-        "SELECT id, account_id, state, current_revision, key_version FROM vaults WHERE id = $1 FOR UPDATE",
+        "SELECT id, account_id, state, current_revision, restore_epoch, key_version FROM vaults WHERE id = $1 FOR UPDATE",
     )
     .bind(vault_id.as_slice())
     .fetch_optional(&mut *conn)
@@ -49,6 +50,7 @@ pub(super) async fn lock_vault(
         account_id: array16(&col::<Vec<u8>>(&row, "account_id")?)?,
         state: vault_state_from_str(&col::<String>(&row, "state")?)?,
         current_revision: col::<i64>(&row, "current_revision")?.max(0) as u64,
+        restore_epoch: array16(&col::<Vec<u8>>(&row, "restore_epoch")?)?,
         key_version: col::<i64>(&row, "key_version")?.max(0) as u64,
     })
 }
@@ -555,6 +557,7 @@ impl PostgresBackend {
             })
         }
         .await;
+        let wrote_outbox = outcome.is_ok();
         let (status, body) = encode_write_outcome(outcome)?;
         save_idempotency(
             &mut tx,
@@ -571,6 +574,9 @@ impl PostgresBackend {
         )
         .await?;
         tx.commit().await.map_err(db_err)?;
+        if wrote_outbox {
+            self.wake_outbox_publisher();
+        }
         Ok(StoredHttpResponse { status, body })
     }
 
@@ -742,6 +748,7 @@ impl PostgresBackend {
             })
         }
         .await;
+        let wrote_outbox = outcome.is_ok();
         let (status, body) = encode_write_outcome(outcome)?;
         save_idempotency(
             &mut tx,
@@ -758,6 +765,9 @@ impl PostgresBackend {
         )
         .await?;
         tx.commit().await.map_err(db_err)?;
+        if wrote_outbox {
+            self.wake_outbox_publisher();
+        }
         Ok(StoredHttpResponse { status, body })
     }
 

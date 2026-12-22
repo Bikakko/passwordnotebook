@@ -60,12 +60,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(pnb_server::backend::MemoryBackend::new(core))
         }
     };
+    let shutdown_hub = backend.notification_hub();
     let app = router_with_backend(backend.clone());
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_hub.close();
+    })
     .await?;
     backend.shutdown().await;
     Ok(())

@@ -124,28 +124,45 @@ impl ServerCore {
         let request_hash = sha256(raw_body);
         let now = unix_now();
         let retention_seconds = self.config.idempotency_retention_seconds;
-        let vault = self
-            .vaults
-            .get_mut(&vault_id)
-            .ok_or(ServerError::VaultNotFound)?;
-        if vault.account_id != auth.account_id {
-            return Err(ServerError::VaultNotFound);
-        }
-        ensure_vault_active(vault)?;
-        if let Some(entry) = vault.idempotency.get(&key) {
-            if entry.expires_at > now {
-                if entry.request_hash != request_hash {
-                    return Err(ServerError::IdempotencyKeyReused);
-                }
-                return Ok(StoredHttpResponse {
-                    status: entry.status,
-                    body: entry.body.clone(),
-                });
+        let (reply, event) = {
+            let vault = self
+                .vaults
+                .get_mut(&vault_id)
+                .ok_or(ServerError::VaultNotFound)?;
+            if vault.account_id != auth.account_id {
+                return Err(ServerError::VaultNotFound);
             }
-            vault.idempotency.remove(&key);
+            ensure_vault_active(vault)?;
+            if let Some(entry) = vault.idempotency.get(&key) {
+                if entry.expires_at > now {
+                    if entry.request_hash != request_hash {
+                        return Err(ServerError::IdempotencyKeyReused);
+                    }
+                    return Ok(StoredHttpResponse {
+                        status: entry.status,
+                        body: entry.body.clone(),
+                    });
+                }
+                vault.idempotency.remove(&key);
+            }
+            let outcome = apply_single_record(vault, &request);
+            let event = match &outcome {
+                Ok(response) => Some(NotificationEvent::vault_changed(
+                    auth.account_id,
+                    vault_id,
+                    response.vault_revision,
+                    vault.restore_epoch,
+                )),
+                Err(_) => None,
+            };
+            let reply =
+                store_idempotent_write(retention_seconds, vault, key, request_hash, now, outcome)?;
+            (reply, event)
+        };
+        if let Some(event) = event {
+            self.pending_events.push(event);
         }
-        let outcome = apply_single_record(vault, &request);
-        store_idempotent_write(retention_seconds, vault, key, request_hash, now, outcome)
+        Ok(reply)
     }
 
     pub fn write_batch(
@@ -245,28 +262,45 @@ impl ServerCore {
         let request_hash = sha256(raw_body);
         let now = unix_now();
         let retention_seconds = self.config.idempotency_retention_seconds;
-        let vault = self
-            .vaults
-            .get_mut(&vault_id)
-            .ok_or(ServerError::VaultNotFound)?;
-        if vault.account_id != auth.account_id {
-            return Err(ServerError::VaultNotFound);
-        }
-        ensure_vault_active(vault)?;
-        if let Some(entry) = vault.idempotency.get(&key) {
-            if entry.expires_at > now {
-                if entry.request_hash != request_hash {
-                    return Err(ServerError::IdempotencyKeyReused);
-                }
-                return Ok(StoredHttpResponse {
-                    status: entry.status,
-                    body: entry.body.clone(),
-                });
+        let (reply, event) = {
+            let vault = self
+                .vaults
+                .get_mut(&vault_id)
+                .ok_or(ServerError::VaultNotFound)?;
+            if vault.account_id != auth.account_id {
+                return Err(ServerError::VaultNotFound);
             }
-            vault.idempotency.remove(&key);
+            ensure_vault_active(vault)?;
+            if let Some(entry) = vault.idempotency.get(&key) {
+                if entry.expires_at > now {
+                    if entry.request_hash != request_hash {
+                        return Err(ServerError::IdempotencyKeyReused);
+                    }
+                    return Ok(StoredHttpResponse {
+                        status: entry.status,
+                        body: entry.body.clone(),
+                    });
+                }
+                vault.idempotency.remove(&key);
+            }
+            let outcome = apply_batch(vault, &request);
+            let event = match &outcome {
+                Ok(response) => Some(NotificationEvent::vault_changed(
+                    auth.account_id,
+                    vault_id,
+                    response.vault_revision,
+                    vault.restore_epoch,
+                )),
+                Err(_) => None,
+            };
+            let reply =
+                store_idempotent_write(retention_seconds, vault, key, request_hash, now, outcome)?;
+            (reply, event)
+        };
+        if let Some(event) = event {
+            self.pending_events.push(event);
         }
-        let outcome = apply_batch(vault, &request);
-        store_idempotent_write(retention_seconds, vault, key, request_hash, now, outcome)
+        Ok(reply)
     }
 
     fn log_write_reply(

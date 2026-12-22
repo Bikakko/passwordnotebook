@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -18,6 +20,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use futures_util::{SinkExt, StreamExt};
 use pnb_protocol::api::*;
 use pnb_protocol::keyslot::SlotType;
 use pnb_protocol::random_array;
@@ -27,6 +30,11 @@ use serde::de::DeserializeOwned;
 use crate::backend::{MemoryBackend, ServerBackend};
 use crate::core::{ServerCore, StoredHttpResponse};
 use crate::error::ServerError;
+use crate::notify::{
+    WS_CLOSE_REASON_UNEXPECTED_DATA_FRAME, WS_IDLE_TIMEOUT_SECONDS, WS_MAX_FRAME_BYTES,
+    WS_MAX_MESSAGE_BYTES, WS_PING_INTERVAL_SECONDS, WS_WRITE_TIMEOUT_SECONDS, WsRecvError,
+    WsSubscription,
+};
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_REQUESTS: u32 = 60;
@@ -124,6 +132,37 @@ impl RateLimiter {
     }
 }
 
+fn vault_ws_path_vault_id<'a>(path: &'a str, suffix: &str) -> Option<&'a str> {
+    path.strip_prefix("/v1/vault/")
+        .and_then(|rest| rest.strip_suffix(suffix))
+}
+
+fn is_vault_ws_ticket_path(path: &str) -> bool {
+    vault_ws_path_vault_id(path, "/ws-ticket")
+        .is_some_and(crate::core::is_lower_hex_id)
+}
+
+fn is_vault_ws_path(path: &str) -> bool {
+    vault_ws_path_vault_id(path, "/ws").is_some_and(crate::core::is_lower_hex_id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboundWsAction {
+    Close,
+    RefreshActivity,
+    Ignore,
+    RejectUnexpectedData,
+}
+
+fn classify_inbound_ws_message(message: &Message) -> InboundWsAction {
+    match message {
+        Message::Close(_) => InboundWsAction::Close,
+        Message::Pong(_) => InboundWsAction::RefreshActivity,
+        Message::Ping(_) => InboundWsAction::Ignore,
+        Message::Text(_) | Message::Binary(_) => InboundWsAction::RejectUnexpectedData,
+    }
+}
+
 fn rate_limit_class(path: &str) -> Option<&'static str> {
     if path == "/v1/auth/refresh" {
         Some("refresh")
@@ -133,6 +172,10 @@ fn rate_limit_class(path: &str) -> Option<&'static str> {
         Some("devices")
     } else if path.starts_with("/v1/setup/") {
         Some("setup")
+    } else if is_vault_ws_ticket_path(path) {
+        Some("ws_ticket")
+    } else if is_vault_ws_path(path) {
+        Some("ws")
     } else {
         None
     }
@@ -252,6 +295,11 @@ fn router_with_state(state: AppState, max_body_bytes: usize) -> Router {
         .route("/v1/vault/{vault_id}", get(get_vault))
         .route("/v1/vault/{vault_id}/key-slots", get(get_key_slots))
         .route(
+            "/v1/vault/{vault_id}/ws-ticket",
+            post(ws_ticket).layer(auth_limit()),
+        )
+        .route("/v1/vault/{vault_id}/ws", get(ws_upgrade))
+        .route(
             "/v1/vault/{vault_id}/records/snapshot",
             get(snapshot_records),
         )
@@ -303,7 +351,8 @@ fn path_may_use_access_token(path: &str) -> bool {
         || path == "/v1/auth/refresh"
         || (path.starts_with("/v1/auth/opaque/")
             && !path.starts_with("/v1/auth/opaque/credentials/"))
-        || path.starts_with("/v1/setup/"))
+        || path.starts_with("/v1/setup/")
+        || is_vault_ws_path(path))
 }
 
 fn truncate_log_path(path: &str) -> String {
@@ -500,6 +549,10 @@ fn require_bearer(headers: &HeaderMap) -> Result<String, ServerError> {
     bearer_token(headers)
         .map(str::to_owned)
         .ok_or(ServerError::InvalidAccessToken)
+}
+
+fn require_ws_ticket(headers: &HeaderMap) -> Result<&str, ServerError> {
+    bearer_token(headers).ok_or(ServerError::InvalidWsTicket)
 }
 
 fn require_setup_token(headers: &HeaderMap) -> Result<String, ServerError> {
@@ -1146,6 +1199,140 @@ async fn migration_abort(
     respond(result)
 }
 
+async fn ws_ticket(
+    State(state): State<AppState>,
+    Path(vault_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        if query.is_some() {
+            return Err(ServerError::InvalidInput(
+                "query parameters are not supported on the WebSocket ticket endpoint".into(),
+            ));
+        }
+        let token = require_bearer(&headers)?;
+        let vault_id = parse_id(&vault_id)?;
+        let _request: WsTicketRequest = parse_optional_json(&body)?;
+        state.backend.issue_ws_ticket(&token, vault_id).await
+    }
+    .await;
+    respond(result)
+}
+
+async fn ws_upgrade(
+    State(state): State<AppState>,
+    Path(vault_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let result: Result<Response, ServerError> = async {
+        let vault_id = parse_id(&vault_id)?;
+        if query.is_some() {
+            return Err(ServerError::InvalidInput(
+                "query parameters are not supported on the WebSocket endpoint".into(),
+            ));
+        }
+        let ticket = require_ws_ticket(&headers)?;
+        let ws = ws
+            .map_err(|_| ServerError::InvalidInput("invalid WebSocket upgrade request".into()))?
+            .max_message_size(WS_MAX_MESSAGE_BYTES)
+            .max_frame_size(WS_MAX_FRAME_BYTES);
+        let context = state.backend.consume_ws_ticket(ticket, vault_id).await?;
+        let subscription = state.backend.notification_hub().subscribe(
+            context.account_id,
+            context.vault_id,
+            context.session_id,
+        )?;
+        Ok(ws.on_upgrade(move |socket| handle_socket(socket, subscription)))
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+async fn handle_socket(socket: WebSocket, mut subscription: WsSubscription) {
+    let (mut sender, mut receiver) = socket.split();
+    let write_timeout = Duration::from_secs(WS_WRITE_TIMEOUT_SECONDS);
+    let mut ping_timer = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECONDS));
+    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping_timer.tick().await;
+    let mut last_seen = tokio::time::Instant::now();
+    let mut close_reason: Option<(u16, &'static str)> = None;
+    loop {
+        tokio::select! {
+            notification = subscription.recv() => {
+                match notification {
+                    Ok(message) => {
+                        let Ok(text) = serde_json::to_string(&message) else {
+                            break;
+                        };
+                        let send = sender.send(Message::Text(text.into()));
+                        if !matches!(tokio::time::timeout(write_timeout, send).await, Ok(Ok(()))) {
+                            close_reason = Some((close_code::AGAIN, "write timed out"));
+                            break;
+                        }
+                    }
+                    Err(WsRecvError::Lagged) => {
+                        close_reason = Some((close_code::AGAIN, "slow consumer"));
+                        break;
+                    }
+                    Err(WsRecvError::Closed) => break,
+                    Err(WsRecvError::ClosedWith(reason)) => {
+                        close_reason = Some((reason.close_code(), reason.code()));
+                        break;
+                    }
+                }
+            }
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(message)) => match classify_inbound_ws_message(&message) {
+                        InboundWsAction::Close => break,
+                        InboundWsAction::RefreshActivity => {
+                            last_seen = tokio::time::Instant::now();
+                        }
+                        InboundWsAction::Ignore => {
+                            // The underlying WebSocket implementation queues
+                            // the reply Pong automatically; Ping is not
+                            // client activity for idle-timeout purposes.
+                        }
+                        InboundWsAction::RejectUnexpectedData => {
+                            close_reason = Some((
+                                close_code::POLICY,
+                                WS_CLOSE_REASON_UNEXPECTED_DATA_FRAME,
+                            ));
+                            break;
+                        }
+                    },
+                    Some(Err(_)) | None => break,
+                }
+            }
+            _ = ping_timer.tick() => {
+                if last_seen.elapsed() >= Duration::from_secs(WS_IDLE_TIMEOUT_SECONDS) {
+                    break;
+                }
+                let ping = sender.send(Message::Ping(Bytes::new()));
+                if !matches!(tokio::time::timeout(write_timeout, ping).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }
+    }
+    drop(subscription);
+    if let Some((code, reason)) = close_reason {
+        let frame = Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }));
+        let _ = tokio::time::timeout(write_timeout, sender.send(frame)).await;
+    }
+    let _ = tokio::time::timeout(write_timeout, sender.close()).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,12 +1392,21 @@ mod tests {
         headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
         headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer def"));
         assert_eq!(bearer_token(&headers), None);
+        assert!(matches!(
+            require_ws_ticket(&headers),
+            Err(ServerError::InvalidWsTicket)
+        ));
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer abc\t"));
         assert_eq!(bearer_token(&headers), None);
+        assert!(matches!(
+            require_ws_ticket(&headers),
+            Err(ServerError::InvalidWsTicket)
+        ));
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
         assert_eq!(bearer_token(&headers), Some("abc"));
+        assert_eq!(require_ws_ticket(&headers), Ok("abc"));
         assert!(parse_u64("+1", "value").is_err());
         assert!(parse_u64("1", "value").is_ok());
         let mut params = HashMap::new();
@@ -1228,5 +1424,74 @@ mod tests {
             idempotency_key(&headers),
             Err(ServerError::InvalidInput(message)) if message.contains("invalid Idempotency-Key")
         ));
+    }
+
+    #[test]
+    fn ws_rate_limit_classes_and_access_log_rules() {
+        let vault = "00112233445566778899aabbccddeeff";
+        let ws_ticket = format!("/v1/vault/{vault}/ws-ticket");
+        let ws = format!("/v1/vault/{vault}/ws");
+        assert_eq!(rate_limit_class(&ws_ticket), Some("ws_ticket"));
+        assert_eq!(rate_limit_class(&ws), Some("ws"));
+        assert_eq!(
+            rate_limit_class(&format!("/v1/vault/{vault}/key-slots")),
+            None
+        );
+        assert_eq!(rate_limit_class("/v1/vault"), None);
+        assert!(!path_may_use_access_token(&ws));
+        assert!(path_may_use_access_token(&ws_ticket));
+        assert!(path_may_use_access_token(&format!("/v1/vault/{vault}")));
+
+        // Strict path recognition rejects extra segments, malformed ids and
+        // uppercase hex so unrelated paths do not get ws buckets or skip
+        // session lookup.
+        for invalid in [
+            "/v1/vault/a/b/ws".to_owned(),
+            format!("/v1/vault/{vault}/ws/extra"),
+            format!("/v1/vault/{vault}/ws-ticket/extra"),
+            format!("/v1/vault/{}/ws", &vault[..31]),
+            format!("/v1/vault/{vault}0/ws"),
+            format!("/v1/vault/{}/ws", vault.to_ascii_uppercase()),
+            format!("/v1/vault/{}/ws-ticket", vault.to_ascii_uppercase()),
+            format!("/v1/vault/{vault}/ws-other"),
+            format!("/v1/vault/{vault}/extra/ws"),
+            format!("/v1/vault/{vault}"),
+        ] {
+            assert_eq!(rate_limit_class(&invalid), None, "unexpected bucket: {invalid}");
+            assert!(
+                path_may_use_access_token(&invalid),
+                "unexpected access-token skip: {invalid}"
+            );
+        }
+        let invalid_id = "zz112233445566778899aabbccddeeff";
+        assert_eq!(rate_limit_class(&format!("/v1/vault/{invalid_id}/ws")), None);
+        assert_eq!(
+            rate_limit_class(&format!("/v1/vault/{invalid_id}/ws-ticket")),
+            None
+        );
+    }
+
+    #[test]
+    fn ws_inbound_messages_only_pong_refreshes_idle_activity() {
+        assert_eq!(
+            classify_inbound_ws_message(&Message::Pong(Bytes::new())),
+            InboundWsAction::RefreshActivity
+        );
+        assert_eq!(
+            classify_inbound_ws_message(&Message::Ping(Bytes::new())),
+            InboundWsAction::Ignore
+        );
+        assert_eq!(
+            classify_inbound_ws_message(&Message::Close(None)),
+            InboundWsAction::Close
+        );
+        assert_eq!(
+            classify_inbound_ws_message(&Message::Text("hello".into())),
+            InboundWsAction::RejectUnexpectedData
+        );
+        assert_eq!(
+            classify_inbound_ws_message(&Message::Binary(Bytes::new())),
+            InboundWsAction::RejectUnexpectedData
+        );
     }
 }

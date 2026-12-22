@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 opaque-ke = { version = "=5.0.0-pre.0", default-features = false, features = ["ristretto255", "std"] }
 pnb-protocol = { path = "../protocol" }

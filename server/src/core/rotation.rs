@@ -319,12 +319,14 @@ impl ServerCore {
 
         let now = unix_now();
         let revoke_reason = Some("credential_rotated".to_owned());
+        let mut revoked_sessions = HashSet::new();
         match slot_type {
             SlotType::Master => {
-                for session in self.sessions.values_mut() {
+                for (session_id, session) in self.sessions.iter_mut() {
                     if session.account_id == auth.account_id && session.revoked_at.is_none() {
                         session.revoked_at = Some(now);
                         session.revoked_reason = revoke_reason.clone();
+                        revoked_sessions.insert(*session_id);
                     }
                 }
                 for maintenance in self.maintenance_sessions.values_mut() {
@@ -336,13 +338,14 @@ impl ServerCore {
                 }
             }
             SlotType::Recovery => {
-                for session in self.sessions.values_mut() {
+                for (session_id, session) in self.sessions.iter_mut() {
                     if session.account_id == auth.account_id
                         && session.slot_type == SlotType::Recovery
                         && session.revoked_at.is_none()
                     {
                         session.revoked_at = Some(now);
                         session.revoked_reason = revoke_reason.clone();
+                        revoked_sessions.insert(*session_id);
                     }
                 }
                 for maintenance in self.maintenance_sessions.values_mut() {
@@ -383,6 +386,28 @@ impl ServerCore {
         stored.result = Some(response.clone());
         stored.updated_at = now;
         stored.consumed_at = Some(now);
+        match slot_type {
+            SlotType::Master => {
+                self.ws_tickets
+                    .retain(|_, ticket| ticket.account_id != auth.account_id);
+            }
+            SlotType::Recovery => {
+                let recovery_sessions: HashSet<[u8; 16]> = self
+                    .sessions
+                    .values()
+                    .filter(|session| {
+                        session.account_id == auth.account_id
+                            && session.slot_type == SlotType::Recovery
+                    })
+                    .map(|session| session.id)
+                    .collect();
+                self.remove_ws_tickets_for_sessions(&recovery_sessions);
+            }
+        }
+        self.queue_ws_close_sessions(
+            revoked_sessions,
+            WsCloseReason::CredentialGenerationChanged,
+        );
         Ok(response)
     }
 
@@ -499,19 +524,23 @@ impl ServerCore {
         session_id: [u8; 16],
     ) -> Result<EmptyResponse, ServerError> {
         let auth = self.authenticate_access(access_token)?;
-        let target = self
-            .sessions
-            .get_mut(&session_id)
-            .ok_or(ServerError::SessionNotFound)?;
-        if target.account_id != auth.account_id {
-            return Err(ServerError::SessionNotFound);
-        }
-        if target.revoked_at.is_none() {
-            target.revoked_at = Some(unix_now());
-            target.revoked_reason = Some("device_removed".into());
+        {
+            let target = self
+                .sessions
+                .get_mut(&session_id)
+                .ok_or(ServerError::SessionNotFound)?;
+            if target.account_id != auth.account_id {
+                return Err(ServerError::SessionNotFound);
+            }
+            if target.revoked_at.is_none() {
+                target.revoked_at = Some(unix_now());
+                target.revoked_reason = Some("device_removed".into());
+            }
         }
         self.pending_reauths
             .retain(|_, pending| pending.session_id != session_id);
+        self.remove_ws_tickets_for_session(session_id);
+        self.queue_ws_close_session(session_id, WsCloseReason::SessionRevoked);
         Ok(EmptyResponse {})
     }
 }

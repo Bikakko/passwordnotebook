@@ -9,10 +9,11 @@ use serde_json::json;
 use super::records::lock_vault;
 use super::{
     PostgresBackend, array16, authenticate_access_on, authenticate_maintenance_for_auth_on, col,
-    db_err, merge_objects, opaque_error, random_id, slot_name, unix_now,
+    db_err, merge_objects, opaque_error, optional_u64_col, random_id, slot_name, u64_col, unix_now,
 };
 use crate::core::{MAX_CREDENTIAL_ROTATIONS_PER_ACCOUNT, MAX_DEVICE_LIST};
 use crate::error::ServerError;
+use crate::notify::WsCloseReason;
 
 const CREDENTIAL_ROTATION_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
@@ -24,25 +25,6 @@ fn ensure_active(state: VaultState) -> Result<(), ServerError> {
             Err(ServerError::MaintenanceInProgress)
         }
     }
-}
-
-fn u64_col(row: &sqlx::postgres::PgRow, name: &str) -> Result<u64, ServerError> {
-    let value: i64 = col(row, name)?;
-    u64::try_from(value)
-        .map_err(|_| ServerError::Io(format!("invalid {name} in database")))
-}
-
-fn optional_u64_col(
-    row: &sqlx::postgres::PgRow,
-    name: &str,
-) -> Result<Option<u64>, ServerError> {
-    let value: Option<i64> = col(row, name)?;
-    value
-        .map(|value| {
-            u64::try_from(value)
-                .map_err(|_| ServerError::Io(format!("invalid {name} in database")))
-        })
-        .transpose()
 }
 
 impl PostgresBackend {
@@ -524,6 +506,7 @@ impl PostgresBackend {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        let mut revoked_session_ids = Vec::new();
         match slot_type {
             SlotType::Master => {
                 sqlx::query("UPDATE vaults SET password_generation = $1 WHERE id = $2")
@@ -545,15 +528,24 @@ impl PostgresBackend {
                 if updated != 1 {
                     return Err(ServerError::InvalidInput("session epoch overflow".into()));
                 }
-                sqlx::query(
+                let revoked_rows = sqlx::query(
                     "UPDATE sessions SET revoked_at = $1, revoked_reason = 'credential_rotated'
-                     WHERE account_id = $2 AND revoked_at IS NULL",
+                     WHERE account_id = $2 AND revoked_at IS NULL
+                     RETURNING id",
                 )
                 .bind(now_i64)
                 .bind(auth.account_id.as_slice())
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(db_err)?;
+                for row in &revoked_rows {
+                    revoked_session_ids.push(array16(&col::<Vec<u8>>(row, "id")?)?);
+                }
+                sqlx::query("DELETE FROM ws_tickets WHERE account_id = $1")
+                    .bind(auth.account_id.as_slice())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
                 sqlx::query(
                     "UPDATE maintenance_sessions SET consumed_at = $1
                      WHERE account_id = $2 AND consumed_at IS NULL",
@@ -571,11 +563,23 @@ impl PostgresBackend {
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
-                sqlx::query(
+                let revoked_rows = sqlx::query(
                     "UPDATE sessions SET revoked_at = $1, revoked_reason = 'credential_rotated'
-                     WHERE account_id = $2 AND slot_type = 2 AND revoked_at IS NULL",
+                     WHERE account_id = $2 AND slot_type = 2 AND revoked_at IS NULL
+                     RETURNING id",
                 )
                 .bind(now_i64)
+                .bind(auth.account_id.as_slice())
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                for row in &revoked_rows {
+                    revoked_session_ids.push(array16(&col::<Vec<u8>>(row, "id")?)?);
+                }
+                sqlx::query(
+                    "DELETE FROM ws_tickets w USING sessions s
+                     WHERE w.session_id = s.id AND s.account_id = $1 AND s.slot_type = 2",
+                )
                 .bind(auth.account_id.as_slice())
                 .execute(&mut *tx)
                 .await
@@ -614,6 +618,10 @@ impl PostgresBackend {
         .await
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
+        self.hub.close_sessions(
+            &revoked_session_ids,
+            WsCloseReason::CredentialGenerationChanged,
+        );
         match slot_type {
             SlotType::Master => {
                 self.pending_logins
@@ -796,11 +804,18 @@ impl PostgresBackend {
             .await
             .map_err(db_err)?;
         }
+        sqlx::query("DELETE FROM ws_tickets WHERE session_id = $1")
+            .bind(session_id.as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         self.pending_reauths
             .lock()
             .await
             .retain(|_, pending| pending.session_id != session_id);
+        self.hub
+            .close_session(session_id, WsCloseReason::SessionRevoked);
         Ok(EmptyResponse {})
     }
 }

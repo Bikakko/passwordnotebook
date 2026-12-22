@@ -11,6 +11,7 @@
 mod migration;
 mod records;
 mod rotation;
+mod ws;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ServerError;
 use crate::logging::{LogLevel, ServerLogger};
+use crate::notify::{NotificationEvent, WsCloseReason};
 
 pub const SETUP_TTL_SECONDS: u64 = 15 * 60;
 pub const LOGIN_TTL_SECONDS: u64 = 5 * 60;
@@ -40,6 +42,9 @@ pub const REFRESH_GRACE_SECONDS: u64 = 10;
 pub const MAINTENANCE_TTL_SECONDS: u64 = 30 * 60;
 pub const IDEMPOTENCY_RETENTION_SECONDS: u64 = 30 * 24 * 60 * 60;
 pub const MIGRATION_LEASE_SECONDS: u64 = 5 * 60;
+pub const WS_TICKET_TTL_SECONDS: u64 = 60;
+pub const MAX_WS_TICKETS: usize = 10_000;
+pub const MAX_WS_TICKETS_PER_ACCOUNT: usize = 64;
 pub const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_MIGRATION_CHUNKS: usize = 10_000;
 pub(crate) const MAX_PENDING_LOGINS: usize = 10_000;
@@ -67,6 +72,7 @@ pub struct ServerConfig {
     pub maintenance_ttl_seconds: u64,
     pub idempotency_retention_seconds: u64,
     pub migration_lease_seconds: u64,
+    pub ws_ticket_ttl_seconds: u64,
     pub max_batch_records: usize,
     pub max_batch_body_bytes: usize,
     pub max_page_bytes: usize,
@@ -88,6 +94,7 @@ impl Default for ServerConfig {
             maintenance_ttl_seconds: MAINTENANCE_TTL_SECONDS,
             idempotency_retention_seconds: IDEMPOTENCY_RETENTION_SECONDS,
             migration_lease_seconds: MIGRATION_LEASE_SECONDS,
+            ws_ticket_ttl_seconds: WS_TICKET_TTL_SECONDS,
             max_batch_records: MAX_BATCH_RECORDS,
             max_batch_body_bytes: MAX_BATCH_BODY_BYTES,
             max_page_bytes: MAX_PAGE_BODY_BYTES,
@@ -109,6 +116,7 @@ impl ServerConfig {
             || self.maintenance_ttl_seconds == 0
             || self.idempotency_retention_seconds == 0
             || self.migration_lease_seconds == 0
+            || self.ws_ticket_ttl_seconds == 0
         {
             return Err(ServerError::InvalidInput(
                 "token and lease TTLs must be positive".into(),
@@ -123,6 +131,7 @@ impl ServerConfig {
             self.maintenance_ttl_seconds,
             self.idempotency_retention_seconds,
             self.migration_lease_seconds,
+            self.ws_ticket_ttl_seconds,
         ]
         .into_iter()
         .any(|seconds| seconds > MAX_CONFIG_TTL_SECONDS)
@@ -179,6 +188,25 @@ pub struct AuthContext {
     pub device_name: String,
     pub slot_type: SlotType,
     pub credential_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WsTicketContext {
+    pub account_id: [u8; 16],
+    pub vault_id: [u8; 16],
+    pub session_id: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingWsCloseTarget {
+    Session([u8; 16]),
+    Account([u8; 16]),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingWsClose {
+    pub(crate) target: PendingWsCloseTarget,
+    pub(crate) reason: WsCloseReason,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +269,17 @@ struct IdempotencyEntry {
     status: u16,
     body: Vec<u8>,
     expires_at: u64,
+}
+
+#[derive(Clone, Debug)]
+struct WsTicket {
+    account_id: [u8; 16],
+    vault_id: [u8; 16],
+    session_id: [u8; 16],
+    #[allow(dead_code)]
+    created_at: u64,
+    expires_at: u64,
+    consumed_at: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -407,6 +446,9 @@ pub struct ServerCore {
     migrations: HashMap<[u8; 16], MigrationOperation>,
     active_migration_by_vault: HashMap<[u8; 16], [u8; 16]>,
     credential_rotations: HashMap<[u8; 16], CredentialRotation>,
+    ws_tickets: HashMap<[u8; 32], WsTicket>,
+    pending_events: Vec<NotificationEvent>,
+    pending_ws_closes: Vec<PendingWsClose>,
     last_cleanup_at: u64,
     logger: ServerLogger,
 }
@@ -445,6 +487,9 @@ impl ServerCore {
             migrations: HashMap::new(),
             active_migration_by_vault: HashMap::new(),
             credential_rotations: HashMap::new(),
+            ws_tickets: HashMap::new(),
+            pending_events: Vec::new(),
+            pending_ws_closes: Vec::new(),
             last_cleanup_at: 0,
             logger,
         };
@@ -878,6 +923,9 @@ impl ServerCore {
             vault.outbox.push(1);
         }
         let summary = vault_summary(&vault);
+        let initial_state = vault.state;
+        let initial_revision = vault.current_revision;
+        let restore_epoch = vault.restore_epoch;
         self.accounts.insert(
             account_id,
             Account {
@@ -922,6 +970,21 @@ impl ServerCore {
             } else {
                 (None, None)
             };
+        if initial_revision > 0 {
+            self.pending_events.push(NotificationEvent::vault_changed(
+                account_id,
+                request.vault_id,
+                initial_revision,
+                restore_epoch,
+            ));
+        }
+        self.pending_events.push(NotificationEvent::vault_state_changed(
+            account_id,
+            request.vault_id,
+            initial_state,
+            initial_revision,
+            restore_epoch,
+        ));
         Ok(SetupFinishResponse {
             vault: summary,
             maintenance_token,
@@ -1364,7 +1427,13 @@ impl ServerCore {
                 // A grace retry consumes the previous token once and does not
                 // extend the fixed grace deadline from the first rotation.
             } else if matches_previous {
-                self.revoke_session_family(session.family_id, now, "refresh_token_reuse");
+                let revoked_sessions =
+                    self.revoke_session_family(session.family_id, now, "refresh_token_reuse");
+                self.remove_ws_tickets_for_sessions(&revoked_sessions);
+                self.queue_ws_close_sessions(
+                    revoked_sessions,
+                    WsCloseReason::SessionRevoked,
+                );
                 return Err(ServerError::SessionRevoked);
             } else {
                 return Err(ServerError::InvalidRefreshToken);
@@ -1434,16 +1503,26 @@ impl ServerCore {
             .ok_or(ServerError::InvalidAccessToken)?;
         session.revoked_at = Some(now);
         session.revoked_reason = Some("logout".into());
+        self.remove_ws_tickets_for_session(auth.session_id);
+        self.queue_ws_close_session(auth.session_id, WsCloseReason::SessionRevoked);
         Ok(())
     }
 
-    fn revoke_session_family(&mut self, family_id: [u8; 16], now: u64, reason: &str) {
-        for session in self.sessions.values_mut() {
+    fn revoke_session_family(
+        &mut self,
+        family_id: [u8; 16],
+        now: u64,
+        reason: &str,
+    ) -> HashSet<[u8; 16]> {
+        let mut revoked = HashSet::new();
+        for (session_id, session) in self.sessions.iter_mut() {
             if session.family_id == family_id && session.revoked_at.is_none() {
                 session.revoked_at = Some(now);
                 session.revoked_reason = Some(reason.to_owned());
+                revoked.insert(*session_id);
             }
         }
+        revoked
     }
 
     pub fn delete_account(
@@ -1497,7 +1576,7 @@ impl ServerCore {
             .filter(|(_, session)| session.account_id == auth.account_id)
             .map(|(id, _)| *id)
             .collect();
-        for session_id in session_ids {
+        for &session_id in &session_ids {
             if let Some(session) = self.sessions.remove(&session_id) {
                 self.session_by_access_hash.remove(&session.access_token_hash);
                 if let Some(previous) = session.previous_refresh_token_hash {
@@ -1533,9 +1612,15 @@ impl ServerCore {
             .retain(|_, id| !migration_ids.contains(id));
         self.credential_rotations
             .retain(|_, rotation| rotation.account_id != auth.account_id);
+        self.ws_tickets
+            .retain(|_, ticket| ticket.account_id != auth.account_id);
+        self.pending_events
+            .retain(|event| event.account_id != auth.account_id);
         self.vaults.remove(&vault_id);
         self.accounts.remove(&auth.account_id);
         self.accounts_by_username.remove(&username);
+        self.queue_ws_close_sessions(session_ids, WsCloseReason::SessionRevoked);
+        self.queue_ws_close_account(auth.account_id, WsCloseReason::SessionRevoked);
         Ok(EmptyResponse {})
     }
 
@@ -2022,6 +2107,10 @@ impl ServerCore {
             vault
                 .idempotency
                 .retain(|_, entry| entry.expires_at > now);
+            // Notifications are broadcast directly after each successful memory
+            // mutation; the in-memory outbox only records revision history and
+            // is trimmed during periodic cleanup.
+            vault.outbox.clear();
         }
         let expired_migrations: HashSet<[u8; 16]> = self
             .migrations
@@ -2046,6 +2135,7 @@ impl ServerCore {
         let rotation_cutoff = now.saturating_sub(CREDENTIAL_ROTATION_RETENTION_SECONDS);
         self.credential_rotations
             .retain(|_, rotation| rotation.updated_at > rotation_cutoff);
+        self.ws_tickets.retain(|_, ticket| ticket.expires_at > now);
         self.last_cleanup_at = now;
     }
 

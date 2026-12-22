@@ -340,7 +340,13 @@ AAD 使用长度前缀的规范二进制编码，至少绑定：
 - `sessions` 保存 `device_id`、`family_id`、`access_token_hash`、`access_token_expires_at`、`refresh_token_hash`、`previous_refresh_token_hash`、`refresh_grace_until`、`reauth_at`、`last_refreshed_at`、`session_epoch`、撤销原因和过期时间。维护操作另要求近期 `reauth_at` 或独立维护会话。未完成的 OPAQUE login/reauth 中间态保存在单实例进程内存中并设容量上限，进程重启或多实例切换后按 `invalid_login` 处理、客户端重新开始登录。
 - 维护会话由 `/v1/auth/reauth/start|finish` 通过主密码或恢复码重新完成 OPAQUE 认证后签发，绑定账号、`vault_id`、用途（`migration`/`import`/`credential_rotation`）、签发 `session_id`、账号 `session_epoch` 和短有效期；未完成的 reauth 中间态同样绑定发起会话 `session_id`，必须由同一会话完成；校验时必须同时匹配当前 access token 所属会话与 epoch，不能仅凭 access/refresh token 获得，签发会话登出后也不可换用其它 access token 使用。`setup/finish(mode=migration)` 随附的迁移维护令牌没有签发会话，`session_id` 为空但同样绑定账号 epoch。设备接口以 `sessions.id` 作为设备会话标识：`GET /v1/devices` 返回当前账号仍有效（未撤销、未过期、`session_epoch` 与当前凭据世代匹配）的会话条目（`session_id`/`device_id`/`device_name`/`slot_type`/`current`/`created_at`/`last_refreshed_at`/`expires_at`），按创建时间倒序最多返回 1,000 条；`DELETE /v1/devices/{session_id}` 仅撤销同账号该会话（标记 `device_removed`，重复删除幂等，跨账号或不存在返回 `404 session_not_found`），撤销后 access/refresh token 立即失效。
 - 普通 `token_expired` 先刷新一次；明确 `session_revoked`、`credential_generation_changed` 或刷新失败时清空 DEK、断开 WebSocket 并锁定，不能继续展示“已解锁”的旧状态；错误响应使用稳定机器码区分这三类，客户端不依赖文案分支。
-- WebSocket 一次性短寿命票据放在握手 `Authorization: Bearer` 请求头（原生客户端）或经脱敏的子协议中，**不得放在 URL query**。票据一次性、绑定会话/vault/IP 可选策略并防重放。
+- WebSocket 一次性短寿命票据放在握手 `Authorization: Bearer` 请求头，**不得放在 URL query**（`/ws` 与 `/ws-ticket` 只要出现 query 分隔符 `?` 即返回 `400 invalid_input`，包括裸 `?` 或空 query；query 校验先于票据校验/消费，拒绝的尝试不得消费票据）。客户端先通过已认证的 `POST /v1/vault/{vault_id}/ws-ticket` 取得 `{ticket, expires_at}`：ticket 为高熵不透明随机字符串（64 位小写 hex 编码 32 字节随机值），服务端只在 `ws_tickets` 保存 `SHA-256(ticket)` 哈希，不保存或记录原文；默认 TTL 为 60 秒（`ServerConfig.ws_ticket_ttl_seconds` 必须为正且不超过 10 年），过期时间 `expires_at` 为 Unix 秒。票据必须绑定当前 `account_id`、`vault_id` 与签发它的 `session_id`；`POST /ws-ticket` 使用普通 access token 鉴权，vault 必须属于该账号（跨 vault/账号返回 `404 vault_not_found`，不泄露存在性），缺少/无效 access token 返回 `401 unauthorized`。
+- 票据是严格的一次性凭据：`GET /v1/vault/{vault_id}/ws` 完成 WebSocket 升级握手时，以 `Authorization: Bearer <ticket>` 单一请求头携带票据（缺失、格式错误、重复 Authorization 头、未知、已过期、已消费或跨 vault 一律返回 `401 ws_ticket_invalid`，且拒绝的尝试不消费票据）。消费票据时必须在同一事务/临界区内重新校验：票据未过期且未消费；绑定的会话仍存在、未撤销、未过期；`sessions.session_epoch == accounts.session_epoch`（否则 `401 session_revoked`）；`sessions.credential_generation` 等于该 slot 的 active 凭据世代（否则 `401 credential_generation_changed`）；`key_slots.credential_generation` 等于 active 凭据世代且 `key_slots.key_version == vaults.key_version`（否则 `401 credential_generation_changed`）。校验成功后原子写入 `consumed_at`，重放返回 `401 ws_ticket_invalid`；并发升级同一票据最多一个成功。票据原文、access/refresh token、密码、恢复码、OPAQUE 消息与密钥材料均不得进入日志。
+- 会话绑定、票据清理与撤销关闭：`ws_tickets.session_id` 绑定签发会话，WebSocket 订阅在 `NotificationHub` 中同样记录该 `session_id`。所有显式会话失效路径（`logout`、`delete_device`、refresh token 重放触发的会话族撤销、凭据轮换、`delete_account`）在成功提交/原子状态变更后，由存储层在同一事务/临界区内删除被撤销会话关联的 `ws_tickets`（PostgreSQL 的 `logout`/`delete_device`/refresh 族撤销/轮换/`delete_account` 以集合 SQL 删除，账号删除同时由外键级联；内存后端用 `retain` 清理），并调用通知 hub 主动关闭绑定连接：`close_sessions` 精确关闭被撤销的 `session_id`（`master` 轮换撤销并关闭账号下全部会话，`recovery` 轮换只撤销并关闭 `slot_type=Recovery` 会话并保留 master 会话与其连接），`delete_account` 同时按账号关闭连接并记录全部已删除会话；校验失败、冲突或事务回滚不得关闭任何连接或删除票据。refresh token 族重放会在提交撤销后返回 `401 session_revoked`，该已提交撤销仍触发关闭。成功路径向客户端发送 WebSocket Close 帧：关闭码 `1008`（Policy Violation），reason 为稳定机器码 `session_revoked`（logout/delete_device/refresh 族重放/delete_account）或 `credential_generation_changed`（master/recovery 凭据轮换），不得包含票据、令牌、账号或内部细节。连接处理收到关闭信号后及时发送 Close 帧、退出并释放订阅计数和空通道，不阻塞其它连接或广播。
+- 最近撤销会话竞态保护：hub 在关闭/撤销时记录最近被撤销 `session_id` 的关闭原因（默认 300 秒时间窗、最多 10,000 条，随订阅/关闭操作清理过期项并按最旧记录淘汰）；订阅在占用连接槽前检查 tombstone，命中则返回对应的 `401 session_revoked` 或 `401 credential_generation_changed`，覆盖“票据已消费但尚未 subscribe 时会话刚好被撤销”的握手窗口，确保不会打开本应失效的长连接；新建会话使用新的随机 `session_id`，不受旧 tombstone 影响。
+- PostgreSQL 消费票据锁序：`consume_ws_ticket` 先读取票据元数据（不锁票据），随后对绑定 session 行加 `FOR SHARE` 锁并按当前会话/账号 epoch、凭据与密钥槽世代重新校验，最后以 `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now` 原子消费；撤销路径按 `session -> ticket` 顺序先更新/锁定 session 行再删除对应 `ws_tickets`，签发与清理事务不反向获取 session 锁，全链路统一锁序避免与消费并发死锁；消费事务提交后到订阅之间发生的撤销由上述 tombstone 拦截。
+- 握手顺序与连接容量 429：升级端点先消费一次性票据再在 hub 中申请连接槽（保留先验票后占槽以避免两阶段票据消费竞态）。因此当全局/账号/vault 连接上限触发 `429 rate_limited`（`Retry-After: 5`）时，该票据已被消费且不可重放；客户端必须按 `Retry-After` 退避并重新调用 `POST /v1/vault/{vault_id}/ws-ticket` 获取新票据后再重连（不得复用旧票据）。hub 申请失败发生在 `on_upgrade` 之前：不会建立连接、不会注册订阅或增加连接计数，也不会留下半连接或 `101` 响应；先消费后占槽是避免两阶段消费竞态的明确设计取舍。票据签发容量受限同样返回 `429 rate_limited`（`Retry-After: 60`），与连接容量 `Retry-After: 5` 区分。
+- `ws_tickets` 容量与清理：PostgreSQL 与内存后端统一强制执行全局 `10,000` 张、每账号 `64` 张上限（超限返回 `429 rate_limited`，`Retry-After: 60`）；签发时清理已过期票据，后台清理任务（PostgreSQL 每 60 秒、内存后端按清理间隔）删除 `expires_at <= now` 的过期行，账号/vault/会话删除时由外键级联清理。PostgreSQL 签发事务在过期清理、容量检查与插入前先取得专用事务级 advisory lock（`WS_TICKET_CAPACITY_ADVISORY_LOCK_KEY`，取值 `0x504e_4200_0003`，与 `MIGRATION_ADVISORY_LOCK_KEY`/`SETUP_CREATION_ADVISORY_LOCK_KEY` 隔离）串行化多连接/多实例签发，使容量检查与插入原子、与内存后端 core 锁语义一致；清理后以单条 `COUNT(*)` + `COUNT(*) FILTER (WHERE account_id = $1)` 聚合查询同时取得全局与账号票据数，减少远程往返；限流、校验失败或异常时事务回滚，且只以 `token_hash` 入库、不存票据原文。`POST /v1/vault/{vault_id}/ws-ticket` 的限流 class 为 `ws_ticket`，`GET /v1/vault/{vault_id}/ws` 的限流 class 为 `ws`（与其他受限接口共用每 IP 分类的 60 次/60 秒窗口，IPv6 按 `/64` 分组）。限流 class 与访问日志“不查会话”仅严格匹配 `/v1/vault/{32 位小写 hex vault_id}/ws-ticket` 与 `/v1/vault/{32 位小写 hex vault_id}/ws`（恰好一段 32 位小写 hex，无额外斜杠或段；大写/非 hex/长度不符/多余段均不匹配）；相似路径按普通路由返回 `404`/`400`，不进入 ws 限流桶也不跳过会话查询。
 
 ### 7.4 锁定、断线与撤销
 
@@ -349,6 +355,7 @@ AAD 使用长度前缀的规范二进制编码，至少绑定：
 - DPAPI/Hello 只解开本地 DEK 材料，不代替服务端会话。解锁时必须在线刷新/验证会话；会话失效时要求重新 OPAQUE 登录，不能仅凭 Hello 继续访问远端数据。
 - 锁定时停止实时消息和后台写入；旧任务携带的会话代次在新解锁、换账号或维护操作后一律失效。
 - 收到 `session_revoked` 或 `credential_generation_changed` 需要清空并锁定前，若存在未保存编辑草稿，必须提示用户原因并提供复制草稿/查看入口，不能静默丢弃；用户确认后再执行清空。
+- 服务端主动关闭 WebSocket 的 Close 帧（`1008`，reason `session_revoked`/`credential_generation_changed`）与 HTTP 稳定错误码语义一致；客户端收到后按会话失效处理（重新校验并不得把连接关闭误当作可静默重连的网络断线），刷新后仍无效则清空 DEK 并锁定。`1008` + `unexpected_data_frame` 表示客户端发送了协议外的 `Text`/`Binary` 数据帧，按连接级协议错误处理并重连，不视为会话失效。
 
 
 ---
@@ -409,7 +416,15 @@ record_tombstones                        // 永久防复活标记，一期不 GC
 - vault_id / record_id / last_record_version / purged_revision / created_at
 
 outbox
-- vault_id / revision / published_at / created_at
+- vault_id / revision / published_at / created_at   // 每库每 revision 一条，未发布索引用于提交后唤醒派发与 2 秒低频兜底扫描
+
+vault_state_events
+- id / vault_id / state / latest_revision / restore_epoch
+- published_at / created_at                        // 状态转换事件，与状态更新同事务写入
+
+ws_tickets
+- token_hash / account_id / vault_id / session_id  // token_hash 为 SHA-256，主键；其余外键级联
+- created_at / expires_at / consumed_at            // 一次性消费，成功升级时写 consumed_at
 
 idempotency_keys
 - account_id / vault_id / key / request_hash / status_code / response_body
@@ -467,9 +482,11 @@ pnb_schema_migrations                     // 内置迁移版本记录
 - `idempotency_keys` 使用 `UNIQUE(account_id, vault_id, key)`；一期至少保留 30 天，过期清理只释放快速重试记录，客户端晚于该期限必须先查询权威状态。
 - `staged_records` 使用 `UNIQUE(operation_id, sequence)`，保存 `chunk_hash` 以支持幂等重传/接管核对，且 operation 必须处于有效维护 lease 内；`staged_record_ids(operation_id, record_id)` 主键索引避免上传分块时反复反序列化全部历史分块查重，`maintenance_operations.has_manifest` 记录初始 Manifest 是否已暂存；激活或 abort 时同时清理两张暂存表。
 - `setup_operations` 通过 `setup_token_hash` 授权并短 TTL/一次性写消费；`staged_credentials` 使用 `UNIQUE(setup_operation_id, slot_type)`；`credential_rotations` 每个 `(vault_id, slot_type)` 同时至多一个 staged（新的 start 先把旧 staged 标记 aborted），active 行仅保存请求哈希与首次完成响应供幂等查询并清空暂存凭据材料；终态与过期 staged 行保留 24 小时后由周期清理删除，内存后端另设账号 64/全局 10,000 上限且 PostgreSQL 单账号上限 64（超限返回 `429 rate_limited`）；`oprf_recovery_tickets` 一次性消费且必须绑定 account/vault/session。
+- `ws_tickets` 以 `token_hash`（32 字节 SHA-256）为主键，保存 `account_id`/`vault_id`/`session_id`/`created_at`/`expires_at`/`consumed_at`；触发器 `pnb_ws_tickets_consistent` 校验插入/更新的 `account_id` 同时匹配 `vault_id` 所属账号与 `session_id` 所属账号，外键 `ON DELETE CASCADE` 随账号、vault、会话删除清理；PostgreSQL 与内存后端均强制全局 10,000 张、每账号 64 张上限并周期清理过期行（内存后端在清理间隔内回收，PostgreSQL 每 60 秒清理）。`vault_state_events(id BIGSERIAL, vault_id, state, latest_revision, restore_epoch, published_at, created_at)` 与状态更新同事务写入，触发器/CHECK 约束限定 `state` 为 `provisioning/migrating/active/restoring`；`outbox` 与 `vault_state_events` 的已发布行（`published_at IS NOT NULL`）保留 24 小时后由周期清理按 `published_at` 部分索引分批（每张表每轮 10,000 行）删除，防止远程库无界增长；未发布行由派发任务消费（业务提交成功后唤醒立即派发，另有 2 秒低频兜底扫描）。
+- 通知事件完整性与清理：每次 vault 当前状态或 `current_revision` 变化必须在同一事务写入对应 `vault_state_events`（状态转换）或 `outbox`（每个新 revision 一条，含 setup empty 初始 revision 1 以及 migration 激活拆分的每个 revision）；幂等重放、冲突/校验失败和回滚不得写入事件。`setup/finish` 创建 vault 时同时写入初始状态事件（`active` 或 `provisioning`）和 empty 模式的初始 outbox 行；`migration/start` 写入 `migrating`、`migration/activate` 写入各 revision 的 outbox 与 `active`、`migration/abort` 从 `migrating` 回退写入 `provisioning`。内存后端在成功修改后把对应 `NotificationEvent` 入队，仅在业务操作整体成功且解锁后广播；错误路径丢弃未发布事件，不能泄漏到后续请求。
 - Manifest 使用保留的固定单例 `MANIFEST_RECORD_ID = [0u8; 16]`（16 字节全零），普通 Entry 不得使用该 ID；只能由 setup/finish 初始创建或 `ManifestUpdate` 修改，其他 `record_id` 不得声明为 Manifest。
 - 所有查询先验证账号、会话、vault 归属和状态，再按记录 ID 查询；外键包含 `vault_id` 或等效复合约束。
-- `pnb_schema_migrations(version, applied_at, checksum)` 记录已应用的内置迁移与 schema 校验和；启动时在单个事务内持有事务级 `pg_advisory_xact_lock` 检查并执行未应用迁移，schema 变更与版本/校验和记录同事务提交，失败整体回滚、异常断开自动释放锁，重试幂等；已应用版本校验和不匹配或缺失时拒绝启动。预发布阶段（尚未发布 v1 schema）允许直接修改 `0001_init.sql`，已有开发库需重建空库；正式发布后已发布迁移文件不原地修改，新 schema 变更追加新版本。
+- `pnb_schema_migrations(version, applied_at, checksum)` 记录已应用的内置迁移与 schema 校验和；启动时在单个事务内持有事务级 `pg_advisory_xact_lock` 检查并执行未应用迁移，schema 变更与版本/校验和记录同事务提交，失败整体回滚、异常断开自动释放锁，重试幂等；已应用版本校验和不匹配或缺失时拒绝启动（包括 `0001_init.sql` 新增的 `vault_state_events`/`ws_tickets`/通知清理索引变更）。预发布阶段（尚未发布 v1 schema）允许直接修改 `0001_init.sql`，已有开发库必须重建空库后再启动，不能手工忽略校验和不匹配；正式发布后已发布迁移文件不原地修改，新 schema 变更追加新版本。
 - 数据库触发器兜底一致性：`key_slots` 的凭据必须属于同一 vault 账号、槽类型和凭据世代；`maintenance_operations.owner_session_id` 必须属于同一 account/vault；`staged_records.vault_id` 必须与 operation 的 vault 一致；`record_revisions` 禁止 UPDATE/DELETE（事务内受控级联删除守卫除外）。
 - 硬上限具体值建议：单条明文 ≤ 192 KiB（密文 ≤ 256 KiB）；普通批次 ≤ 1,000 条且序列化请求体 ≤ 8 MiB；单个 revision ≤ 1,000 条且正文 ≤ 8 MiB；单页响应硬上限 ≥ 最大 revision 加响应包装余量（如 16 MiB，软目标 500 条/8 MiB；服务端配置校验要求 `max_page_bytes ≥ max_batch_body_bytes + 4096`）；迁移分块 ≤ 8 MiB；暂存总量和用户配额按部署配置。服务端不得把单页硬上限配置得小于单 revision 上限。
 
@@ -527,7 +544,7 @@ Content-Type: application/json
 3. 先检查幂等键；相同原始请求直接返回第一次响应，相同键不同请求哈希则拒绝。
 4. 对首次请求检查 `base_version`、永久墓碑、`key_version` 和 `base_manifest_version == Manifest.record_version`（不匹配返回 `409 manifest_conflict`）。
 5. 分配一个 `vault_revision`，同时写入当前 `records`、追加式 `record_revisions`、幂等结果和 outbox。
-6. 提交后由 outbox 派发通知；崩溃后可从未发布 outbox 补发。
+6. 提交成功后唤醒 outbox 派发任务广播通知（提交前或回滚不广播）；派发失败、崩溃或其它实例写入的事件由 2 秒低频兜底轮询从未发布 outbox 补发。
 
 ### 9.2 原子批次 DTO
 
@@ -624,13 +641,22 @@ Idempotency-Key: <batch-mutation-id>
 
 ### 10.4 WebSocket
 
-通知只包含 `{type: "vault_changed", vault_id, latest_revision, restore_epoch}`，不含条目明文或密文；vault 状态变化（如 `migrating`/`active`/`restoring`）另发 `{type: "vault_state_changed", vault_id, state, latest_revision, restore_epoch}`，该通知可重复/丢失，客户端仍以 `GET /v1/vault/{vault_id}` 的结果为准。
+通知 DTO 只包含以下两种严格 JSON 形态（二进制 16 字节字段使用带填充的标准 RFC 4648 Base64，`deny_unknown_fields` 拒绝任何额外字段/未知类型/未知 `state` 值）：
 
-- 通知只是提示，客户端仍通过 HTTPS 增量拉取并验证。
-- revision 分配、当前行、追加历史、幂等结果和 outbox 在同一事务；提交后由 outbox 派发。
-- 自己的推送可能先于 HTTP 响应，按 mutation ID、记录 ID 和版本去重。
-- 先取得快照游标再连接；断线用原游标补偿，重复通知忽略，票据过期重新获取。
-- 保留 30–60 秒低速轮询兜底；网络超时、服务重启和通知重复均为正常可恢复场景。
+```json
+{"type":"vault_changed","vault_id":"<base64-16>","latest_revision":42,"restore_epoch":"<base64-16>"}
+{"type":"vault_state_changed","vault_id":"<base64-16>","state":"provisioning|migrating|active|restoring","latest_revision":42,"restore_epoch":"<base64-16>"}
+```
+
+- 通知不含条目明文、密文、mutation ID、token 或账号标识；`vault_changed` 对应每个实际提交的新 revision（包括 setup empty 初始 revision 1 和迁移激活拆分的每个 revision），`vault_state_changed` 对应实际 vault 状态变化（setup 初始 `active`/`provisioning`、`migration/start` → `migrating`、`migration/activate` → `active`、`migration/abort` 从 `migrating` → `provisioning`）。幂等重放、失败写入、冲突和事务回滚不得产生通知；提交前不得发送。
+- 通知只是提示，客户端仍通过 HTTPS `GET /v1/vault/{vault_id}`、快照和增量拉取并验证，按 mutation ID、记录 ID 与版本去重；服务端通知可重复、乱序或丢失，自己的推送可能先于 HTTP 响应。客户端先取得快照游标再连接；断线用原游标补偿，重复通知忽略，票据过期重新获取新票据；保留 30–60 秒低速轮询兜底，网络超时、服务重启和通知丢失均为正常可恢复场景。`restore_epoch` 变更或状态非 `active` 时按 §10.1–§10.2 重新同步/拒绝读取。
+- PostgreSQL 派发机制：业务事务在同一事务中写入 vault 当前状态、revision 历史、幂等结果、`outbox`（每库每 revision 一条）以及状态转换的 `vault_state_events`；提交后才可能被派发：同一进程内所有成功写入 outbox/状态事件的事务仅在事务提交成功后唤醒 publisher（错误、回滚与提交前绝不唤醒、不广播）。publisher 通过 `tokio::select!` 等待提交后唤醒通知或低频兜底间隔（`OUTBOX_PUBLISH_FALLBACK_INTERVAL_MS = 2000` 毫秒）触发；每次触发后循环执行一条集合 SQL（对 `outbox` 与 `vault_state_events` 各用 `WHERE published_at IS NULL` 的部分索引 + `ORDER BY` + `LIMIT 256` 的 `FOR UPDATE ... SKIP LOCKED` CTE，紧接 `UPDATE ... SET published_at = $now ... FROM claimed ... RETURNING` 并连接 `vaults` 取 `account_id`；`outbox` 行本身无 `restore_epoch` 列，`vault_changed` 使用当前 `vaults.restore_epoch`，而 `vault_state_events` 的 `RETURNING` 与广播使用事件行自身的 `e.restore_epoch`，后续灾备恢复修改 `vaults.restore_epoch` 不会把旧未发布状态事件改写成新 epoch），单次语句原子 claim/标记并要求提交成功后才向本进程 `NotificationHub` 广播；单批上限各 256 条、排序确定（outbox 按 `(vault_id, revision)`，状态事件按 `id`）。集合 SQL 返回本轮广播事件数量；publisher 在唤醒后连续分批 drain 直到某批返回 0 条事件，批次间让出调度并在单轮连续 16 批后重新进入 `select!` 自动续排，避免单批 256 条导致剩余事件等待兜底。低频兜底轮询用于进程崩溃/重启后的补发、多实例写入、直接数据库写入及唤醒遗漏或派发失败后的恢复，空闲时每 2 秒仅扫描一次（启动后先执行一次）；为 best-effort 提示语义，提交后广播前崩溃仍可能丢失提示（客户端依赖 HTTPS 快照/增量与轮询兜底）。**单实例边界**：当前 WebSocket 实时通知仅支持单实例本地广播——`NotificationHub`、连接表、广播通道与最近撤销会话 tombstone 都只在单进程内存中。多实例部署下，PostgreSQL outbox 的 `SKIP LOCKED` 会把事件标记为已发布，但只广播到 claim 到该事件的实例，连接在其它实例上的 WS 客户端可能错过通知（也收不到其它实例触发的撤销主动断开），只能依赖客户端 30–60 秒低速轮询与 HTTPS 快照/增量兜底；多实例 WebSocket 需要未来引入 PostgreSQL `LISTEN/NOTIFY` 或外部 Pub/Sub（或按实例广播/多监听），当前不实现；若无本地订阅者则直接丢弃。publisher 任务在 `shutdown`/`close`/Drop 时随后台任务一起中止（被 abort，不等待已关闭资源）。派发错误连续发生时 `notification_publish_failed` 日志最多每 5 秒记录一次错误码并在成功后恢复。内存后端不维护持久 outbox 派发队列，而是在业务操作成功后把事件放入待发布队列，成功解锁后同步广播（错误路径丢弃未发布事件）。
+- 内存与 PostgreSQL 均须覆盖同一组状态路径：`setup/finish` 写初始状态事件（`active`/`provisioning`，empty 模式另有初始 revision 1 的 `vault_changed`）；记录单条/批量写每个成功 revision 产生 `vault_changed`；`migration/start`、`migration/activate`、`migration/abort` 在成功点产生对应 `vault_state_changed` 与 revision 通知；`delete_account` 只允许 `provisioning` 账号，事务/临界区级联清理账号、vault、`outbox`、`vault_state_events`、`ws_tickets` 及相关会话/维护/暂存记录，不产生通知。
+- 连接与队列约束：每个本地 hub 全局最多 `10,000` 条已订阅连接、每账号最多 `64` 条、每 vault 最多 `64` 条（超限返回 `429 rate_limited`，`Retry-After: 5`）；每 vault 广播通道容量 `64` 条通知，慢消费者发生 lag 时由传输层关闭连接（不无限缓冲、不阻塞派发）；心跳间隔 `30` 秒（`WS_PING_INTERVAL_SECONDS`）、空闲超时 `90` 秒（`WS_IDLE_TIMEOUT_SECONDS`）、写超时 `10` 秒（`WS_WRITE_TIMEOUT_SECONDS`）；仅客户端 `Pong` 帧刷新 `last_seen`，`Ping` 由底层 WebSocket 自动排队回复 `Pong` 但不刷新 `last_seen`（不能靠 Ping 续命），`Close` 断开；连接 guard 在断开/出错时归还计数并清理空通道。WebSocket 升级时通过 Axum `WebSocketUpgrade::max_message_size`/`max_frame_size` 设置入站上限 `WS_MAX_MESSAGE_BYTES = 4096`（4 KiB）与 `WS_MAX_FRAME_BYTES = 4096`（4 KiB）（常量定义于 `server/src/notify.rs`）；服务端只向客户端发送文本通知帧，客户端入站 `Text`/`Binary` 数据帧不参与业务：收到任意合法数据帧立即以 Close `1008`、reason `unexpected_data_frame`（`WS_CLOSE_REASON_UNEXPECTED_DATA_FRAME`）主动断开并释放订阅计数，不刷新空闲计时；超限帧/消息由底层 WebSocket 报错并关闭连接（断开后释放订阅计数）。
+- 会话绑定与主动关闭：每个 hub 订阅记录 `session_id`，撤销/轮换/删账号提交成功后由 `close_sessions`/`close_account` 精确关闭受影响连接（不误关其它设备或新登录会话），发送 `1008` Close 帧，reason 为稳定机器码 `session_revoked`（logout、delete_device、refresh 族重放、delete_account）或 `credential_generation_changed`（master/recovery 轮换）；master 轮换关闭账号下全部会话，recovery 轮换只关闭 recovery slot 会话并保留 master 会话及其 WS。被撤销会话的 `ws_tickets` 在同一撤销事务/临界区删除；失败、冲突与回滚不关闭连接。hub 对最近撤销的 `session_id` 保留有界 tombstone（默认 300 秒、最多 `10,000` 条，清理过期并按最旧淘汰），订阅前命中则拒绝，覆盖票据已消费但尚未订阅的竞态；新建会话使用新 `session_id` 不受影响。
+- 握手顺序与 429 票据语义：升级路径先消费票据（会话/epoch/凭据/密钥槽校验并原子写入 `consumed_at`）再在 hub 申请连接槽；若因连接上限返回 `429 rate_limited`，票据已经消费且不能重放，客户端退避后必须重新申请 `ws-ticket`；申请失败发生在 `on_upgrade` 之前，不建立连接、不增加订阅计数、不留半连接；不得为省票据改成先占槽后消费或分两阶段消费。PostgreSQL 消费票据按“读票据元数据 → 锁 session `FOR SHARE` → 原子更新 ticket”顺序，撤销按“锁/更新 session → 删除 ticket”顺序，统一 `session -> ticket` 锁序避免死锁。
+- `POST /v1/vault/{vault_id}/ws-ticket` 与 `GET /v1/vault/{vault_id}/ws` 的请求/响应、票据生命周期与错误码见 §7.3、§12 与 §12.1；握手成功返回 `101 Switching Protocols`，其余错误统一为 JSON 错误响应（`400 invalid_input` 包括握手带任何 query（含裸 `?`）、非法升级请求与未知请求字段；`401 ws_ticket_invalid`/`unauthorized`/`session_revoked`/`credential_generation_changed`；`404 vault_not_found`；`429 rate_limited` 带 `Retry-After`）。握手 `http_request` 访问日志不把票据当 access token 查询会话，也不记录 `account_id`/`vault_id`/`device_id`；`ws_ticket_issue` 成功日志记录 `request_vault_id` 与会话派生字段（`account_id`/`vault_id`/`device_id`）用于审计，任何日志都不得包含票据/令牌原文或密码/恢复码。
+- 清理：PostgreSQL 清理任务每 60 秒执行：删除 `ws_tickets.expires_at <= now`（被撤销会话的票据已在撤销事务中即时删除，清理任务只处理过期或历史残留）；删除 `outbox`/`vault_state_events` 中已发布且 `published_at <= now - 24h` 的行，每张表每轮最多删除 `10,000` 行（按 `published_at` 部分索引排序分批），清理失败记录 `cleanup_failed`（错误码）；内存后端按清理间隔删除过期 `ws_tickets` 并裁剪 in-memory outbox 历史。未发布事件由 publisher 消费；长时间派发故障或关闭自己连接期间的提示允许丢失并由 HTTPS 兜底。
 
 
 ---
@@ -777,6 +803,7 @@ GET    /v1/vault/{vault_id}/ws
 - `GET /v1/protocol/params` 只返回公开的协议/套件/当前 `oprf_key_id`/KSF 上限与最低客户端版本；客户端必须校验响应不低于本地基线，拒绝降级或未知值。
 - 认证与刷新错误响应必须用稳定机器码区分 `token_expired`、`session_revoked`、`credential_generation_changed`；前者可刷新一次，后两者清空 DEK 并锁定（见 §7.3）。
 - 保险库 API 只接受密文信封；认证 API 只接受选定 OPAQUE 套件消息，禁止密码明文、额外密码哈希或直接 KEK 旁路。
+- `POST /v1/vault/{vault_id}/ws-ticket` 使用 `Authorization: Bearer <access-token>`，请求体可省略或为严格空对象 `{}`（`WsTicketRequest`，拒绝未知字段），最大 64 KiB；禁止 query 参数（只要出现 query 分隔符即返回 `400 invalid_input`，包括裸 `?`；拒绝发生在票据校验/消费前，不得消费票据）；成功响应为严格 JSON `{"ticket":"<opaque>","expires_at":<unix-seconds>}`。`GET /v1/vault/{vault_id}/ws` 为 WebSocket 升级端点，票据只能放在单一 `Authorization: Bearer <ticket>` 请求头（不得放 URL query），禁止 query 参数（含裸 `?`，且拒绝不消费票据）；握手失败返回稳定错误码（见 §7.3、§10.4）。
 - 所有错误使用稳定机器码 + 可展示信息；非 active vault 返回 `vault_not_active` 或 `maintenance_in_progress` 和 `Retry-After`。
 - 所有列表有固定上限；认证、授权、输入长度、Base64、历史信封和密文大小在进入数据库前校验。
 - DTO 与数据库模型分离，协议、AAD、密钥槽和记录 schema 分别版本化，未知版本明确拒绝。
@@ -795,7 +822,8 @@ GET    /v1/vault/{vault_id}/ws
 - 快照响应包含 `snapshot_revision/restore_epoch/min_retained_revision/records/has_more/next_after_record_id?`；增量响应包含 `restore_epoch/records[{change_revision, record}]/next_cursor/latest_revision/has_more/snapshot_required`。快照参数越界返回 409 `snapshot_required`；增量对过旧或超前游标返回 `snapshot_required=true` 的空记录响应；`limit=0` 为参数错误，超过服务端页上限按上限截断，单个 revision 永不跨页拆分。
 - 迁移分块请求体为 `{records: [EncryptedRecord...]}`，`chunk_hash` 为原始请求体字节的 SHA-256（服务端存储并在状态/接管响应中以 Base64 返回）；序号从 0 开始且激活时不得有缺口。重复上传同一序号按 `chunk_hash` 幂等，不同哈希返回 409 `chunk_hash_mismatch`。激活时初始 Manifest 固定写入 revision 1，其余记录按 §8.2 上限拆分为多个有界 revision；激活响应包含 vault 摘要与 `final_revision/revisions_written/records_written`，重复激活返回同一结果。
 - 公开参数接口 `GET /v1/protocol/params` 返回现有 `ProtocolParams` 字段与 `min_client_version`；客户端拒绝低于本地基线或未知值。
-- HTTP 访问日志事件为 `http_request`，至少包含 `request_id`、`method`、`path`（不含 query，超过 256 字符截断）、`status`、`latency_ms` 以及由 access token 解析出的 `account_id/vault_id/device_id`（若已认证）；响应头回传 `X-Request-Id`。429/404/405/413、百分号编码路径的 400、`/v1/auth/opaque/credentials/` 路径参数校验失败的 400、协议参数、refresh、OPAQUE 注册登录与 setup 路由不查询会话表，避免伪造 Bearer 触发额外数据库查询。
+- HTTP 访问日志事件为 `http_request`，至少包含 `request_id`、`method`、`path`（不含 query，超过 256 字符截断）、`status`、`latency_ms` 以及由 access token 解析出的 `account_id/vault_id/device_id`（若已认证）；响应头回传 `X-Request-Id`。429/404/405/413、百分号编码路径的 400、`/v1/auth/opaque/credentials/` 路径参数校验失败的 400、协议参数、refresh、OPAQUE 注册登录、setup 路由以及 WebSocket 升级路由（`/v1/vault/{vault_id}/ws`）不查询会话表，避免伪造 Bearer/握手票据触发额外数据库查询；`/ws` 的 101 访问日志不得包含账号/会话/vault/设备标识。`ws_ticket_issue` 日志按现有安全日志风格记录 `request_vault_id`、会话派生审计字段（`account_id`/`vault_id`/`device_id`）、`outcome` 与错误码（失败时按现有字段规则），绝不记录 ticket 原文、access/refresh token、密码、恢复码、OPAQUE 消息或密钥材料。
+- `/ws-ticket` 路由使用 auth 请求体限制（64 KiB）和限流 class `ws_ticket`，`/ws` 使用限流 class `ws`；两者按客户端 IP 每 60 秒最多 60 次限流窗口（IPv6 聚合 `/64`，受限接口共用 `RateLimiter` 桶上限与清理策略）。仅严格匹配 `/v1/vault/{32 位小写 hex vault_id}/ws-ticket` 或 `/v1/vault/{32 位小写 hex vault_id}/ws`（恰好一段 32 位小写 hex，无额外斜杠或段）的路径应用对应限流 class 与访问日志跳过会话查询；其它相似路径按普通路由处理（`404`/`400`），不进入 ws 限流桶也不跳过会话查询。HTTP 层继续对所有响应（含 WS 握手错误）设置 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`，JSON 错误带稳定 `code` 与可选 `retry_after_seconds`/`Retry-After` 头。
 
 
 ---
@@ -820,13 +848,14 @@ PasswordNotebook-rs/
 │   ├── src/{lib,api,base64_serde,envelope,keyslot,opaque}.rs
 │   └── tests/{rfc9807_vectors.rs,fixtures/rfc9807_ristretto255.json}
 ├── server/                    # pnb-server：服务端核心与 HTTP 传输
-│   ├── src/{lib,main,backend,error,http,logging}.rs
-│   ├── src/core/{mod,records,migration}.rs   # 内存后端状态机
-│   ├── src/db/{mod,records,migration}.rs     # PostgreSQL 后端实现
+│   ├── src/{lib,main,backend,error,http,logging,notify}.rs
+│   ├── src/core/{mod,records,migration,rotation,ws}.rs   # 内存后端状态机
+│   ├── src/db/{mod,records,migration,rotation,ws,events}.rs  # PostgreSQL 后端与 outbox 派发
 │   └── migrations/0001_init.sql  # PostgreSQL 迁移
 ├── client-core/               # pnb-client-core：OPAQUE 客户端 helper
 │   ├── src/lib.rs
-│   ├── tests/{vertical_slice,stage2,http,postgres}.rs
+│   ├── tests/{vertical_slice,stage2,http,postgres,websocket}.rs
+│   ├── tests/common/mod.rs    # 原始 WebSocket/测试服务辅助
 │   └── examples/vertical_slice.rs
 ├── tests/
 └── docs/
@@ -858,7 +887,7 @@ PasswordNotebook-rs/
 - 根 `[profile.release]` 的 `opt-level="z"`、fat LTO、CGU1、`panic="abort"` 和 strip 是客户端体积取向，不能直接视为服务端最优。服务端必须使用独立自定义 profile，例如 `[profile.server] inherits="release"`，设置 `opt-level=3`、thin LTO、多 CGU、`panic="unwind"` 和保留必要调试信息；`panic` 等不能按包覆盖的项通过独立构建 profile 处理。
 - 服务端正式构建使用 Linux 目标的 `cargo build --profile server -p pnb-server`；客户端 Windows release、服务端测试/构建和 PostgreSQL 集成测试分别设置 CI job。
 - 服务端有独立部署团队、权限边界或发布周期后，再拆仓库。
-- 依赖基线：`protocol` 使用 `base64 0.22`、`opaque-ke =5.0.0-pre.0`、`aes-gcm 0.11.1`、`argon2 0.6.0`、`hkdf 0.13`、`sha2 0.11`、`zeroize 1.9`；`server` 使用 `axum 0.8`、`sqlx 0.8`（`runtime-tokio` + `postgres`）、`tokio 1`、`async-trait 0.1`、`futures-util 0.3`、`serde/serde_json`、`sha2 0.11`；`client-core` 测试使用 `axum/tower/sqlx/tokio`。
+- 依赖基线：`protocol` 使用 `base64 0.22`、`opaque-ke =5.0.0-pre.0`、`aes-gcm 0.11.1`、`argon2 0.6.0`、`hkdf 0.13`、`sha2 0.11`、`zeroize 1.9`；`server` 使用 `axum 0.8`（启用 `ws` feature，引入 `tokio-tungstenite 0.29` 及其纯 Rust 依赖）、`sqlx 0.8`（`runtime-tokio` + `postgres`）、`tokio 1`、`async-trait 0.1`、`futures-util 0.3`、`serde/serde_json`、`sha2 0.11`；`client-core` 测试使用 `axum/tower/sqlx/tokio`（`tokio` 额外启用 `net`、`io-util` 供原始 TCP WebSocket 测试辅助）。
 
 ### 13.2 Workspace、协议基线与依赖约束
 
@@ -915,9 +944,9 @@ PasswordNotebook-rs/
 
 - 全站强制 HTTPS，数据库不直接暴露公网；服务进程使用非 root 用户并限制文件/网络权限。
 - OPRF 服务端秘密、数据库凭据和备份密钥放在真正独立的 KMS/HSM、账户或主机中。若实际部署把数据库和这些秘密放在同一台主机/root 边界，文档和 UI 必须明确“不具备独立泄露边界”，不能声称等同外部 KMS。
-- 配置请求体、密文、批次、历史快照、暂存、页面、连接数和执行时间上限；登录、刷新、同步和 WebSocket 分别限流。`pnb-server` 对认证/setup/refresh 及设备接口 `/v1/devices*` 路径按客户端 IP 实施 60 秒固定窗口、每类 60 次的内存限流，超限返回 `429 rate_limited` 与 `Retry-After`：直连使用 peer IP，本机 loopback 反向代理读取 `X-Forwarded-For` 最右侧一项（要求代理覆写或追加该头，不能信任客户端提供的左侧值）；IPv4-mapped IPv6（`::ffff:a.b.c.d`）在判断 loopback 与归并限流前缀前先规范化为 IPv4，避免所有映射地址落入同一桶；纯 IPv6 按 /64 前缀归并，限流桶总数设 4,096 硬上限并按窗口时间淘汰最旧桶。待处理 login/reauth 中间态全局各设 10,000 条硬上限，单用户名 pending login 与单账号 pending reauth 各设 64 条上限，检查与插入在同一锁内完成；活跃 setup operation 上限 10,000。PostgreSQL 后端启动及周期清理过期 `setup_operations`、`idempotency_keys`、未被维护引用的过期 `maintenance_sessions`、过期/已撤销会话、终态操作残留的 `staged_records`/`staged_record_ids`、超过 24 小时保留期的终态 `maintenance_operations` 与 `credential_rotations`（`sessions(expires_at)`、`sessions(revoked_at)`、`maintenance_sessions(expires_at)` 建索引支撑清理），清理任务错误写入日志，优雅关闭时中止后台任务。内存后端仅在已认证 HTTP 请求记录日志或创建维护会话时按 60 秒间隔惰性清理过期会话、维护会话、幂等缓存与终态迁移（终态迁移保留 24 小时），并限制 setup/session/maintenance session 总数；删除 provisioning 账号时同步清理该账号的 pending login/reauth 与迁移状态。边缘代理仍需独立限流与连接数限制。
+- 配置请求体、密文、批次、历史快照、暂存、页面、连接数和执行时间上限；登录、刷新、同步和 WebSocket 分别限流。实时通知当前按单实例本地广播设计（§10.4）：多实例部署时连接在非处理实例上的客户端可能错过 WS 通知或撤销主动关闭，必须依赖客户端轮询与 HTTPS 同步兜底，或保持单实例部署；多实例 WebSocket 推送需要后续引入 `LISTEN/NOTIFY` 或外部 Pub/Sub。`pnb-server` 对认证/setup/refresh、设备接口 `/v1/devices*` 以及 WebSocket 票据/升级路径（`ws_ticket`/`ws` 限流 class）按客户端 IP 实施 60 秒固定窗口、每类 60 次的内存限流，超限返回 `429 rate_limited` 与 `Retry-After`：直连使用 peer IP，本机 loopback 反向代理读取 `X-Forwarded-For` 最右侧一项（要求代理覆写或追加该头，不能信任客户端提供的左侧值）；IPv4-mapped IPv6（`::ffff:a.b.c.d`）在判断 loopback 与归并限流前缀前先规范化为 IPv4，避免所有映射地址落入同一桶；纯 IPv6 按 /64 前缀归并，限流桶总数设 4,096 硬上限并按窗口时间淘汰最旧桶。待处理 login/reauth 中间态全局各设 10,000 条硬上限，单用户名 pending login 与单账号 pending reauth 各设 64 条上限，检查与插入在同一锁内完成；活跃 setup operation 上限 10,000。PostgreSQL 后端启动及周期清理过期 `setup_operations`、`idempotency_keys`、未被维护引用的过期 `maintenance_sessions`、过期/已撤销会话、终态操作残留的 `staged_records`/`staged_record_ids`、超过 24 小时保留期的终态 `maintenance_operations` 与 `credential_rotations`、过期 `ws_tickets`、已发布超过 24 小时的 `outbox`/`vault_state_events`（已发布事件按 `published_at` 部分索引分批，每表每轮最多删除 10,000 行；`sessions(expires_at)`、`sessions(revoked_at)`、`maintenance_sessions(expires_at)`、`outbox/vault_state_events(published_at)` 建索引支撑清理），清理任务错误写入日志，优雅关闭时中止清理与派发后台任务、关闭本地通知 hub 并关闭连接池。内存后端仅在已认证 HTTP 请求记录日志或创建维护会话时按 60 秒间隔惰性清理过期会话、维护会话、幂等缓存、过期 `ws_tickets` 并裁剪 in-memory outbox 历史，以及终态迁移（终态迁移保留 24 小时），并限制 setup/session/maintenance session 总数；删除 provisioning 账号时同步清理该账号的 pending login/reauth、ws_tickets 与迁移状态。边缘代理仍需独立限流与连接数限制。
 - 安全日志只记录请求 ID、账号/库 ID、版本、状态码、延迟、设备 ID 和必要操作类型；不记录 OPAQUE 消息体、注册记录、密码/恢复码/export key、令牌、WS 票据、密钥材料、密文正文或条目明文。账号是否存在不得通过日志差异泄露。
-- **服务端后端与配置**：`pnb-server` 在设置 `PNB_SERVER_DATABASE_URL`（或 `DATABASE_URL`）时连接 PostgreSQL 并启用持久化后端；两者都未设置时回退到内存后端（每次启动随机生成临时 `ServerSetup` 且状态易失），仅供本地开发/测试，不得用于生产。PostgreSQL 后端的 OPAQUE `ServerSetup` 不写入数据库，必须通过 `PNB_SERVER_SETUP_HEX`（hex 编码）或 `PNB_SERVER_SETUP_FILE`（序列化字节文件）提供，可用 `pnb-server --generate-setup` 生成；空环境变量视为未设置以允许回退到另一种来源，文件必须是普通文件（Unix 打开时使用 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接且避免 FIFO 阻塞，打开后再按文件句柄校验类型/属主/权限/大小）、大小不超过 64 KiB、属主必须是当前进程有效用户且权限不向组或其他用户开放（`mode & 0o077 == 0`），读取与 hex 解码字节用零化缓冲保存；该秘密须持久备份并独立于数据库及其备份，重启或换机时更换会导致存量凭据无法登录。监听地址由 `PNB_SERVER_BIND` 配置（默认 `127.0.0.1:8080`）；TLS 由反向代理终止。启动时在单事务事务级 advisory lock 保护下按 §8.2 规则执行内置迁移并记录版本与校验和；进程处理 Ctrl-C 与 SIGTERM，优雅停止时中止清理任务、关闭连接池并记录 `server_stopped`。服务端配置校验 TTL/租约/保留期上限（10 年）及分页包装余量，避免时间戳或版本号在数据库边界回绕。PostgreSQL 可能部署在异地，连接池必须保持长连接复用（`min_connections=2`、`idle_timeout` 不淘汰空闲连接、最长生命周期 24 小时、取连接前检测并限制最大连接数），业务路径禁止在循环内逐条查库造成 N+1：批量写入先按记录 ID 集合一次性预取现存记录与墓碑、再按行数与字节数有界分组多行插入 records/history/tombstones/outbox；`setup/finish` 的凭据与密钥槽用多行插入；迁移激活按分块一次性批量写入全部记录与 outbox；快照/增量路径使用集合查询和受控分页/流式读取，不在行循环内发起查询。
+- **服务端后端与配置**：`pnb-server` 在设置 `PNB_SERVER_DATABASE_URL`（或 `DATABASE_URL`）时连接 PostgreSQL 并启用持久化后端；两者都未设置时回退到内存后端（每次启动随机生成临时 `ServerSetup` 且状态易失），仅供本地开发/测试，不得用于生产。PostgreSQL 后端的 OPAQUE `ServerSetup` 不写入数据库，必须通过 `PNB_SERVER_SETUP_HEX`（hex 编码）或 `PNB_SERVER_SETUP_FILE`（序列化字节文件）提供，可用 `pnb-server --generate-setup` 生成；空环境变量视为未设置以允许回退到另一种来源，文件必须是普通文件（Unix 打开时使用 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接且避免 FIFO 阻塞，打开后再按文件句柄校验类型/属主/权限/大小）、大小不超过 64 KiB、属主必须是当前进程有效用户且权限不向组或其他用户开放（`mode & 0o077 == 0`），读取与 hex 解码字节用零化缓冲保存；该秘密须持久备份并独立于数据库及其备份，重启或换机时更换会导致存量凭据无法登录。监听地址由 `PNB_SERVER_BIND` 配置（默认 `127.0.0.1:8080`）；TLS 由反向代理终止。启动时在单事务事务级 advisory lock 保护下按 §8.2 规则执行内置迁移并记录版本与校验和；PostgreSQL 后端启动时同时启动周期清理任务与 outbox/状态事件派发任务（所有构造路径一致）：写入 outbox/`vault_state_events` 的事务成功提交后向进程内 `Notify` 发唤醒通知，publisher 立即按批 drain 待发布事件（单批各 256 条、连续批次上限内让出调度）；另以 2 秒间隔（`OUTBOX_PUBLISH_FALLBACK_INTERVAL_MS`）执行低频兜底轮询，覆盖进程崩溃/重启后的补发、多实例或直接数据库写入以及唤醒遗漏，空闲时不再高频查询异地数据库；`shutdown`/`close`/Drop 时中止后台任务（包括等待唤醒的 publisher 与清理任务）、关闭本地通知 hub 并关闭连接池（避免任务泄漏与池关闭竞态）；进程处理 Ctrl-C 与 SIGTERM，优雅停止时执行上述清理并记录 `server_stopped`。服务端配置校验 TTL/租约/保留期上限（10 年）及分页包装余量，避免时间戳或版本号在数据库边界回绕。PostgreSQL 可能部署在异地，连接池必须保持长连接复用（`min_connections=2`、`idle_timeout` 不淘汰空闲连接、最长生命周期 24 小时、取连接前检测并限制最大连接数），业务路径禁止在循环内逐条查库造成 N+1：批量写入先按记录 ID 集合一次性预取现存记录与墓碑、再按行数与字节数有界分组多行插入 records/history/tombstones/outbox；`setup/finish` 的凭据与密钥槽用多行插入；迁移激活按分块一次性批量写入全部记录与 outbox；快照/增量路径使用集合查询和受控分页/流式读取，不在行循环内发起查询。
 - **服务端运行日志**：`pnb-server` 以 JSON Lines 写入独立目录（默认 `logs/`，可用环境变量 `PNB_SERVER_LOG_DIR` 覆盖）。HTTP 访问日志使用事件名 `http_request`，字段包含 `request_id/method/path/status/latency_ms` 和已认证会话的 `account_id/vault_id/device_id`；`path` 仅记录路径不含 query，响应头返回 `X-Request-Id`。按 **UTC 日期**每天一个文件 `server-YYYY-MM-DD.log`，暂不设单文件大小上限，跨 UTC 日自动切换并逐行 flush；默认保留 **7 天**（当天 + 前 6 天），启动及跨日时只清理文件名严格匹配 `server-YYYY-MM-DD.log`（除两个连字符外均为 ASCII 数字）且日期早于保留窗口的旧文件，不影响无关文件；Unix 上新日志文件以 `0600` 权限创建。日志事件覆盖服务启动/停止、注册/登录、vault 初始化、密钥槽读取、记录读写及错误结果（`outcome=error` + 稳定错误码）；仅写入通过校验并规范化的用户名、账号/库/记录 ID、槽/记录/操作类型、版本和结果等非敏感元数据，用户名校验失败时不得记录原始输入（仅标记 `username_valid=false`）；记录写入日志必须保留会话归属的 `vault_id`，请求携带的 `vault_id` 只能作为单独的 `request_vault_id`，成功写入时记录服务端分配的 `vault_revision`；禁止写入 OPAQUE 消息、密码、会话令牌、登录 ID、密钥槽 `wrapped_dek`、记录密文/明文。启动/跨日清理旧日志时，单个文件删除失败不得阻止清理其余过期文件：初始化时返回 IO 错误，跨日运行期将错误输出到 stderr 且不得反向中断业务操作；单次运行期写入失败同样不得反向中断业务操作。HTTP 层日志必须补充请求 ID、状态码、延迟、设备 ID 并沿用脱敏规则。
 
 ### 15.2 数据库备份与合法回滚
@@ -968,6 +997,8 @@ PasswordNotebook-rs/
 
 - PostgreSQL 集成测试由 `PNB_TEST_DATABASE_URL` 启用，未设置时跳过；每个用例创建并清理独立临时数据库（异常 panic 时也需守卫清理），角色需具备 `CREATEDB`，结束时使用 `DROP DATABASE ... WITH (FORCE)`。真实数据库用例必须覆盖迁移版本记录与校验和幂等、`record_revisions` append-only 与一致性触发器、受控级联删除守卫、setup/登录/刷新单次宽限重试与固定截止时间/宽限外重用族撤销/重认证会话绑定、幂等回放与请求哈希冲突、并发 CAS 单赢、快照隔离与分页期间并发修改、`min_retained_revision`/历史缺口、跨账号拒绝、重复 vault_id、provisioning 账号删除、墓碑防复活、迁移暂存记录 ID 查重与 Manifest 标记、abort owner/lease 过期 takeover/`chunk_hash_mismatch`/并发激活拆分及服务重启后的数据持久化。
 - 跨账号访问凭据、密钥槽、当前/历史记录、维护操作、设备会话和 WebSocket 均被拒绝；`GET /v1/devices` 返回当前有效会话（`current` 标记当前会话、最多 1,000 条），`DELETE /v1/devices/{session_id}` 幂等撤销同账号会话并使 access/refresh 立即失效，跨账号/不存在返回 `session_not_found`。
+- WebSocket 真实 PostgreSQL 与内存后端集成测试必须覆盖：`POST /ws-ticket` 请求/响应严格 DTO（未知字段、非法 JSON、query 拒绝（含裸 `?` 且不消费票据）、缺失/无效 access token、跨 vault/账号）；票据一次性消费、重放拒绝、过期、全局/每账号容量与限流（真实 PostgreSQL 并发签发严格上限：70 并发下仅 64 张成功、其余 `429 rate_limited` 且库内恰 64 行）、连接后握手 `Authorization` 校验与 query 拒绝（含裸 `?` 且不消费票据）、缺票据/重复头/未知票据/跨 vault 拒绝、票据过期；消费时重新校验会话撤销/过期、`session_epoch` 失配（`session_revoked`）、凭据世代与 key slot 世代/key version 失配（`credential_generation_changed`）；所有成功写入提交后经 outbox publisher 收到 `vault_changed`，迁移 `start`/`activate`/`abort` 收到 `vault_state_changed`，幂等重放/冲突/失败/未提交事务不产生通知；`vault_state_events` 广播使用事件行自身记录的 `restore_epoch`（`outbox` 使用 vault 当前 `restore_epoch`）；慢消费者 lag 与连接上限（全局/账号/vault）触发关闭或 `429 rate_limited`（`Retry-After`）；入站超过 4 KiB 的帧/消息触发连接关闭并释放订阅计数，合法小 `Text`/`Binary` 数据帧直接以 `1008 unexpected_data_frame` 断开并释放订阅计数，`Ping` 自动应答但不刷新空闲、仅 `Pong` 刷新 `last_seen`；断线期间缺失通知通过 HTTPS delta/快照与轮询补偿，重连使用新票据；SQL 触发器拒绝 account/vault/session 不一致的 `ws_tickets` 行，`delete_account` 级联清理相关行；日志不泄漏票据/令牌/密码/恢复码，握手访问日志不查询会话表或记录账号字段；WebSocket 路径严格匹配 `/v1/vault/{32 位小写 hex}/ws` 与 `/ws-ticket`，相似路径不进入 ws 限流桶也不跳过会话查询。
+- 会话撤销主动断开与票据清理回归：logout、delete_device、refresh token 族重放、master 轮换（关闭账号下全部 master/recovery 会话）、recovery 轮换（仅关闭 recovery 会话并保留 master 会话及其连接）、delete_account 提交成功后，已建立连接收到 `1008` Close 帧且 reason 为稳定机器码 `session_revoked`/`credential_generation_changed`，hub 计数归零或仅保留未受影响会话并清理空通道，被撤销会话的未用 `ws_tickets` 被删除/升级拒绝；其它设备连接保持并可继续收到通知，新登录会话可正常建立 WS；失败校验、冲突、回滚、跨账号或不存在目标不关闭任何连接；票据已消费但尚未订阅时的撤销竞态由有界 session tombstone 拒绝（旧票据重放/旧 session 订阅失败），tombstone 过期与容量上限有界清理；连接容量 `429` 时拒绝升级不遗留连接/订阅计数、票据已消费、重新申请新票据后可连接；PostgreSQL 校验对应 `ws_tickets` 行已删除且 consume/撤销并发锁序无死锁。
 - **并发写入下的快照分页**：记录在第 1 页后修改/删除，后续页仍精确属于 R；响应应用后恰好对应 next_cursor。
 - 增量不混入大于 next_cursor 的记录；同批 revision 不跨页，历史缺口/过旧游标/min_retained_revision 正确要求全量。
 - 同一记录 CAS 只能成功一个；不同记录并发写入 revision 不重复、不倒退；purge 后 create/update 永远拒绝。

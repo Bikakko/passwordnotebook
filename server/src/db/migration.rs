@@ -7,7 +7,8 @@ use sqlx::postgres::PgConnection;
 use super::records::lock_vault;
 use super::{
     PostgresBackend, array16, array32, authenticate_maintenance_on, col, db_err,
-    insert_outbox_tx, insert_records_tx, sha256, vault_summary_on, vault_state_str,
+    insert_outbox_tx, insert_records_tx, insert_vault_state_event_tx, sha256, vault_summary_on,
+    vault_state_str,
 };
 use crate::error::ServerError;
 
@@ -121,6 +122,15 @@ impl PostgresBackend {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        insert_vault_state_event_tx(
+            &mut tx,
+            vault_id,
+            VaultState::Migrating,
+            vault.current_revision,
+            vault.restore_epoch,
+            now,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO maintenance_operations
              (id, account_id, vault_id, kind, state, owner_session_id, lease_expires_at, expected_revision, final_revision, revisions_written, records_written, staged_payload, created_at, updated_at)
@@ -137,6 +147,7 @@ impl PostgresBackend {
         .await
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
+        self.wake_outbox_publisher();
         Ok(MigrationStartResponse {
             operation_id,
             vault_id,
@@ -784,6 +795,15 @@ impl PostgresBackend {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        insert_vault_state_event_tx(
+            &mut tx,
+            vault_id,
+            VaultState::Active,
+            final_revision,
+            vault.restore_epoch,
+            now,
+        )
+        .await?;
         sqlx::query(
             "UPDATE maintenance_operations
              SET state = 'completed', final_revision = $1, revisions_written = $2,
@@ -810,6 +830,7 @@ impl PostgresBackend {
             .map_err(db_err)?;
         let summary = vault_summary_on(&mut tx, vault_id).await?;
         tx.commit().await.map_err(db_err)?;
+        self.wake_outbox_publisher();
         Ok(MigrationActivateResponse {
             vault: summary,
             final_revision,
@@ -905,7 +926,22 @@ impl PostgresBackend {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        let state_event_written = vault.state == VaultState::Migrating;
+        if state_event_written {
+            insert_vault_state_event_tx(
+                &mut tx,
+                vault_id,
+                VaultState::Provisioning,
+                vault.current_revision,
+                vault.restore_epoch,
+                now,
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)?;
+        if state_event_written {
+            self.wake_outbox_publisher();
+        }
         Ok(EmptyResponse {})
     }
 }

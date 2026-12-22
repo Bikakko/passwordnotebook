@@ -1,13 +1,18 @@
 //! Backend abstraction shared by the in-memory and PostgreSQL server cores.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use pnb_protocol::api::*;
 use pnb_protocol::envelope::EncryptedRecord;
 use pnb_protocol::keyslot::{KeySlot, SlotType};
 use tokio::sync::Mutex;
 
-use crate::core::{ServerCore, StoredHttpResponse};
+use crate::core::{
+    PendingWsClose, PendingWsCloseTarget, ServerCore, StoredHttpResponse, WsTicketContext,
+};
 use crate::error::ServerError;
+use crate::notify::NotificationHub;
 
 #[async_trait]
 pub trait ServerBackend: Send + Sync {
@@ -15,6 +20,20 @@ pub trait ServerBackend: Send + Sync {
     fn public_protocol_params(&self) -> PublicProtocolParams;
 
     async fn shutdown(&self) {}
+
+    fn notification_hub(&self) -> Arc<NotificationHub>;
+
+    async fn issue_ws_ticket(
+        &self,
+        access_token: &str,
+        vault_id: [u8; 16],
+    ) -> Result<WsTicketResponse, ServerError>;
+
+    async fn consume_ws_ticket(
+        &self,
+        ticket: &str,
+        vault_id: [u8; 16],
+    ) -> Result<WsTicketContext, ServerError>;
 
     async fn log_http_request(
         &self,
@@ -251,17 +270,63 @@ pub struct MemoryBackend {
     core: Mutex<ServerCore>,
     max_body_bytes: usize,
     public_params: PublicProtocolParams,
+    hub: Arc<NotificationHub>,
 }
 
 impl MemoryBackend {
     #[must_use]
     pub fn new(core: ServerCore) -> Self {
+        Self::with_hub(core, Arc::new(NotificationHub::new()))
+    }
+
+    #[must_use]
+    pub fn with_hub(core: ServerCore, hub: Arc<NotificationHub>) -> Self {
         let max_body_bytes = core.config().max_batch_body_bytes;
         let public_params = core.public_protocol_params();
         Self {
             core: Mutex::new(core),
             max_body_bytes,
             public_params,
+            hub,
+        }
+    }
+
+    #[must_use]
+    pub fn notification_hub(&self) -> Arc<NotificationHub> {
+        Arc::clone(&self.hub)
+    }
+
+    async fn mutate<T>(
+        &self,
+        operation: impl FnOnce(&mut ServerCore) -> Result<T, ServerError>,
+    ) -> Result<T, ServerError> {
+        let mut core = self.core.lock().await;
+        let result = operation(&mut core);
+        let events = core.take_pending_events();
+        let closes = core.take_pending_ws_closes();
+        drop(core);
+        if result.is_ok() {
+            for event in events {
+                self.hub.publish(event);
+            }
+        }
+        // Closes are queued only at a committed state transition inside the
+        // core. Refresh-token reuse intentionally revokes the family and then
+        // returns `Err(SessionRevoked)`, so closes must still be applied.
+        for close in closes {
+            self.apply_ws_close(close);
+        }
+        result
+    }
+
+    fn apply_ws_close(&self, close: PendingWsClose) {
+        match close.target {
+            PendingWsCloseTarget::Session(session_id) => {
+                self.hub.close_session(session_id, close.reason);
+            }
+            PendingWsCloseTarget::Account(account_id) => {
+                self.hub.close_account(account_id, close.reason);
+            }
         }
     }
 }
@@ -274,6 +339,32 @@ impl ServerBackend for MemoryBackend {
 
     fn public_protocol_params(&self) -> PublicProtocolParams {
         self.public_params.clone()
+    }
+
+    fn notification_hub(&self) -> Arc<NotificationHub> {
+        Arc::clone(&self.hub)
+    }
+
+    async fn shutdown(&self) {
+        self.hub.close();
+    }
+
+    async fn issue_ws_ticket(
+        &self,
+        access_token: &str,
+        vault_id: [u8; 16],
+    ) -> Result<WsTicketResponse, ServerError> {
+        let mut core = self.core.lock().await;
+        core.issue_ws_ticket(access_token, vault_id)
+    }
+
+    async fn consume_ws_ticket(
+        &self,
+        ticket: &str,
+        vault_id: [u8; 16],
+    ) -> Result<WsTicketContext, ServerError> {
+        let mut core = self.core.lock().await;
+        core.consume_ws_ticket(ticket, vault_id)
     }
 
     async fn log_http_request(
@@ -334,8 +425,8 @@ impl ServerBackend for MemoryBackend {
         setup_token: &str,
         request: SetupFinishRequest,
     ) -> Result<SetupFinishResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.setup_finish(setup_id, setup_token, request)
+        self.mutate(|core| core.setup_finish(setup_id, setup_token, request))
+            .await
     }
 
     async fn abort_setup(&self, setup_id: &str, setup_token: &str) -> Result<(), ServerError> {
@@ -365,13 +456,11 @@ impl ServerBackend for MemoryBackend {
     }
 
     async fn refresh(&self, refresh_token: &str) -> Result<RefreshResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.refresh(refresh_token)
+        self.mutate(|core| core.refresh(refresh_token)).await
     }
 
     async fn logout(&self, access_token: &str) -> Result<(), ServerError> {
-        let mut core = self.core.lock().await;
-        core.logout(access_token)
+        self.mutate(|core| core.logout(access_token)).await
     }
 
     async fn delete_account(
@@ -380,8 +469,8 @@ impl ServerBackend for MemoryBackend {
         maintenance_token: &str,
         request: DeleteAccountRequest,
     ) -> Result<EmptyResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.delete_account(access_token, maintenance_token, request)
+        self.mutate(|core| core.delete_account(access_token, maintenance_token, request))
+            .await
     }
 
     async fn reauth_start(
@@ -420,8 +509,10 @@ impl ServerBackend for MemoryBackend {
         slot_type: SlotType,
         request: RotateFinishRequest,
     ) -> Result<RotateFinishResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.rotate_finish(access_token, maintenance_token, slot_type, request)
+        self.mutate(|core| {
+            core.rotate_finish(access_token, maintenance_token, slot_type, request)
+        })
+        .await
     }
 
     async fn rotate_status(
@@ -444,8 +535,8 @@ impl ServerBackend for MemoryBackend {
         access_token: &str,
         session_id: [u8; 16],
     ) -> Result<EmptyResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.delete_device(access_token, session_id)
+        self.mutate(|core| core.delete_device(access_token, session_id))
+            .await
     }
 
     async fn get_current_vault(&self, access_token: &str) -> Result<VaultSummary, ServerError> {
@@ -498,8 +589,16 @@ impl ServerBackend for MemoryBackend {
         idempotency_key: &str,
         raw_body: &[u8],
     ) -> Result<StoredHttpResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.put_record(access_token, vault_id, record_id, idempotency_key, raw_body)
+        self.mutate(|core| {
+            core.put_record(
+                access_token,
+                vault_id,
+                record_id,
+                idempotency_key,
+                raw_body,
+            )
+        })
+        .await
     }
 
     async fn write_batch(
@@ -509,8 +608,8 @@ impl ServerBackend for MemoryBackend {
         idempotency_key: &str,
         raw_body: &[u8],
     ) -> Result<StoredHttpResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.write_batch(access_token, vault_id, idempotency_key, raw_body)
+        self.mutate(|core| core.write_batch(access_token, vault_id, idempotency_key, raw_body))
+            .await
     }
 
     async fn snapshot(
@@ -543,8 +642,8 @@ impl ServerBackend for MemoryBackend {
         vault_id: [u8; 16],
         request: MigrationStartRequest,
     ) -> Result<MigrationStartResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.migration_start(access_token, maintenance_token, vault_id, request)
+        self.mutate(|core| core.migration_start(access_token, maintenance_token, vault_id, request))
+            .await
     }
 
     async fn migration_status(
@@ -607,13 +706,10 @@ impl ServerBackend for MemoryBackend {
         vault_id: [u8; 16],
         operation_id: [u8; 16],
     ) -> Result<MigrationActivateResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.migration_activate(
-            access_token,
-            maintenance_token,
-            vault_id,
-            operation_id,
-        )
+        self.mutate(|core| {
+            core.migration_activate(access_token, maintenance_token, vault_id, operation_id)
+        })
+        .await
     }
 
     async fn migration_abort(
@@ -623,7 +719,9 @@ impl ServerBackend for MemoryBackend {
         vault_id: [u8; 16],
         operation_id: [u8; 16],
     ) -> Result<EmptyResponse, ServerError> {
-        let mut core = self.core.lock().await;
-        core.migration_abort(access_token, maintenance_token, vault_id, operation_id)
+        self.mutate(|core| {
+            core.migration_abort(access_token, maintenance_token, vault_id, operation_id)
+        })
+        .await
     }
 }

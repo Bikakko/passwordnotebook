@@ -1,3 +1,5 @@
+mod common;
+
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
+use common::{TestServer, WsClient, WsConnect, WsReadError, ws_connect};
 use opaque_ke::ServerSetup;
 use pnb_client_core::{
     login_finish, login_start, registration_finish, registration_start,
@@ -23,6 +26,7 @@ use pnb_server::db::PostgresBackend;
 use pnb_server::http::router_with_backend;
 use pnb_server::{ServerConfig, ServerError, ServerLogger};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
 use zeroize::Zeroizing;
@@ -282,6 +286,8 @@ impl Client {
 }
 
 struct EmptyVault {
+    account_id: [u8; 16],
+    session_id: [u8; 16],
     access_token: String,
     refresh_token: String,
     vault_id: [u8; 16],
@@ -336,6 +342,8 @@ async fn create_empty_vault(client: &Client, username: &str) -> EmptyVault {
     let (login, _) =
         login_http(client, username, PASSWORD, SlotType::Master, "pg-empty-device").await;
     EmptyVault {
+        account_id: login.account_id,
+        session_id: login.session_id,
         access_token: login.access_token,
         refresh_token: login.refresh_token,
         vault_id,
@@ -1176,7 +1184,7 @@ async fn postgres_refresh_reauth_and_migration_activation() {
     let setup = setup_bytes();
     let config = ServerConfig {
         max_batch_records: 2,
-        migration_lease_seconds: 1,
+        migration_lease_seconds: 3,
         ..ServerConfig::default()
     };
     let backend = connect_backend_with_config(&db.url, &log_dir, &setup, config).await;
@@ -1357,6 +1365,18 @@ async fn postgres_refresh_reauth_and_migration_activation() {
         ],
     })
     .expect("serialize chunk 1");
+    client
+        .json::<MigrationHeartbeatResponse>(
+            Method::POST,
+            &format!(
+                "/v1/vault/{}/migration/{}/heartbeat",
+                encode_id_hex(&vault_id),
+                operation_segment
+            ),
+            &migration_headers,
+            None,
+        )
+        .await;
     let upload_0: MigrationChunkResponse = client
         .json(
             Method::PUT,
@@ -1385,6 +1405,18 @@ async fn postgres_refresh_reauth_and_migration_activation() {
         .await;
     assert_eq!(upload_0_replay.chunk_hash, upload_0.chunk_hash);
     assert_eq!(upload_0_replay.received_chunks, 1);
+    client
+        .json::<MigrationHeartbeatResponse>(
+            Method::POST,
+            &format!(
+                "/v1/vault/{}/migration/{}/heartbeat",
+                encode_id_hex(&vault_id),
+                operation_segment
+            ),
+            &migration_headers,
+            None,
+        )
+        .await;
     let conflicting_chunk_0 = serde_json::to_vec(&MigrationChunkRequest {
         records: vec![make_record(
             vault_id,
@@ -1414,7 +1446,7 @@ async fn postgres_refresh_reauth_and_migration_activation() {
         .await;
 
     // Let the short lease expire and take over with a fresh maintenance session.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
     let reauth_two =
         reauth_maintenance(&client, &access, MaintenancePurpose::Migration).await;
     let maint_two = maintenance(&reauth_two.maintenance_token);
@@ -1434,6 +1466,18 @@ async fn postgres_refresh_reauth_and_migration_activation() {
     assert_eq!(taken.received_chunks.len(), 1);
     assert_eq!(taken.received_chunks[0].chunk_hash, upload_0.chunk_hash);
     assert_eq!(taken.next_sequence, 1);
+    client
+        .json::<MigrationHeartbeatResponse>(
+            Method::POST,
+            &format!(
+                "/v1/vault/{}/migration/{}/heartbeat",
+                encode_id_hex(&vault_id),
+                operation_segment
+            ),
+            &second_headers,
+            None,
+        )
+        .await;
     client
         .error(
             Method::POST,
@@ -1460,6 +1504,18 @@ async fn postgres_refresh_reauth_and_migration_activation() {
             Some(chunk_1.clone()),
             409,
             "operation_state_conflict",
+        )
+        .await;
+    client
+        .json::<MigrationHeartbeatResponse>(
+            Method::POST,
+            &format!(
+                "/v1/vault/{}/migration/{}/heartbeat",
+                encode_id_hex(&vault_id),
+                operation_segment
+            ),
+            &second_headers,
+            None,
         )
         .await;
     let upload_1: MigrationChunkResponse = client
@@ -1491,6 +1547,18 @@ async fn postgres_refresh_reauth_and_migration_activation() {
     assert_eq!(status.received_chunks.len(), 2);
     assert_eq!(status.next_sequence, 2);
     assert!(status.missing_sequences.is_empty());
+    client
+        .json::<MigrationHeartbeatResponse>(
+            Method::POST,
+            &format!(
+                "/v1/vault/{}/migration/{}/heartbeat",
+                encode_id_hex(&vault_id),
+                operation_segment
+            ),
+            &second_headers,
+            None,
+        )
+        .await;
 
     let activate_uri = format!(
         "/v1/vault/{}/migration/{}/activate",
@@ -2627,7 +2695,9 @@ async fn postgres_duplicate_vault_id_and_delete_provisioning_account() {
     let log_dir = temp_log_dir("delete-account");
     let setup = setup_bytes();
     let backend = connect_backend(&db.url, &log_dir, &setup).await;
-    let client = Client::new(build_router(&backend));
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let client = Client::new(router);
 
     let registered = register_credentials(&client, "Eve").await;
     let vault_id = random_array::<16>().expect("vault id");
@@ -2695,6 +2765,33 @@ async fn postgres_duplicate_vault_id_and_delete_provisioning_account() {
     let summary: VaultSummary = client.json(Method::GET, "/v1/vault", &auth, None).await;
     assert_eq!(summary.vault_id, vault_id);
     assert_eq!(summary.state, VaultState::Provisioning);
+    let ws_ticket: WsTicketResponse = client
+        .json(
+            Method::POST,
+            &format!("/v1/vault/{}/ws-ticket", encode_id_hex(&vault_id)),
+            &auth,
+            None,
+        )
+        .await;
+    assert!(!ws_ticket.ticket.is_empty());
+    let mut ws = connect_ws_pg(server.addr, vault_id, &ws_ticket.ticket).await;
+    assert_eq!(backend.notification_hub().connection_count(), 1);
+    let verify_pool = PgPool::connect(&db.url)
+        .await
+        .expect("connect cascade verification pool");
+    let before_delete: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM ws_tickets WHERE vault_id = $1),
+            (SELECT COUNT(*) FROM vault_state_events WHERE vault_id = $1),
+            (SELECT COUNT(*) FROM outbox WHERE vault_id = $1)",
+    )
+    .bind(vault_id.as_slice())
+    .fetch_one(&verify_pool)
+    .await
+    .expect("cascade rows before delete");
+    assert_eq!(before_delete.0, 1);
+    assert!(before_delete.1 >= 1);
+    assert_eq!(before_delete.2, 0);
 
     client
         .error(
@@ -2733,6 +2830,8 @@ async fn postgres_duplicate_vault_id_and_delete_provisioning_account() {
             ),
         )
         .await;
+    expect_ws_close_pg(&mut ws, 1008, "session_revoked").await;
+    wait_for_hub_disconnect(&backend).await;
     client
         .error(
             Method::GET,
@@ -2758,6 +2857,18 @@ async fn postgres_duplicate_vault_id_and_delete_provisioning_account() {
             "invalid_token",
         )
         .await;
+    let after_delete: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM ws_tickets WHERE vault_id = $1),
+            (SELECT COUNT(*) FROM vault_state_events WHERE vault_id = $1),
+            (SELECT COUNT(*) FROM outbox WHERE vault_id = $1)",
+    )
+    .bind(vault_id.as_slice())
+    .fetch_one(&verify_pool)
+    .await
+    .expect("cascade rows after delete");
+    assert_eq!(after_delete, (0, 0, 0));
+    verify_pool.close().await;
 
     // The username is released for a new account.
     let recreated = create_empty_vault(&client, "Eve").await;
@@ -2781,7 +2892,9 @@ async fn postgres_duplicate_vault_id_and_delete_provisioning_account() {
         )
         .await;
 
+    drop(ws);
     drop(client);
+    drop(server);
     backend.close().await;
     let _ = std::fs::remove_dir_all(&log_dir);
     db.cleanup().await;
@@ -3527,6 +3640,1445 @@ async fn postgres_credential_rotation_and_devices() {
     verify_pool.close().await;
 
     drop(client);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+
+
+async fn issue_ticket_pg(
+    client: &Client,
+    access: &str,
+    vault_id: [u8; 16],
+) -> WsTicketResponse {
+    client
+        .json(
+            Method::POST,
+            &format!("/v1/vault/{}/ws-ticket", encode_id_hex(&vault_id)),
+            &[bearer(access)],
+            None,
+        )
+        .await
+}
+
+fn assert_ws_rejected(result: Result<WsConnect, common::WsConnectError>, status: u16, code: &str) {
+    match result.expect("WebSocket connect result") {
+        WsConnect::Rejected(rejection) => {
+            assert_eq!(
+                rejection.status,
+                status,
+                "unexpected rejection body: {}",
+                String::from_utf8_lossy(&rejection.body)
+            );
+            let error = rejection.json();
+            assert_eq!(error.code, code);
+        }
+        WsConnect::Connected(_) => panic!("expected WebSocket rejection {status} {code}"),
+    }
+}
+
+async fn connect_ws_pg(addr: std::net::SocketAddr, vault_id: [u8; 16], ticket: &str) -> WsClient {
+    match ws_connect(
+        addr,
+        &format!("/v1/vault/{}/ws", encode_id_hex(&vault_id)),
+        &[bearer(ticket)],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("WebSocket connect request")
+    {
+        WsConnect::Connected(client) => client,
+        WsConnect::Rejected(rejection) => panic!(
+            "unexpected WebSocket rejection {}: {}",
+            rejection.status,
+            String::from_utf8_lossy(&rejection.body)
+        ),
+    }
+}
+
+async fn next_notification_pg(ws: &mut WsClient) -> (String, VaultNotification) {
+    let text = ws
+        .next_text(Duration::from_secs(5))
+        .await
+        .expect("WebSocket notification");
+    let parsed = serde_json::from_str(&text).expect("notification JSON");
+    (text, parsed)
+}
+
+async fn expect_no_ws_message(ws: &mut WsClient, wait: Duration) {
+    match ws.next_text(wait).await {
+        Err(WsReadError::Timeout) => {}
+        Ok(text) => panic!("unexpected WebSocket message: {text}"),
+        Err(other) => panic!("unexpected WebSocket read error: {other}"),
+    }
+}
+
+async fn wait_for_hub_connection_count(backend: &PostgresBackend, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if backend.notification_hub().connection_count() == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "WebSocket connection count {}, expected {expected}",
+            backend.notification_hub().connection_count()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_hub_disconnect(backend: &PostgresBackend) {
+    wait_for_hub_connection_count(backend, 0).await;
+}
+
+async fn expect_ws_close_pg(ws: &mut WsClient, expected_code: u16, expected_reason: &str) {
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        ws.next_close(Duration::from_secs(5)),
+    )
+    .await
+    .expect("websocket close timeout");
+    match outcome {
+        Ok((code, reason)) => {
+            assert_eq!(code, expected_code, "unexpected close code");
+            assert_eq!(reason, expected_reason, "unexpected close reason");
+        }
+        Err(other) => panic!(
+            "expected close {expected_code}/{expected_reason}, got {other:?}"
+        ),
+    }
+}
+
+async fn put_entry_pg(
+    client: &Client,
+    access_token: &str,
+    vault_id: [u8; 16],
+    dek: &[u8; 32],
+    plaintext: &[u8],
+) -> PutRecordResponse {
+    let record_id = random_array::<16>().expect("record id");
+    let mutation_id = random_array::<16>().expect("mutation id");
+    let put = PutRecordRequest {
+        base_manifest_version: 1,
+        base_version: 0,
+        record: make_entry(vault_id, record_id, 1, mutation_id, dek, plaintext),
+    };
+    put_ok(client, access_token, vault_id, &put).await
+}
+
+async fn expect_changed_pg(ws: &mut WsClient, vault_id: [u8; 16], revision: u64) {
+    let (_, notification) = next_notification_pg(ws).await;
+    match notification {
+        VaultNotification::VaultChanged {
+            vault_id: notified_vault,
+            latest_revision,
+            ..
+        } => {
+            assert_eq!(notified_vault, vault_id);
+            assert_eq!(latest_revision, revision);
+        }
+        other => panic!("unexpected notification: {other:?}"),
+    }
+}
+
+async fn wait_for_pending_events_drained(pool: &PgPool, vault_id: [u8; 16]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM outbox WHERE vault_id = $1 AND published_at IS NULL)
+                  + (SELECT COUNT(*) FROM vault_state_events
+                     WHERE vault_id = $1 AND published_at IS NULL)",
+        )
+        .bind(vault_id.as_slice())
+        .fetch_one(pool)
+        .await
+        .expect("pending notification count");
+        if pending == 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pending notifications were not published in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_ws_tickets_notifications_reconnect_and_validation() {
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("ws-notify");
+    let setup = setup_bytes();
+    let backend = connect_backend(&db.url, &log_dir, &setup).await;
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let client = Client::new(router);
+    let pool = PgPool::connect(&db.url)
+        .await
+        .expect("connect verification pool");
+
+    let vault = create_empty_vault(&client, "WsPg").await;
+    let vault_hex = encode_id_hex(&vault.vault_id);
+    wait_for_pending_events_drained(&pool, vault.vault_id).await;
+    let summary: VaultSummary = client
+        .json(
+            Method::GET,
+            &format!("/v1/vault/{vault_hex}"),
+            &[bearer(&vault.access_token)],
+            None,
+        )
+        .await;
+    assert_eq!(summary.state, VaultState::Active);
+    assert_eq!(summary.current_revision, 1);
+    let restore_epoch = summary.restore_epoch;
+
+    // Ticket endpoint validation: missing auth, invalid token, strict body,
+    // forbidden query, and cross-vault rejection.
+    client
+        .error(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/ws-ticket"),
+            &[],
+            None,
+            401,
+            "unauthorized",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/ws-ticket"),
+            &[bearer("not-a-real-token")],
+            None,
+            401,
+            "unauthorized",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/ws-ticket"),
+            &[bearer(&vault.access_token)],
+            Some(b"{\"unexpected\":true}".to_vec()),
+            400,
+            "invalid_input",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/ws-ticket?ticket=ignored"),
+            &[bearer(&vault.access_token)],
+            None,
+            400,
+            "invalid_input",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/ws-ticket?"),
+            &[bearer(&vault.access_token)],
+            None,
+            400,
+            "invalid_input",
+        )
+        .await;
+    let other_vault = create_empty_vault(&client, "WsPgOther").await;
+    client
+        .error(
+            Method::POST,
+            &format!(
+                "/v1/vault/{}/ws-ticket",
+                encode_id_hex(&other_vault.vault_id)
+            ),
+            &[bearer(&vault.access_token)],
+            None,
+            404,
+            "vault_not_found",
+        )
+        .await;
+    client
+        .error(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/ws-ticket"),
+            &[bearer(&other_vault.access_token)],
+            None,
+            404,
+            "vault_not_found",
+        )
+        .await;
+
+    let first = issue_ticket_pg(&client, &vault.access_token, vault.vault_id).await;
+    let first_text = first.ticket.clone();
+    assert!(!first.ticket.is_empty());
+    assert_ne!(first.ticket, vault.access_token);
+    assert_ne!(first.ticket, other_vault.access_token);
+    assert!(first.expires_at > 0);
+    let stored_ticket_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ws_tickets WHERE encode(token_hash, 'hex') = $1",
+    )
+    .bind(&first.ticket)
+    .fetch_one(&pool)
+    .await
+    .expect("ticket plaintext lookup");
+    assert_eq!(stored_ticket_rows, 0);
+
+    let ws_rejected = ws_connect(
+        server.addr,
+        &format!("/v1/vault/{vault_hex}/ws?ticket={first_text}"),
+        &[bearer(&first_text)],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_ws_rejected(ws_rejected, 400, "invalid_input");
+    let ws_bare_query = ws_connect(
+        server.addr,
+        &format!("/v1/vault/{vault_hex}/ws?"),
+        &[bearer(&first_text)],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_ws_rejected(ws_bare_query, 400, "invalid_input");
+    for headers in [
+        vec![],
+        vec![bearer(&first_text), bearer(&first_text)],
+        vec![bearer("unknown-ws-ticket")],
+    ] {
+        let rejected = ws_connect(
+            server.addr,
+            &format!("/v1/vault/{vault_hex}/ws"),
+            &headers,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_ws_rejected(rejected, 401, "ws_ticket_invalid");
+    }
+    let cross_vault = ws_connect(
+        server.addr,
+        &format!("/v1/vault/{}/ws", encode_id_hex(&other_vault.vault_id)),
+        &[bearer(&first_text)],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_ws_rejected(cross_vault, 401, "ws_ticket_invalid");
+
+    // The ticket survives rejected attempts and is consumed exactly once.
+    let mut ws = connect_ws_pg(server.addr, vault.vault_id, &first_text).await;
+    assert_eq!(backend.notification_hub().connection_count(), 1);
+    assert_eq!(
+        backend.notification_hub().vault_connection_count(vault.vault_id),
+        1
+    );
+    let replay = ws_connect(
+        server.addr,
+        &format!("/v1/vault/{vault_hex}/ws"),
+        &[bearer(&first_text)],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_ws_rejected(replay, 401, "ws_ticket_invalid");
+
+    // A committed record write is published from the PostgreSQL outbox.
+    let record_a = random_array::<16>().expect("record a");
+    let mutation_a = random_array::<16>().expect("mutation a");
+    let put_a = PutRecordRequest {
+        base_manifest_version: 1,
+        base_version: 0,
+        record: make_entry(vault.vault_id, record_a, 1, mutation_a, &vault.dek, b"record-a"),
+    };
+    let put_a_response = put_ok(&client, &vault.access_token, vault.vault_id, &put_a).await;
+    assert_eq!(put_a_response.vault_revision, 2);
+    let (text, notification) = next_notification_pg(&mut ws).await;
+    assert_eq!(
+        notification,
+        VaultNotification::VaultChanged {
+            vault_id: vault.vault_id,
+            latest_revision: 2,
+            restore_epoch,
+        }
+    );
+    let value: Value = serde_json::from_str(&text).expect("notification json");
+    assert_eq!(value["type"], "vault_changed");
+    assert_eq!(value["latest_revision"], 2);
+    assert_eq!(value["vault_id"].as_str().map(str::len), Some(24));
+    assert_eq!(value.as_object().expect("object").len(), 4);
+    assert!(!text.contains("record-a"));
+    assert!(!text.contains(&encode_id_hex(&mutation_a)));
+
+    let replay_a = put_ok(&client, &vault.access_token, vault.vault_id, &put_a).await;
+    assert_eq!(replay_a.vault_revision, 2);
+    expect_no_ws_message(&mut ws, Duration::from_millis(350)).await;
+
+    let now_i64 = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs(),
+    )
+    .expect("timestamp");
+
+    // State events broadcast the restore epoch recorded on the event row, not
+    // the current vault row; a later restore-epoch change must not rewrite an
+    // older unpublished event's notification.
+    let stale_event_epoch = [0x77u8; 16];
+    assert_ne!(stale_event_epoch, restore_epoch);
+    sqlx::query(
+        "INSERT INTO vault_state_events
+         (vault_id, state, latest_revision, restore_epoch, published_at, created_at)
+         VALUES ($1, 'restoring', 2, $2, NULL, $3)",
+    )
+    .bind(vault.vault_id.as_slice())
+    .bind(stale_event_epoch.as_slice())
+    .bind(now_i64)
+    .execute(&pool)
+    .await
+    .expect("insert stale-epoch state event");
+    let (_, notification) = next_notification_pg(&mut ws).await;
+    assert_eq!(
+        notification,
+        VaultNotification::VaultStateChanged {
+            vault_id: vault.vault_id,
+            state: VaultState::Restoring,
+            latest_revision: 2,
+            restore_epoch: stale_event_epoch,
+        }
+    );
+
+    // Uncommitted outbox and state events must not be published early.
+    let mut hidden_tx = pool.begin().await.expect("begin hidden event tx");
+    sqlx::query(
+        "INSERT INTO outbox (vault_id, revision, published_at, created_at)
+         VALUES ($1, 3, NULL, $2)",
+    )
+    .bind(vault.vault_id.as_slice())
+    .bind(now_i64)
+    .execute(&mut *hidden_tx)
+    .await
+    .expect("insert uncommitted outbox row");
+    sqlx::query(
+        "INSERT INTO vault_state_events
+         (vault_id, state, latest_revision, restore_epoch, published_at, created_at)
+         VALUES ($1, 'active', 2, $2, NULL, $3)",
+    )
+    .bind(vault.vault_id.as_slice())
+    .bind(restore_epoch.as_slice())
+    .bind(now_i64)
+    .execute(&mut *hidden_tx)
+    .await
+    .expect("insert uncommitted state event");
+    expect_no_ws_message(&mut ws, Duration::from_millis(350)).await;
+    hidden_tx.rollback().await.expect("rollback hidden events");
+    expect_no_ws_message(&mut ws, Duration::from_millis(200)).await;
+
+    let record_b = random_array::<16>().expect("record b");
+    let mutation_b = random_array::<16>().expect("mutation b");
+    let put_b = PutRecordRequest {
+        base_manifest_version: 1,
+        base_version: 0,
+        record: make_entry(vault.vault_id, record_b, 1, mutation_b, &vault.dek, b"record-b"),
+    };
+    let put_b_response = put_ok(&client, &vault.access_token, vault.vault_id, &put_b).await;
+    assert_eq!(put_b_response.vault_revision, 3);
+    let (_, notification) = next_notification_pg(&mut ws).await;
+    assert_eq!(
+        notification,
+        VaultNotification::VaultChanged {
+            vault_id: vault.vault_id,
+            latest_revision: 3,
+            restore_epoch,
+        }
+    );
+
+    // Disconnect, write while offline, compensate with delta polling, then
+    // reconnect using a fresh one-time ticket.
+    drop(ws);
+    wait_for_hub_disconnect(&backend).await;
+    assert_eq!(backend.notification_hub().channel_count(), 0);
+
+    let record_c = random_array::<16>().expect("record c");
+    let mutation_c = random_array::<16>().expect("mutation c");
+    let put_c = PutRecordRequest {
+        base_manifest_version: 1,
+        base_version: 0,
+        record: make_entry(vault.vault_id, record_c, 1, mutation_c, &vault.dek, b"record-c"),
+    };
+    let put_c_response = put_ok(&client, &vault.access_token, vault.vault_id, &put_c).await;
+    assert_eq!(put_c_response.vault_revision, 4);
+    let delta: DeltaResponse = client
+        .json(
+            Method::GET,
+            &format!("/v1/vault/{vault_hex}/records/delta?since=3&limit=10"),
+            &[bearer(&vault.access_token)],
+            None,
+        )
+        .await;
+    assert!(!delta.snapshot_required);
+    assert_eq!(delta.next_cursor, 4);
+    assert!(delta.records.iter().any(|entry| {
+        entry.change_revision == 4 && entry.record.record_id == record_c
+    }));
+    wait_for_pending_events_drained(&pool, vault.vault_id).await;
+
+    let second = issue_ticket_pg(&client, &vault.access_token, vault.vault_id).await;
+    let second_text = second.ticket.clone();
+    let mut ws2 = connect_ws_pg(server.addr, vault.vault_id, &second_text).await;
+    let record_d = random_array::<16>().expect("record d");
+    let mutation_d = random_array::<16>().expect("mutation d");
+    let put_d = PutRecordRequest {
+        base_manifest_version: 1,
+        base_version: 0,
+        record: make_entry(vault.vault_id, record_d, 1, mutation_d, &vault.dek, b"record-d"),
+    };
+    let put_d_response = put_ok(&client, &vault.access_token, vault.vault_id, &put_d).await;
+    assert_eq!(put_d_response.vault_revision, 5);
+    let (_, notification) = next_notification_pg(&mut ws2).await;
+    assert_eq!(
+        notification,
+        VaultNotification::VaultChanged {
+            vault_id: vault.vault_id,
+            latest_revision: 5,
+            restore_epoch,
+        }
+    );
+    let unpublished_events: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM outbox WHERE vault_id = $1 AND published_at IS NULL)
+              + (SELECT COUNT(*) FROM vault_state_events
+                 WHERE vault_id = $1 AND published_at IS NULL)",
+    )
+    .bind(vault.vault_id.as_slice())
+    .fetch_one(&pool)
+    .await
+    .expect("unpublished notification count");
+    assert_eq!(unpublished_events, 0);
+    let active_state_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vault_state_events WHERE vault_id = $1 AND state = 'active'",
+    )
+    .bind(vault.vault_id.as_slice())
+    .fetch_one(&pool)
+    .await
+    .expect("setup state event count");
+    assert!(active_state_events >= 1);
+
+    // Ticket consumption revalidates session epoch, credential generation and
+    // the key slot generation/key version, returning stable error codes.
+    let slot_ticket = issue_ticket_pg(&client, &vault.access_token, vault.vault_id).await;
+    let cred_ticket = issue_ticket_pg(&client, &vault.access_token, vault.vault_id).await;
+    let epoch_ticket = issue_ticket_pg(&client, &vault.access_token, vault.vault_id).await;
+    let account_id: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username_normalized = 'wspg'")
+            .fetch_one(&pool)
+            .await
+            .expect("account id");
+    let other_account_id: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username_normalized = 'wspgother'")
+            .fetch_one(&pool)
+            .await
+            .expect("other account id");
+    let session_id: Vec<u8> = sqlx::query_scalar(
+        "SELECT id FROM sessions WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&account_id)
+    .fetch_one(&pool)
+    .await
+    .expect("session id");
+
+    let trigger_error = sqlx::query(
+        "INSERT INTO ws_tickets
+         (token_hash, account_id, vault_id, session_id, created_at, expires_at, consumed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL)",
+    )
+    .bind([0x5au8; 32].as_slice())
+    .bind(other_account_id.as_slice())
+    .bind(vault.vault_id.as_slice())
+    .bind(session_id.as_slice())
+    .bind(now_i64)
+    .bind(now_i64 + 60)
+    .execute(&pool)
+    .await
+    .expect_err("trigger must reject inconsistent ws ticket");
+    assert!(
+        trigger_error.to_string().contains("inconsistent"),
+        "unexpected trigger error: {trigger_error}"
+    );
+
+    sqlx::query("UPDATE vaults SET key_version = key_version + 1 WHERE id = $1")
+        .bind(vault.vault_id.as_slice())
+        .execute(&pool)
+        .await
+        .expect("bump vault key version");
+    let rejected = ws_connect(
+        server.addr,
+        &format!("/v1/vault/{vault_hex}/ws"),
+        &[bearer(&slot_ticket.ticket)],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_ws_rejected(rejected, 401, "credential_generation_changed");
+    sqlx::query("UPDATE vaults SET key_version = key_version - 1 WHERE id = $1")
+        .bind(vault.vault_id.as_slice())
+        .execute(&pool)
+        .await
+        .expect("restore vault key version");
+
+    sqlx::query(
+        "UPDATE sessions SET credential_generation = credential_generation + 1 WHERE id = $1",
+    )
+    .bind(&session_id)
+    .execute(&pool)
+    .await
+    .expect("bump session credential generation");
+    let rejected = ws_connect(
+        server.addr,
+        &format!("/v1/vault/{vault_hex}/ws"),
+        &[bearer(&cred_ticket.ticket)],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_ws_rejected(rejected, 401, "credential_generation_changed");
+
+    sqlx::query("UPDATE accounts SET session_epoch = session_epoch + 1 WHERE id = $1")
+        .bind(&account_id)
+        .execute(&pool)
+        .await
+        .expect("bump account session epoch");
+    let rejected = ws_connect(
+        server.addr,
+        &format!("/v1/vault/{vault_hex}/ws"),
+        &[bearer(&epoch_ticket.ticket)],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_ws_rejected(rejected, 401, "session_revoked");
+
+    // Concurrent PostgreSQL ticket issuance must enforce the per-account cap
+    // atomically across connections (bypasses HTTP rate limiting).
+    let mut issue_tasks = tokio::task::JoinSet::new();
+    for _ in 0..70 {
+        let backend = Arc::clone(&backend);
+        let access = other_vault.access_token.clone();
+        let vault_id = other_vault.vault_id;
+        issue_tasks.spawn(async move {
+            ServerBackend::issue_ws_ticket(backend.as_ref(), &access, vault_id).await
+        });
+    }
+    let mut concurrent_tickets = Vec::new();
+    let mut concurrent_limited = 0usize;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(joined) = issue_tasks.join_next().await {
+            match joined.expect("ticket issue task") {
+                Ok(ticket) => concurrent_tickets.push(ticket.ticket),
+                Err(ServerError::RateLimited {
+                    retry_after_seconds: 60,
+                }) => concurrent_limited += 1,
+                Err(other) => panic!("unexpected concurrent ticket error: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("concurrent ticket issue timeout");
+    assert_eq!(concurrent_tickets.len(), 64);
+    assert_eq!(concurrent_limited, 6);
+    let stored_other_tickets: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ws_tickets WHERE vault_id = $1")
+            .bind(other_vault.vault_id.as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("other vault ticket count");
+    assert_eq!(stored_other_tickets, 64);
+
+    // Access logs never query sessions for the WS upgrade and never leak
+    // tickets, tokens, passwords, or recovery codes.
+    let logs = read_logs(&log_dir);
+    for secret in [
+        first_text.as_str(),
+        second_text.as_str(),
+        slot_ticket.ticket.as_str(),
+        cred_ticket.ticket.as_str(),
+        epoch_ticket.ticket.as_str(),
+        vault.access_token.as_str(),
+        vault.refresh_token.as_str(),
+        other_vault.access_token.as_str(),
+        "correct horse battery staple",
+        "recovery-code-for-tests-only",
+    ] {
+        assert!(!logs.contains(secret), "log leaked secret: {secret}");
+    }
+    for ticket in &concurrent_tickets {
+        assert!(
+            !logs.contains(ticket),
+            "log leaked concurrent WebSocket ticket"
+        );
+    }
+    let ws_log_line = logs
+        .lines()
+        .find(|line| {
+            line.contains("\"event\":\"http_request\"")
+                && line.contains(&format!("\"path\":\"/v1/vault/{vault_hex}/ws\""))
+                && line.contains("\"status\":101")
+        })
+        .expect("ws connection access log");
+    assert!(!ws_log_line.contains("\"account_id\""));
+    assert!(!ws_log_line.contains("\"vault_id\""));
+    assert!(!ws_log_line.contains("\"device_id\""));
+    let ticket_log_line = logs
+        .lines()
+        .find(|line| {
+            line.contains("\"event\":\"ws_ticket_issue\"")
+                && line.contains("\"outcome\":\"ok\"")
+        })
+        .expect("ws ticket issue log");
+    assert!(ticket_log_line.contains("\"account_id\""));
+    assert!(ticket_log_line.contains("\"device_id\""));
+    assert!(!ticket_log_line.contains(&first_text));
+    assert!(!ticket_log_line.contains(&vault.access_token));
+
+    // A newly started backend's periodic cleanup removes expired tickets and
+    // published notification rows older than the retention window.
+    let old_published = now_i64 - 25 * 60 * 60;
+    sqlx::query(
+        "INSERT INTO outbox (vault_id, revision, published_at, created_at)
+         VALUES ($1, 6, $2, $2)",
+    )
+    .bind(vault.vault_id.as_slice())
+    .bind(old_published)
+    .execute(&pool)
+    .await
+    .expect("insert old published outbox row");
+    sqlx::query(
+        "INSERT INTO vault_state_events
+         (vault_id, state, latest_revision, restore_epoch, published_at, created_at)
+         VALUES ($1, 'restoring', 5, $2, $3, $3)",
+    )
+    .bind(vault.vault_id.as_slice())
+    .bind(restore_epoch.as_slice())
+    .bind(old_published)
+    .execute(&pool)
+    .await
+    .expect("insert old published state event");
+    let stale_ticket_hash = [0xabu8; 32];
+    sqlx::query(
+        "INSERT INTO ws_tickets
+         (token_hash, account_id, vault_id, session_id, created_at, expires_at, consumed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL)",
+    )
+    .bind(stale_ticket_hash.as_slice())
+    .bind(&account_id)
+    .bind(vault.vault_id.as_slice())
+    .bind(&session_id)
+    .bind(now_i64 - 120)
+    .bind(now_i64 - 1)
+    .execute(&pool)
+    .await
+    .expect("insert expired ws ticket");
+    let cleanup_logger = ServerLogger::new(&*log_dir).expect("cleanup logger");
+    let cleanup_backend = PostgresBackend::connect(
+        &db.url,
+        ServerConfig::default(),
+        cleanup_logger,
+        deserialize_setup(&setup),
+    )
+    .await
+    .expect("connect cleanup verification backend");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT
+                (SELECT COUNT(*) FROM outbox
+                 WHERE vault_id = $1 AND revision = 6 AND published_at = $2)
+              + (SELECT COUNT(*) FROM vault_state_events
+                 WHERE vault_id = $1 AND state = 'restoring' AND published_at = $2)
+              + (SELECT COUNT(*) FROM ws_tickets WHERE token_hash = $3)",
+        )
+        .bind(vault.vault_id.as_slice())
+        .bind(old_published)
+        .bind(stale_ticket_hash.as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("remaining cleanup rows");
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expired ticket or old published events were not cleaned up"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cleanup_backend.close().await;
+
+    drop(ws2);
+    wait_for_hub_disconnect(&backend).await;
+    pool.close().await;
+    drop(client);
+    drop(server);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_ws_migration_state_notifications() {
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("ws-migration");
+    let setup = setup_bytes();
+    let backend = connect_backend(&db.url, &log_dir, &setup).await;
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let client = Client::new(router);
+    let pool = PgPool::connect(&db.url)
+        .await
+        .expect("connect verification pool");
+
+    let registered = register_credentials(&client, "WsMig").await;
+    let vault_id = random_array::<16>().expect("vault id");
+    let dek = random_array::<32>().expect("dek");
+    let setup_finished: SetupFinishResponse = client
+        .json(
+            Method::POST,
+            &format!("/v1/setup/{}/finish", registered.setup_id),
+            &[bearer(&registered.setup_token)],
+            Some(
+                serde_json::to_vec(&SetupFinishRequest {
+                    mode: SetupMode::Migration,
+                    vault_id,
+                    slots: vec![
+                        make_slot(
+                            &registered.master_export,
+                            vault_id,
+                            SlotType::Master,
+                            &dek,
+                        ),
+                        make_slot(
+                            &registered.recovery_export,
+                            vault_id,
+                            SlotType::Recovery,
+                            &dek,
+                        ),
+                    ],
+                    initial_manifest: None,
+                })
+                .expect("serialize migration setup"),
+            ),
+        )
+        .await;
+    assert_eq!(setup_finished.vault.state, VaultState::Provisioning);
+    assert_eq!(setup_finished.vault.current_revision, 0);
+    let restore_epoch = setup_finished.vault.restore_epoch;
+    let maintenance_token = setup_finished
+        .maintenance_token
+        .clone()
+        .expect("migration maintenance token");
+    let setup_state_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vault_state_events
+         WHERE vault_id = $1 AND state = 'provisioning' AND latest_revision = 0",
+    )
+    .bind(vault_id.as_slice())
+    .fetch_one(&pool)
+    .await
+    .expect("setup state event count");
+    assert!(setup_state_events >= 1);
+    wait_for_pending_events_drained(&pool, vault_id).await;
+
+    let (login, _) = login_http(&client, "WsMig", PASSWORD, SlotType::Master, "ws-mig-device").await;
+    let access = login.access_token.clone();
+    let migration_headers = [bearer(&access), maintenance(&maintenance_token)];
+    let ticket = issue_ticket_pg(&client, &access, vault_id).await;
+    let mut ws = connect_ws_pg(server.addr, vault_id, &ticket.ticket).await;
+
+    let vault_hex = encode_id_hex(&vault_id);
+    let started: MigrationStartResponse = client
+        .json(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/migration/start"),
+            &migration_headers,
+            None,
+        )
+        .await;
+    let (_, notification) = next_notification_pg(&mut ws).await;
+    assert_eq!(
+        notification,
+        VaultNotification::VaultStateChanged {
+            vault_id,
+            state: VaultState::Migrating,
+            latest_revision: 0,
+            restore_epoch,
+        }
+    );
+    let operation = encode_id_hex(&started.operation_id);
+    client
+        .json::<EmptyResponse>(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/migration/{operation}/abort"),
+            &migration_headers,
+            None,
+        )
+        .await;
+    let (_, notification) = next_notification_pg(&mut ws).await;
+    assert_eq!(
+        notification,
+        VaultNotification::VaultStateChanged {
+            vault_id,
+            state: VaultState::Provisioning,
+            latest_revision: 0,
+            restore_epoch,
+        }
+    );
+
+    let restarted: MigrationStartResponse = client
+        .json(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/migration/start"),
+            &migration_headers,
+            None,
+        )
+        .await;
+    let (_, notification) = next_notification_pg(&mut ws).await;
+    assert_eq!(
+        notification,
+        VaultNotification::VaultStateChanged {
+            vault_id,
+            state: VaultState::Migrating,
+            latest_revision: 0,
+            restore_epoch,
+        }
+    );
+    let operation = encode_id_hex(&restarted.operation_id);
+    let manifest = make_record(
+        vault_id,
+        MANIFEST_RECORD_ID,
+        RecordKind::Manifest,
+        Operation::ManifestUpdate,
+        random_array::<16>().expect("manifest mutation"),
+        1,
+        &dek,
+        b"{\"categories\":[],\"tags\":[]}",
+    );
+    let entry = make_record(
+        vault_id,
+        random_array::<16>().expect("entry id"),
+        RecordKind::Entry,
+        Operation::Upsert,
+        random_array::<16>().expect("entry mutation"),
+        1,
+        &dek,
+        b"migrated",
+    );
+    let chunk = serde_json::to_vec(&MigrationChunkRequest {
+        records: vec![manifest, entry],
+    })
+    .expect("serialize chunk");
+    client
+        .json::<MigrationChunkResponse>(
+            Method::PUT,
+            &format!("/v1/vault/{vault_hex}/migration/{operation}/chunks/0"),
+            &migration_headers,
+            Some(chunk),
+        )
+        .await;
+    expect_no_ws_message(&mut ws, Duration::from_millis(250)).await;
+
+    let activated: MigrationActivateResponse = client
+        .json(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/migration/{operation}/activate"),
+            &migration_headers,
+            None,
+        )
+        .await;
+    assert_eq!(activated.vault.state, VaultState::Active);
+    assert_eq!(activated.final_revision, 2);
+    let mut changed_revisions = Vec::new();
+    loop {
+        let (_, notification) = next_notification_pg(&mut ws).await;
+        match notification {
+            VaultNotification::VaultChanged {
+                vault_id: notified_vault,
+                latest_revision,
+                restore_epoch: notified_epoch,
+            } => {
+                assert_eq!(notified_vault, vault_id);
+                assert_eq!(notified_epoch, restore_epoch);
+                changed_revisions.push(latest_revision);
+            }
+            VaultNotification::VaultStateChanged {
+                vault_id: notified_vault,
+                state,
+                latest_revision,
+                restore_epoch: notified_epoch,
+            } => {
+                assert_eq!(notified_vault, vault_id);
+                assert_eq!(state, VaultState::Active);
+                assert_eq!(latest_revision, 2);
+                assert_eq!(notified_epoch, restore_epoch);
+                break;
+            }
+        }
+    }
+    assert_eq!(changed_revisions, vec![1, 2]);
+
+    let replay: MigrationActivateResponse = client
+        .json(
+            Method::POST,
+            &format!("/v1/vault/{vault_hex}/migration/{operation}/activate"),
+            &migration_headers,
+            None,
+        )
+        .await;
+    assert_eq!(replay.final_revision, 2);
+    expect_no_ws_message(&mut ws, Duration::from_millis(350)).await;
+
+    let unpublished_events: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM outbox WHERE vault_id = $1 AND published_at IS NULL)
+              + (SELECT COUNT(*) FROM vault_state_events
+                 WHERE vault_id = $1 AND published_at IS NULL)",
+    )
+    .bind(vault_id.as_slice())
+    .fetch_one(&pool)
+    .await
+    .expect("unpublished notification count");
+    assert_eq!(unpublished_events, 0);
+    let state_events: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM vault_state_events WHERE vault_id = $1 ORDER BY id",
+    )
+    .bind(vault_id.as_slice())
+    .fetch_all(&pool)
+    .await
+    .expect("state event rows");
+    assert_eq!(
+        state_events,
+        vec!["provisioning", "migrating", "provisioning", "migrating", "active"]
+    );
+
+    let logs = read_logs(&log_dir);
+    for secret in [
+        ticket.ticket.as_str(),
+        access.as_str(),
+        login.refresh_token.as_str(),
+        maintenance_token.as_str(),
+        "correct horse battery staple",
+        "recovery-code-for-tests-only",
+    ] {
+        assert!(!logs.contains(secret), "log leaked secret: {secret}");
+    }
+
+    drop(ws);
+    wait_for_hub_disconnect(&backend).await;
+    pool.close().await;
+    drop(client);
+    drop(server);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+async fn count_session_ws_tickets(pool: &PgPool, session_id: [u8; 16]) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM ws_tickets WHERE session_id = $1")
+        .bind(session_id.as_slice())
+        .fetch_one(pool)
+        .await
+        .expect("session ws ticket count")
+}
+
+#[tokio::test]
+async fn postgres_ws_session_revocation_closes_connections_and_cleans_tickets() {
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("ws-revocation");
+    let setup = setup_bytes();
+    let backend = connect_backend(&db.url, &log_dir, &setup).await;
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let client = Client::new(router);
+    let pool = PgPool::connect(&db.url)
+        .await
+        .expect("connect verification pool");
+
+    let vault = create_empty_vault(&client, "WsRevoke").await;
+    let vault_hex = encode_id_hex(&vault.vault_id);
+    wait_for_pending_events_drained(&pool, vault.vault_id).await;
+    let (device_b, _) =
+        login_http(&client, "WsRevoke", PASSWORD, SlotType::Master, "pg-ws-b").await;
+    let (device_c, _) =
+        login_http(&client, "WsRevoke", PASSWORD, SlotType::Master, "pg-ws-c").await;
+
+    let ticket_a = issue_ticket_pg(&client, &vault.access_token, vault.vault_id).await;
+    let ticket_b = issue_ticket_pg(&client, &device_b.access_token, vault.vault_id).await;
+    let ticket_c = issue_ticket_pg(&client, &device_c.access_token, vault.vault_id).await;
+    let mut ws_a = connect_ws_pg(server.addr, vault.vault_id, &ticket_a.ticket).await;
+    let mut ws_b = connect_ws_pg(server.addr, vault.vault_id, &ticket_b.ticket).await;
+    let mut ws_c = connect_ws_pg(server.addr, vault.vault_id, &ticket_c.ticket).await;
+    assert_eq!(backend.notification_hub().connection_count(), 3);
+
+    let unused_a = issue_ticket_pg(&client, &vault.access_token, vault.vault_id).await;
+    let unused_b = issue_ticket_pg(&client, &device_b.access_token, vault.vault_id).await;
+    client
+        .json::<EmptyResponse>(
+            Method::POST,
+            "/v1/auth/logout",
+            &[bearer(&vault.access_token)],
+            None,
+        )
+        .await;
+    expect_ws_close_pg(&mut ws_a, 1008, "session_revoked").await;
+    wait_for_hub_connection_count(&backend, 2).await;
+    assert_eq!(
+        count_session_ws_tickets(&pool, vault.session_id).await,
+        0
+    );
+    assert_ws_rejected(
+        ws_connect(
+            server.addr,
+            &format!("/v1/vault/{vault_hex}/ws"),
+            &[bearer(&unused_a.ticket)],
+            Duration::from_secs(2),
+        )
+        .await,
+        401,
+        "ws_ticket_invalid",
+    );
+
+    let write_one = put_entry_pg(
+        &client,
+        &device_b.access_token,
+        vault.vault_id,
+        &vault.dek,
+        b"pg-first",
+    )
+    .await;
+    assert_eq!(write_one.vault_revision, 2);
+    expect_changed_pg(&mut ws_b, vault.vault_id, 2).await;
+    expect_changed_pg(&mut ws_c, vault.vault_id, 2).await;
+
+    // A failed delete (unknown target) must not disturb live connections.
+    let missing = random_array::<16>().expect("missing session");
+    client
+        .error(
+            Method::DELETE,
+            &format!("/v1/devices/{}", encode_id_hex(&missing)),
+            &[bearer(&device_c.access_token)],
+            None,
+            404,
+            "session_not_found",
+        )
+        .await;
+    assert_eq!(backend.notification_hub().connection_count(), 2);
+
+    let delete_b = format!("/v1/devices/{}", encode_id_hex(&device_b.session_id));
+    client
+        .json::<EmptyResponse>(
+            Method::DELETE,
+            &delete_b,
+            &[bearer(&device_c.access_token)],
+            None,
+        )
+        .await;
+    expect_ws_close_pg(&mut ws_b, 1008, "session_revoked").await;
+    wait_for_hub_connection_count(&backend, 1).await;
+    assert_eq!(
+        count_session_ws_tickets(&pool, device_b.session_id).await,
+        0
+    );
+    assert_ws_rejected(
+        ws_connect(
+            server.addr,
+            &format!("/v1/vault/{vault_hex}/ws"),
+            &[bearer(&unused_b.ticket)],
+            Duration::from_secs(2),
+        )
+        .await,
+        401,
+        "ws_ticket_invalid",
+    );
+    client
+        .json::<EmptyResponse>(
+            Method::DELETE,
+            &delete_b,
+            &[bearer(&device_c.access_token)],
+            None,
+        )
+        .await;
+    let write_two = put_entry_pg(
+        &client,
+        &device_c.access_token,
+        vault.vault_id,
+        &vault.dek,
+        b"pg-second",
+    )
+    .await;
+    assert_eq!(write_two.vault_revision, 3);
+    expect_changed_pg(&mut ws_c, vault.vault_id, 3).await;
+
+    // Master rotation closes every session (master and recovery alike).
+    let (device_d, _) =
+        login_http(&client, "WsRevoke", PASSWORD, SlotType::Master, "pg-ws-d").await;
+    let (recovery_session, _) = login_http(
+        &client,
+        "WsRevoke",
+        RECOVERY,
+        SlotType::Recovery,
+        "pg-ws-recovery",
+    )
+    .await;
+    let ticket_d = issue_ticket_pg(&client, &device_d.access_token, vault.vault_id).await;
+    let ticket_r = issue_ticket_pg(
+        &client,
+        &recovery_session.access_token,
+        vault.vault_id,
+    )
+    .await;
+    let mut ws_d = connect_ws_pg(server.addr, vault.vault_id, &ticket_d.ticket).await;
+    let mut ws_r = connect_ws_pg(server.addr, vault.vault_id, &ticket_r.ticket).await;
+    assert_eq!(backend.notification_hub().connection_count(), 3);
+    let unused_d = issue_ticket_pg(&client, &device_d.access_token, vault.vault_id).await;
+
+    const NEW_MASTER: &[u8] = b"rotated postgres websocket master";
+    const NEW_RECOVERY: &[u8] = b"rotated postgres websocket recovery";
+    let maint = reauth_maintenance_with_password(
+        &client,
+        &device_c.access_token,
+        PASSWORD,
+        SlotType::Master,
+        MaintenancePurpose::CredentialRotation,
+    )
+    .await;
+    let rotate_headers = [
+        bearer(&device_c.access_token),
+        maintenance(&maint.maintenance_token),
+    ];
+    let (pending, request) = registration_start(NEW_MASTER).expect("master rotation start");
+    let started: RotateStartResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/master/rotate/start",
+            &rotate_headers,
+            Some(
+                serde_json::to_vec(&RotateStartRequest { request })
+                    .expect("serialize master rotate start"),
+            ),
+        )
+        .await;
+    let registered = registration_finish(pending, NEW_MASTER, &started.message)
+        .expect("master rotation finish");
+    let new_master_slot = KeySlot::seal_dek(
+        &registered.export_key,
+        vault.vault_id,
+        SlotType::Master,
+        2,
+        1,
+        2,
+        &vault.dek,
+    )
+    .expect("seal rotated master slot");
+    let finish_body = |expected: u64| {
+        serde_json::to_vec(&RotateFinishRequest {
+            rotation_id: started.rotation_id,
+            upload: registered.upload.clone(),
+            slot: new_master_slot.clone(),
+            expected_credential_generation: expected,
+            expected_slot_generation: 1,
+            expected_key_version: 1,
+        })
+        .expect("serialize master rotate finish")
+    };
+    client
+        .error(
+            Method::POST,
+            "/v1/auth/opaque/credentials/master/rotate/finish",
+            &rotate_headers,
+            Some(finish_body(99)),
+            409,
+            "operation_state_conflict",
+        )
+        .await;
+    assert_eq!(backend.notification_hub().connection_count(), 3);
+    expect_no_ws_message(&mut ws_c, Duration::from_millis(200)).await;
+    let rotated: RotateFinishResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/master/rotate/finish",
+            &rotate_headers,
+            Some(finish_body(1)),
+        )
+        .await;
+    assert_eq!(rotated.vault.password_generation, 2);
+    expect_ws_close_pg(&mut ws_c, 1008, "credential_generation_changed").await;
+    expect_ws_close_pg(&mut ws_d, 1008, "credential_generation_changed").await;
+    expect_ws_close_pg(&mut ws_r, 1008, "credential_generation_changed").await;
+    wait_for_hub_disconnect(&backend).await;
+    let account_tickets: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ws_tickets WHERE account_id = $1")
+            .bind(vault.account_id.as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("account ws ticket count");
+    assert_eq!(account_tickets, 0);
+    assert_ws_rejected(
+        ws_connect(
+            server.addr,
+            &format!("/v1/vault/{vault_hex}/ws"),
+            &[bearer(&unused_d.ticket)],
+            Duration::from_secs(2),
+        )
+        .await,
+        401,
+        "ws_ticket_invalid",
+    );
+
+    // Recovery rotation revokes only recovery-slot sessions and their tickets.
+    let (master_f, _) =
+        login_http(&client, "WsRevoke", NEW_MASTER, SlotType::Master, "pg-ws-f").await;
+    let (recovery_g, _) = login_http(
+        &client,
+        "WsRevoke",
+        RECOVERY,
+        SlotType::Recovery,
+        "pg-ws-g",
+    )
+    .await;
+    let ticket_f = issue_ticket_pg(&client, &master_f.access_token, vault.vault_id).await;
+    let ticket_g = issue_ticket_pg(&client, &recovery_g.access_token, vault.vault_id).await;
+    let mut ws_f = connect_ws_pg(server.addr, vault.vault_id, &ticket_f.ticket).await;
+    let mut ws_g = connect_ws_pg(server.addr, vault.vault_id, &ticket_g.ticket).await;
+    assert_eq!(backend.notification_hub().connection_count(), 2);
+    let unused_f = issue_ticket_pg(&client, &master_f.access_token, vault.vault_id).await;
+    let unused_g = issue_ticket_pg(&client, &recovery_g.access_token, vault.vault_id).await;
+    assert_eq!(
+        count_session_ws_tickets(&pool, master_f.session_id).await,
+        2
+    );
+    assert_eq!(
+        count_session_ws_tickets(&pool, recovery_g.session_id).await,
+        2
+    );
+
+    let rec_maint = reauth_maintenance_with_password(
+        &client,
+        &master_f.access_token,
+        NEW_MASTER,
+        SlotType::Master,
+        MaintenancePurpose::CredentialRotation,
+    )
+    .await;
+    let rec_headers = [
+        bearer(&master_f.access_token),
+        maintenance(&rec_maint.maintenance_token),
+    ];
+    let (rec_pending, rec_request) =
+        registration_start(NEW_RECOVERY).expect("recovery rotation start");
+    let rec_started: RotateStartResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/recovery/rotate/start",
+            &rec_headers,
+            Some(
+                serde_json::to_vec(&RotateStartRequest {
+                    request: rec_request,
+                })
+                .expect("serialize recovery rotate start"),
+            ),
+        )
+        .await;
+    let rec_registered = registration_finish(rec_pending, NEW_RECOVERY, &rec_started.message)
+        .expect("recovery rotation finish");
+    let new_recovery_slot = KeySlot::seal_dek(
+        &rec_registered.export_key,
+        vault.vault_id,
+        SlotType::Recovery,
+        2,
+        1,
+        2,
+        &vault.dek,
+    )
+    .expect("seal rotated recovery slot");
+    let rec_rotated: RotateFinishResponse = client
+        .json(
+            Method::POST,
+            "/v1/auth/opaque/credentials/recovery/rotate/finish",
+            &rec_headers,
+            Some(
+                serde_json::to_vec(&RotateFinishRequest {
+                    rotation_id: rec_started.rotation_id,
+                    upload: rec_registered.upload,
+                    slot: new_recovery_slot,
+                    expected_credential_generation: 1,
+                    expected_slot_generation: 1,
+                    expected_key_version: 1,
+                })
+                .expect("serialize recovery rotate finish"),
+            ),
+        )
+        .await;
+    assert_eq!(rec_rotated.vault.password_generation, 2);
+    assert_eq!(rec_rotated.vault.recovery_generation, 2);
+    expect_ws_close_pg(&mut ws_g, 1008, "credential_generation_changed").await;
+    wait_for_hub_connection_count(&backend, 1).await;
+    assert_eq!(
+        count_session_ws_tickets(&pool, recovery_g.session_id).await,
+        0
+    );
+    assert_eq!(
+        count_session_ws_tickets(&pool, master_f.session_id).await,
+        2
+    );
+    assert_ws_rejected(
+        ws_connect(
+            server.addr,
+            &format!("/v1/vault/{vault_hex}/ws"),
+            &[bearer(&unused_g.ticket)],
+            Duration::from_secs(2),
+        )
+        .await,
+        401,
+        "ws_ticket_invalid",
+    );
+    let mut ws_f_two = connect_ws_pg(server.addr, vault.vault_id, &unused_f.ticket).await;
+    assert_eq!(backend.notification_hub().connection_count(), 2);
+    let write_three = put_entry_pg(
+        &client,
+        &master_f.access_token,
+        vault.vault_id,
+        &vault.dek,
+        b"pg-third",
+    )
+    .await;
+    assert_eq!(write_three.vault_revision, 4);
+    expect_changed_pg(&mut ws_f, vault.vault_id, 4).await;
+    expect_changed_pg(&mut ws_f_two, vault.vault_id, 4).await;
+
+    let logs = read_logs(&log_dir);
+    for secret in [
+        vault.access_token.as_str(),
+        device_b.refresh_token.as_str(),
+        unused_f.ticket.as_str(),
+        unused_g.ticket.as_str(),
+        "rotated postgres websocket master",
+        "rotated postgres websocket recovery",
+        "correct horse battery staple",
+        "recovery-code-for-tests-only",
+    ] {
+        assert!(!logs.contains(secret), "log leaked secret: {secret}");
+    }
+
+    drop(ws_a);
+    drop(ws_b);
+    drop(ws_c);
+    drop(ws_d);
+    drop(ws_r);
+    drop(ws_g);
+    drop(ws_f);
+    drop(ws_f_two);
+    wait_for_hub_disconnect(&backend).await;
+    pool.close().await;
+    drop(client);
+    drop(server);
     backend.close().await;
     let _ = std::fs::remove_dir_all(&log_dir);
     db.cleanup().await;

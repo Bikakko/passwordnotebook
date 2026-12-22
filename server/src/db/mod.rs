@@ -3,12 +3,15 @@
 mod migration;
 mod records;
 mod rotation;
+mod ws;
+mod events;
 
 use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -28,20 +31,23 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use zeroize::Zeroizing;
 
 use crate::backend::ServerBackend;
 use crate::core::{
-    MaintenanceContext, ServerConfig, ServerCore, StoredHttpResponse, constant_time_eq, credential_identifier,
-    hex, is_lower_hex_id, merge_objects, normalize_username, random_bytes, random_id,
-    random_token, slot_name, token_hash, unix_now, username_log_fields, validate_device_id,
-    validate_device_name,
+    MaintenanceContext, ServerConfig, ServerCore, StoredHttpResponse, WsTicketContext,
+    constant_time_eq, credential_identifier, hex, is_lower_hex_id, merge_objects,
+    normalize_username, random_bytes, random_id, random_token, slot_name, token_hash,
+    unix_now, username_log_fields, validate_device_id, validate_device_name,
 };
 use crate::error::ServerError;
 use crate::logging::{LogLevel, ServerLogger};
+use crate::notify::{NotificationHub, WsCloseReason};
 
 pub const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_init.sql");
+pub use events::OUTBOX_PUBLISH_FALLBACK_INTERVAL_MS;
+pub(crate) use events::{OUTBOX_DRAIN_MAX_BATCHES, publish_pending_events};
 
 struct PendingLogin {
     username: String,
@@ -92,7 +98,9 @@ pub struct PostgresBackend {
     pub(crate) logger: ServerLogger,
     pending_logins: AsyncMutex<HashMap<String, PendingLogin>>,
     pending_reauths: AsyncMutex<HashMap<String, PendingReauth>>,
-    cleanup_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) hub: Arc<NotificationHub>,
+    outbox_notify: Arc<Notify>,
+    background_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl PostgresBackend {
@@ -113,6 +121,8 @@ impl PostgresBackend {
             .await
             .map_err(db_err)?;
         apply_migrations(&pool).await?;
+        let hub = Arc::new(NotificationHub::new());
+        let outbox_notify = Arc::new(Notify::new());
         let cleanup_pool = pool.clone();
         let cleanup_logger = logger.clone();
         let cleanup_task = tokio::spawn(async move {
@@ -129,6 +139,63 @@ impl PostgresBackend {
                 }
             }
         });
+        let publisher_pool = pool.clone();
+        let publisher_hub = Arc::clone(&hub);
+        let publisher_logger = logger.clone();
+        let publisher_notify = Arc::clone(&outbox_notify);
+        let publisher_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(
+                OUTBOX_PUBLISH_FALLBACK_INTERVAL_MS,
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let notified = publisher_notify.notified();
+            tokio::pin!(notified);
+            let mut last_error_log: Option<std::time::Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = &mut notified => {
+                        notified.set(publisher_notify.notified());
+                    }
+                }
+                let mut batches = 0usize;
+                loop {
+                    match publish_pending_events(&publisher_pool, &publisher_hub).await {
+                        Ok(0) => {
+                            last_error_log = None;
+                            break;
+                        }
+                        Ok(_) => {
+                            last_error_log = None;
+                            batches += 1;
+                            if batches >= OUTBOX_DRAIN_MAX_BATCHES {
+                                // Return to the outer select so interval ticks and
+                                // other tasks are scheduled, then immediately drain
+                                // again if more events may remain.
+                                publisher_notify.notify_one();
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        Err(err) => {
+                            let now = std::time::Instant::now();
+                            if last_error_log.is_none_or(|last| {
+                                now.duration_since(last)
+                                    >= std::time::Duration::from_secs(5)
+                            }) {
+                                let _ = publisher_logger.log(
+                                    LogLevel::Warn,
+                                    "notification_publish_failed",
+                                    json!({ "error": err.code() }),
+                                );
+                                last_error_log = Some(now);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let backend = Self {
             pool,
             setup,
@@ -136,7 +203,9 @@ impl PostgresBackend {
             logger,
             pending_logins: AsyncMutex::new(HashMap::new()),
             pending_reauths: AsyncMutex::new(HashMap::new()),
-            cleanup_task: std::sync::Mutex::new(Some(cleanup_task)),
+            hub,
+            outbox_notify,
+            background_tasks: std::sync::Mutex::new(vec![cleanup_task, publisher_task]),
         };
         let params = ServerCore::protocol_params();
         backend.log(
@@ -170,19 +239,31 @@ impl PostgresBackend {
         .await
     }
 
-    fn abort_cleanup_task(&self) {
-        let mut task = self
-            .cleanup_task
+    fn abort_background_tasks(&self) {
+        let mut tasks = self
+            .background_tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(task) = task.take() {
+        for task in tasks.drain(..) {
             task.abort();
         }
     }
 
     pub async fn close(&self) {
-        self.abort_cleanup_task();
+        self.abort_background_tasks();
+        self.hub.close();
         self.pool.close().await;
+    }
+
+    #[must_use]
+    pub fn notification_hub(&self) -> Arc<NotificationHub> {
+        Arc::clone(&self.hub)
+    }
+
+    /// Wakes the outbox publisher after a transaction that inserted outbox or
+    /// vault state events has committed successfully.
+    pub(crate) fn wake_outbox_publisher(&self) {
+        self.outbox_notify.notify_one();
     }
 
     pub fn generate_server_setup() -> Result<ServerSetup<PnbOpaqueSuite>, ServerError> {
@@ -1011,6 +1092,15 @@ impl PostgresBackend {
             .await
             .map_err(db_err)?;
         }
+        insert_vault_state_event_tx(
+            &mut tx,
+            vault_id,
+            state,
+            current_revision.max(0) as u64,
+            restore_epoch,
+            now,
+        )
+        .await?;
         let mode_name = match request.mode {
             SetupMode::Empty => "empty",
             SetupMode::Migration => "migration",
@@ -1047,6 +1137,7 @@ impl PostgresBackend {
             (None, None)
         };
         tx.commit().await.map_err(db_err)?;
+        self.wake_outbox_publisher();
         Ok(SetupFinishResponse {
             vault: VaultSummary {
                 vault_id,
@@ -1434,17 +1525,35 @@ impl PostgresBackend {
                 // A grace retry consumes the previous token once without
                 // extending the fixed grace deadline.
             } else if matches_previous {
-                sqlx::query(
+                let revoked_rows = sqlx::query(
                     "UPDATE sessions SET revoked_at = $1, revoked_reason = 'refresh_token_reuse'
-                     WHERE family_id = $2 AND account_id = $3 AND revoked_at IS NULL",
+                     WHERE family_id = $2 AND account_id = $3 AND revoked_at IS NULL
+                     RETURNING id",
                 )
                 .bind(now as i64)
+                .bind(family_id.as_slice())
+                .bind(account_id.as_slice())
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                let mut revoked_session_ids = Vec::with_capacity(revoked_rows.len());
+                for row in &revoked_rows {
+                    revoked_session_ids.push(array16(&col::<Vec<u8>>(row, "id")?)?);
+                }
+                sqlx::query(
+                    "DELETE FROM ws_tickets w USING sessions s
+                     WHERE w.session_id = s.id AND s.family_id = $1 AND s.account_id = $2",
+                )
                 .bind(family_id.as_slice())
                 .bind(account_id.as_slice())
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
                 tx.commit().await.map_err(db_err)?;
+                self.hub.close_sessions(
+                    &revoked_session_ids,
+                    WsCloseReason::SessionRevoked,
+                );
                 return Err(ServerError::SessionRevoked);
             } else {
                 return Err(ServerError::InvalidRefreshToken);
@@ -1497,16 +1606,29 @@ impl PostgresBackend {
     }
 
     async fn logout_inner(&self, access_token: &str) -> Result<(), ServerError> {
-        let auth = self.authenticate_access(access_token).await?;
         let now = unix_now();
+        let now_i64 = u64_to_i64(now, "timestamp")?;
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        let mut tx = sqlx::Connection::begin(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        let auth = authenticate_access_on(&mut tx, access_token).await?;
         sqlx::query(
             "UPDATE sessions SET revoked_at = $1, revoked_reason = 'logout' WHERE id = $2",
         )
-        .bind(now as i64)
+        .bind(now_i64)
         .bind(auth.session_id.as_slice())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        sqlx::query("DELETE FROM ws_tickets WHERE session_id = $1")
+            .bind(auth.session_id.as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        self.hub
+            .close_session(auth.session_id, WsCloseReason::SessionRevoked);
         Ok(())
     }
 
@@ -1582,6 +1704,17 @@ impl PostgresBackend {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        let session_rows = sqlx::query(
+            "DELETE FROM sessions WHERE account_id = $1 RETURNING id",
+        )
+        .bind(auth.account_id.as_slice())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut session_ids = Vec::with_capacity(session_rows.len());
+        for row in &session_rows {
+            session_ids.push(array16(&col::<Vec<u8>>(row, "id")?)?);
+        }
         sqlx::query("SELECT set_config('pnb.allow_record_history_delete', 'on', true)")
             .execute(&mut *tx)
             .await
@@ -1592,6 +1725,10 @@ impl PostgresBackend {
             .await
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
+        self.hub
+            .close_sessions(&session_ids, WsCloseReason::SessionRevoked);
+        self.hub
+            .close_account(auth.account_id, WsCloseReason::SessionRevoked);
         self.pending_logins
             .lock()
             .await
@@ -1961,7 +2098,8 @@ impl PostgresBackend {
 
 impl Drop for PostgresBackend {
     fn drop(&mut self) {
-        self.abort_cleanup_task();
+        self.abort_background_tasks();
+        self.hub.close();
         self.log(
             LogLevel::Info,
             "server_stopped",
@@ -1981,6 +2119,26 @@ impl ServerBackend for PostgresBackend {
             params: ServerCore::protocol_params(),
             min_client_version: self.config.min_client_version.clone(),
         }
+    }
+
+    fn notification_hub(&self) -> Arc<NotificationHub> {
+        Arc::clone(&self.hub)
+    }
+
+    async fn issue_ws_ticket(
+        &self,
+        access_token: &str,
+        vault_id: [u8; 16],
+    ) -> Result<WsTicketResponse, ServerError> {
+        PostgresBackend::issue_ws_ticket(self, access_token, vault_id).await
+    }
+
+    async fn consume_ws_ticket(
+        &self,
+        ticket: &str,
+        vault_id: [u8; 16],
+    ) -> Result<WsTicketContext, ServerError> {
+        PostgresBackend::consume_ws_ticket(self, ticket, vault_id).await
     }
 
     async fn log_http_request(
@@ -2848,6 +3006,32 @@ pub(crate) async fn insert_outbox_tx(
     Ok(())
 }
 
+pub(crate) async fn insert_vault_state_event_tx(
+    conn: &mut PgConnection,
+    vault_id: [u8; 16],
+    state: VaultState,
+    latest_revision: u64,
+    restore_epoch: [u8; 16],
+    now: u64,
+) -> Result<(), ServerError> {
+    let created_at = u64_to_i64(now, "timestamp")?;
+    let latest_revision = u64_to_i64(latest_revision, "revision")?;
+    sqlx::query(
+        "INSERT INTO vault_state_events
+         (vault_id, state, latest_revision, restore_epoch, published_at, created_at)
+         VALUES ($1, $2, $3, $4, NULL, $5)",
+    )
+    .bind(vault_id.as_slice())
+    .bind(vault_state_str(state))
+    .bind(latest_revision)
+    .bind(restore_epoch.as_slice())
+    .bind(created_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 pub(crate) fn encrypted_record_from_row(row: &PgRow) -> Result<EncryptedRecord, ServerError> {
     let record_id = array16(&col::<Vec<u8>>(row, "record_id")?)?;
     let record_kind = RecordKind::from_u8(col::<i16>(row, "record_kind")?.max(0) as u8)
@@ -2875,6 +3059,26 @@ pub(crate) fn encrypted_record_from_row(row: &PgRow) -> Result<EncryptedRecord, 
 
 pub(crate) fn u64_to_i64(value: u64, name: &str) -> Result<i64, ServerError> {
     i64::try_from(value).map_err(|_| ServerError::InvalidInput(format!("{name} out of range")))
+}
+
+pub(crate) fn u64_col(row: &PgRow, name: &str) -> Result<u64, ServerError> {
+    let value: i64 = col(row, name)?;
+    u64::try_from(value).map_err(|_| ServerError::Io(format!("invalid {name} in database")))
+}
+
+pub(crate) fn usize_col(row: &PgRow, name: &str) -> Result<usize, ServerError> {
+    let value: i64 = col(row, name)?;
+    usize::try_from(value).map_err(|_| ServerError::Io(format!("invalid {name} in database")))
+}
+
+pub(crate) fn optional_u64_col(row: &PgRow, name: &str) -> Result<Option<u64>, ServerError> {
+    let value: Option<i64> = col(row, name)?;
+    value
+        .map(|value| {
+            u64::try_from(value)
+                .map_err(|_| ServerError::Io(format!("invalid {name} in database")))
+        })
+        .transpose()
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -3018,6 +3222,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x504e_4200_0001;
 const SETUP_CREATION_ADVISORY_LOCK_KEY: i64 = 0x504e_4200_0002;
 const TERMINAL_OPERATION_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+const PUBLISHED_NOTIFICATION_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+const NOTIFICATION_CLEANUP_BATCH: i64 = 10_000;
 
 async fn cleanup_expired_state(pool: &PgPool) -> Result<(), ServerError> {
     let now = i64::try_from(
@@ -3066,6 +3272,42 @@ async fn cleanup_expired_state(pool: &PgPool) -> Result<(), ServerError> {
         .execute(pool)
         .await
         .map_err(db_err)?;
+    sqlx::query("DELETE FROM ws_tickets WHERE expires_at <= $1")
+        .bind(now)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    let published_cutoff = now.saturating_sub(PUBLISHED_NOTIFICATION_RETENTION_SECONDS);
+    sqlx::query(
+        "DELETE FROM outbox
+         WHERE (vault_id, revision) IN (
+             SELECT vault_id, revision
+             FROM outbox
+             WHERE published_at IS NOT NULL AND published_at <= $1
+             ORDER BY published_at ASC
+             LIMIT $2
+         )",
+    )
+    .bind(published_cutoff)
+    .bind(NOTIFICATION_CLEANUP_BATCH)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM vault_state_events
+         WHERE id IN (
+             SELECT id
+             FROM vault_state_events
+             WHERE published_at IS NOT NULL AND published_at <= $1
+             ORDER BY published_at ASC
+             LIMIT $2
+         )",
+    )
+    .bind(published_cutoff)
+    .bind(NOTIFICATION_CLEANUP_BATCH)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
     sqlx::query(
         "DELETE FROM maintenance_sessions ms
          WHERE ms.expires_at <= $1
