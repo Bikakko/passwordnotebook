@@ -116,7 +116,7 @@
 
 - 服务端：Rust、Tokio、Axum、SQLx、PostgreSQL。
 - 单密码认证：固定协议版本和密码套件的 OPAQUE 实现；OPRF 服务端秘密放在真正独立的秘密管理/KMS/HSM 中，不与数据库及其备份同处。
-- 客户端网络：后台 Tokio 任务 + `reqwest`/`rustls` + WebSocket 客户端。
+- 客户端网络：后台 Tokio 任务 + `reqwest`（Rustls/webpki-roots）+ `tokio-tungstenite` WebSocket 客户端；网络、TLS、WebSocket 与 Argon2id 均不得阻塞 Win32 UI 线程（见 §11.2、§12.2）。
 - API：带版本前缀的 HTTPS JSON API；二进制随机数、密文使用 Base64 编码。
 - 实时通知：WebSocket；如后续证明运维成本不合适，可替换为 SSE + 客户端写请求，协议语义不变。
 - 部署：单区域 Linux 主机或容器、Caddy/Nginx 终止 TLS、数据库仅监听私网或本机。
@@ -825,6 +825,106 @@ GET    /v1/vault/{vault_id}/ws
 - HTTP 访问日志事件为 `http_request`，至少包含 `request_id`、`method`、`path`（不含 query，超过 256 字符截断）、`status`、`latency_ms` 以及由 access token 解析出的 `account_id/vault_id/device_id`（若已认证）；响应头回传 `X-Request-Id`。429/404/405/413、百分号编码路径的 400、`/v1/auth/opaque/credentials/` 路径参数校验失败的 400、协议参数、refresh、OPAQUE 注册登录、setup 路由以及 WebSocket 升级路由（`/v1/vault/{vault_id}/ws`）不查询会话表，避免伪造 Bearer/握手票据触发额外数据库查询；`/ws` 的 101 访问日志不得包含账号/会话/vault/设备标识。`ws_ticket_issue` 日志按现有安全日志风格记录 `request_vault_id`、会话派生审计字段（`account_id`/`vault_id`/`device_id`）、`outcome` 与错误码（失败时按现有字段规则），绝不记录 ticket 原文、access/refresh token、密码、恢复码、OPAQUE 消息或密钥材料。
 - `/ws-ticket` 路由使用 auth 请求体限制（64 KiB）和限流 class `ws_ticket`，`/ws` 使用限流 class `ws`；两者按客户端 IP 每 60 秒最多 60 次限流窗口（IPv6 聚合 `/64`，受限接口共用 `RateLimiter` 桶上限与清理策略）。仅严格匹配 `/v1/vault/{32 位小写 hex vault_id}/ws-ticket` 或 `/v1/vault/{32 位小写 hex vault_id}/ws`（恰好一段 32 位小写 hex，无额外斜杠或段）的路径应用对应限流 class 与访问日志跳过会话查询；其它相似路径按普通路由处理（`404`/`400`），不进入 ws 限流桶也不跳过会话查询。HTTP 层继续对所有响应（含 WS 握手错误）设置 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`，JSON 错误带稳定 `code` 与可选 `retry_after_seconds`/`Retry-After` 头。
 
+### 12.2 客户端网络层与 WebSocket 约定
+
+- 依赖与 TLS：`pnb-client-core` 正式依赖使用 `reqwest 0.12`（`default-features = false`，仅启用 `rustls-tls-webpki-roots`）、`tokio-tungstenite 0.29`（`default-features = false`，启用 `connect`、`handshake`、`rustls-tls-webpki-roots`）、`futures-util 0.3`（`default-features = false`，启用 `std`、`sink`，仅用于驱动 WebSocket `Stream`/`Sink`）以及最小 features 的 `tokio 1`（`rt`、`sync`、`time`、`macros`）。`rustls` 与根证书由上述 crate 的特性统一提供（Rustls 0.23 + ring + `webpki-roots`），不直接声明 `rustls`/根证书依赖，不引入 `native-tls`/OpenSSL，也不启用 `json`、`gzip`、`cookies`、`multipart`、HTTP/2 等非必要特性（精确版本/features 见 §13.2）。客户端核心不依赖 Win32，可同时在 Linux 与 Windows 目标构建。
+- 端点强制 HTTPS：base URL 仅接受 `https://host[:port]`，拒绝 userinfo、query、fragment 以及非空且非 `/` 的 base path。默认不启用 HTTP；仅当显式配置 `allow_loopback_http`（默认 false，只用于本地测试/开发）时允许 `http://` 且主机必须精确为 `127.0.0.1`、`::1` 或 `localhost`，其它 `http://` 一律返回 `InsecureEndpoint`。WebSocket 端点由同一 base URL 派生为同主机的 `wss://`（回环测试下为 `ws://`），不额外接受 URL。
+- 请求与响应：JSON 请求体先序列化一次为字节并在重试间原样复用；路径 ID 使用协议 `encode_id_hex`，`slot_type` 路径固定映射为 `master`/`recovery`；通用传输路径必须以 `/` 开头且只含可见 ASCII，拒绝空白、控制字符、`#`、`?`、反斜杠、`://` 与 `..`，不得通过通用传输路径把令牌或秘密放入 query 字符串；每个请求设置至多一个 `Authorization: Bearer <token>`、至多一个 `X-Maintenance-Token`、可选 `Idempotency-Key`（按 §12.1 规范校验）、`Content-Type: application/json` 与 `Accept: application/json`。所有令牌/头值必须在本地校验为非空可见 ASCII（不含空格、制表符、控制字符或 `0x7f`），重复头按无效拒绝；令牌只放请求头，不放 URL/query。非 2xx 响应解析 `ErrorResponse` 与 `Retry-After`/`X-Request-Id`，错误 JSON 缺失或非法时使用稳定 fallback `http_error` 与 `HTTP status <code>` 文案，原始响应体永不进入错误 Display/Debug/日志。3xx 一律不跟随并映射为 `RedirectBlocked`；成功响应体必须流式累计并受上限约束（默认 16 MiB 页上限 + 1 MiB 余量，可配置），超过上限返回 `ResponseTooLarge`，不得信任 `Content-Length` 后无界分配。错误/重试相关响应头按 fail-closed 解析：`Retry-After` 与 `X-Request-Id` 必须恰好出现一次，重复出现（即使值相同）一律视为缺失而不是静默取首个值；`Retry-After` 的 HTTP-date 仅接受严格 IMF-fixdate（时 00–23、分 00–59、秒 00–59，拒绝闰秒 60 与非法日历日期），非法值不产生自动重试等待。连接、单次请求与 WebSocket 握手超时均必须为正且可配置。
+- 错误与稳定码：`ClientError` 区分 `Api(ApiError)`（HTTP 状态、稳定 `code`、安全 `message`、`retry_after_seconds`、`retry_after_header`、`conflict(s)`、`request_id`）、传输/超时分类、无效/不安全端点、响应过大、非法 JSON、重定向拒绝、协议错误与 WebSocket 错误。分类 helper 仅按稳定码/状态工作：`token_expired` 允许刷新一次；`session_revoked`、`credential_generation_changed` 与会话致命错误必须清空 DEK 并锁定，不依赖文案分支（§7.3）；`is_retryable()` 仅对网络/超时传输错误、HTTP 408、429 与 5xx 为真，解密失败、400/401/403/404/409、响应过大、非法响应、不安全端点与重定向均不自动重试。会话管理器新增本地安全变体 `SessionLocked`、`SessionState(&'static str)` 与 `CacheUnavailable(&'static str)`（只含固定静态文案，不含令牌、载荷或底层错误文本；均非会话致命、非可重试，语义见 §12.4）。
+- 重试边界：仅 `GET` 与调用方显式标记为安全幂等的原始请求（例如携带相同 `Idempotency-Key` 的 `PUT`/批次重放）自动重试；注册/登录/refresh/logout/reauth/rotation 的 start/finish、ws-ticket、设备删除与账号删除等有状态 POST/DELETE 一律不盲目自动重试，由调用方按协议查询幂等结果或重新开始流程（§9.4）。重试使用指数退避 + 随机抖动（默认最多 3 次尝试、base 250 ms、max 4 s；`SysRng` 失败时退回固定保守退避，不 panic），并遵守 `Retry-After` 头（整数秒或 IMF-fixdate）与 `ErrorResponse.retry_after_seconds` 的较大值；若请求的等待超过配置的单次 `max_retry_after` 或总等待预算 `max_total_delay`，客户端不睡眠、不再重试，直接返回带 `retry_after` 的 `ApiError` 供调用方调度。重试必须复用同一份已序列化请求字节与同一幂等键，不得重新生成 nonce、密文或 mutation ID。
+- 敏感值与日志：客户端不得记录或打印令牌、WS 票据、密码、恢复码、OPAQUE 消息、密文或请求/响应体；`ApiError`/`TransportError`/`WsError`/`RequestOptions` 的 Debug 与 Display 不包含密钥头或原始错误体。返回调用方的登录结果、刷新结果、setup 结果、reauth 结果与 WS 票据均使用不 Clone、字段私有、以 `Zeroizing<String>` 包装秘密的专用类型，并提供完全脱敏（redacted）Debug（令牌/票据/OPAQUE 消息不出现）；不含 bearer 的普通 DTO 可直接返回但不得打印。请求 JSON 与成功响应缓冲使用零化缓冲；但传输栈所有权边界如下：序列化后的 `Zeroizing<Vec<u8>>` 是本 crate 唯一保证零化的请求副本，交给 `reqwest` 的 owned body（每次尝试均按需构造以支持原字节重试）以及底层 HTTP/TLS 连接缓冲中的副本不受本 crate 的零化保证，令牌/请求体在传输栈内的库拥有副本无法全部由本 crate 控制。因此请求体只允许包含协议必需内容且不得写入或记录日志（请求/响应体与令牌均不打印）；密码与恢复码原文不得直接进入 HTTP 请求体，只能按协议作为 OPAQUE 注册/登录/重认证/轮换消息参与认证（OPAQUE 消息同样不得记录）；access/refresh/维护令牌只放请求头，不进入 URL 或请求体。
+- WebSocket 客户端：握手 URL 为 `/v1/vault/{32 位小写 hex vault_id}/ws` 且不带任何 query；一次性票据只放单一 `Authorization: Bearer <ticket>` 握手头。握手设置独立超时，拒绝 3xx、不做自动重连或用旧票重试；非 101 响应按与 HTTP 相同的错误模型映射为 `ApiError`（含 `Retry-After`；尤其 `429 rate_limited` 时票据已被服务端消费，调用方必须重新调用 `POST /v1/vault/{vault_id}/ws-ticket` 取新票后再连，见 §7.3、§10.4）。依赖边界与二次上限：`tokio-tungstenite 0.29`/`tungstenite 0.29` 在客户端握手中以内部 `AttackCheck` 限制读取（单次读取 4 KiB 缓冲；总读取超 64 KiB、读取次数超 512 或 64 次后平均每次不足 128 字节均报 `AttackAttempt` 并终止握手），本 crate 将 `AttackAttempt` 映射为安全的握手错误；非 101 响应由 tungstenite 在解析完响应头后以 `Error::Http` 返回已缓冲在头部之后的尾部字节（不继续排空完整响应体；无尾字节时 body 为空并按稳定 fallback 处理），所以响应体读取已受依赖 64 KiB 总握手读取上限约束，本 crate 在其返回的受限切片上再以 `max_response_bytes` 做二次长度检查后再映射状态、头与可用 body（错误正文永不进入日志或错误 Debug/Display）。入站 `max_frame_size` 与 `max_message_size` 均设为 64 KiB（`MAX_WS_MESSAGE_BYTES`），超限帧/消息由底层协议栈以容量错误拒绝并映射为非会话致命、可重连的 `WsError::InvalidMessage`，不得无界分配或 panic。连接后客户端不发送任何 Text/Binary 数据帧，仅由底层协议栈自动回复 Ping/Pong 与 Close；读取由 `next_notification` 主动轮询驱动，调用方必须持续轮询且单次等待超时短于服务端心跳/空闲窗口（服务端 `Ping` 间隔 30 秒、空闲超时 90 秒；例如单次等待不超过 30 秒），以便排队的自动 `Pong` 回复在下一次读取轮询时写出并刷新；不得让已连接套接字长期无人轮询。读取循环把严格解析失败的文本帧、Binary 帧、连接断开与超时映射为可重连的 `WsError`（非会话致命）。Close 帧映射与 §7.4 一致：代码 `1008` 且 reason 为 `session_revoked` → `ClientError::SessionRevoked`；`credential_generation_changed` → `ClientError::CredentialGenerationChanged`（两者 `is_session_fatal()`，必须清空 DEK 并锁定）；`unexpected_data_frame` 与其他 Close/EOF/协议错误 → 非致命的可重连分类，不当作静默重连或会话失效处理；收到 Close 后、返回上述映射错误前，先对底层排队的自动 Close 回复执行一次有界（约 1 秒）尽力刷新并忽略刷新错误，不发送任何 Text/Binary 数据帧，刷新失败不得改写映射错误；Close reason 字符串不得进入 Display/Debug/日志。
+
+### 12.3 客户端密钥解锁、凭据流程与本地安全缓存
+
+**VaultKeys 校验与解锁规则**
+
+- 解锁只允许 `state=active` 的 vault；服务端摘要与密钥槽清单的 `vault_id` 必须一致，`key_version` 必须非零且两处相等，`password_generation`、`recovery_generation` 必须非零。
+- 密钥槽清单必须恰好包含一条 `master` 和一条 `recovery` 槽；每条槽先通过协议元数据校验，且 `vault_id`、`key_version` 与摘要一致，`master` 槽的 `credential_generation` 等于摘要 `password_generation`，`recovery` 槽的 `credential_generation` 等于摘要 `recovery_generation`。槽数量、类型、世代或套件/KSF/HKDF 参数任一不符即返回无效密钥槽，不打开 DEK。
+- 选定槽必须使用带期望值的校验解开：期望绑定至少包含 `vault_id`、`slot_type`、`credential_generation`、`key_version`、`slot_generation`；调用方已有本地期望（例如缓存恢复或上次解锁记录）时五元组必须全部精确匹配，否则拒绝同槽旧世代回滚。不得使用不带世代检查的裸解包。
+- DEK 仅在零化固定长度缓冲中持有；密钥类型不可 `Clone`，`Debug` 不包含 DEK 或任何导出密钥，错误信息不包含密钥材料。只允许通过显式复制接口取得同样零化的 DEK 副本供加解密使用。
+- 本地缓存的 DEK 复解锁路径不需要 OPAQUE export key，但必须先用与正常解锁完全相同的摘要/双槽校验，再将缓存绑定（五元组，含 `slot_generation`）与当前槽精确比较；绑定不一致、摘要或槽缺失时返回安全错误并且不返回 DEK。
+
+**初始 setup**
+
+- `master` 与 `recovery` 两套 OPAQUE 注册必须在同一 setup operation 和同一一次性 setup token 下暂存完成；客户端只在零化且不可 `Clone`、`Debug` 脱敏的暂存对象中保留 token 与两套 export key。
+- 取得 setup 标识与一次性 setup token 后，后续 `register/start|finish` 任一步骤失败（服务端拒绝、响应标识变化、令牌异常重发或响应校验失败）时，客户端在返回原始错误前尽力调用 `/v1/setup/{operation_id}/abort` 清理已暂存的 setup 操作；abort 自身的失败必须忽略且不得覆盖原始错误，秘密仍按零化/脱敏规则释放。
+- `setup/finish` 由调用方提供 `vault_id` 与 DEK，客户端固定构造一条 master 和一条 recovery 的 Generation 1 密钥槽（`credential_generation=1`、`key_version=1`、`slot_generation=1`）并用各自 export key 包裹同一个 DEK。`empty` 模式必须携带初始加密 Manifest；`migration` 模式禁止携带 Manifest，服务端将 vault 置为 provisioning。finish 属于有状态请求，传输层不得自动重试。
+- finish 返回后必须校验摘要：`vault_id` 与请求一致，`key_version`、`password_generation`、`recovery_generation` 均为 1，`current_revision` 在 `empty` 模式必须为 1、在 `migration` 模式必须为 0；`empty` 为 active，`migration` 为 provisioning/migrating；只有 `migration` 允许返回迁移维护会话。
+- setup 结果与 Debug 输出不得回显恢复码；`empty` 模式仅在 finish 响应确认 active 后展示新恢复码，`migration` 模式仅在迁移激活成功确认后展示。若 finish 响应丢失，客户端必须凭同一 setup token 查询 setup 状态并复用服务端幂等结果，不能自行假定成功。完成后的 setup 不能 abort；未完成时 abort 幂等，已 abort 后不能 finish。
+
+**登录、重认证与轮换**
+
+- 登录使用一次 OPAQUE 流程（master 或 recovery）；`login/finish` 成功后，客户端必须用得到的会话拉取当前 vault 摘要和完整密钥槽清单，并按上述规则完成 VaultKeys 校验与解锁，才能向调用方返回会话和 DEK。任何后续步骤失败都必须尽力 logout、零化并丢弃已取得的会话/export key/DEK，返回错误时不得携带部分会话或密钥。
+- 重认证在现有 access token 上重新发起 OPAQUE 认证，并声明维护用途；只有 finish 成功才返回短有效期、绑定账号/vault/会话/用途/凭据世代的维护令牌。重认证不改变 DEK，也不自动延长普通会话失效判定。
+- 已解锁的 VaultKeys 必须保留完整密钥槽清单校验得到的两个槽的 `slot_generation` 以及摘要中的两个凭据世代（`password_generation`/`recovery_generation`），并在 `validate_cached`/`from_cached_dek` 恢复路径同样携带；除选中槽的绑定外，必须能给出任一槽的五元组期望（`vault_id`、该 `slot_type`、摘要中对应的 `credential_generation`、`key_version` 与该校验后槽的 `slot_generation`）。
+- 轮换可以以 `master` 或 `recovery` 任一槽为目标，不要求目标 `slot_type` 与解锁时使用的槽相同；开始轮换时必须使用目标槽的五元组期望，并要求目标 `credential_generation`、`slot_generation`、`key_version` 均非零（同时摘要两个世代非零）；客户端随后为新凭据执行暂存 OPAQUE 注册并调用 `rotate/start` 取得 `rotation_id`，服务端记录当前世代快照。
+- 准备 finish 时必须确认传入的 VaultKeys 仍属于开始轮换时的同一个已解锁 vault 快照（`vault_id`、`key_version`、`password_generation`、`recovery_generation` 以及目标槽的五元组期望全部一致）；新槽固定为原 `credential_generation + 1`、`slot_generation + 1`、`key_version` 不变、槽类型和 `vault_id` 不变，并用新凭据的 export key 包裹同一个 DEK。客户端只保留一个可直接重放的不可变 finish 请求；新明文凭据、export key 和 DEK 不得保留在准备结果中，`Debug` 必须脱敏。
+- 提交 finish 不得由传输层自动重试。响应必须校验 `rotation_id`、`slot_type`、`vault_id`、`state=active`、`key_version` 不变、目标槽完整内容与提交槽一致、目标 `credential_generation` 与 `slot_generation` 均恰好 +1、vault 中对应目标 generation 也恰好 +1；非目标 generation 不得低于开始时的快照（允许并发轮换另一凭据导致其前进）。
+- master 轮换会撤销该账号全部会话与维护会话并递增账号级会话阈值：旧 access token 与旧维护令牌立即失效，响应丢失时必须用新主密码重新登录后再按 `rotation_id` 查询状态，不能用旧 token 查询。recovery 轮换只撤销 recovery 槽会话及其维护会话，master 会话保持有效，可直接查询状态或重放同一 finish 请求。
+- 同一 `rotation_id` 的相同 finish 请求可幂等重放并返回首次结果；状态查询仅在操作 active 后返回同一结果，staged/aborted 返回状态冲突，请求内容不同也返回冲突。同一 `(vault_id, slot_type)` 的新 `rotate/start` 会使先前 staged 操作失效。客户端只能在 submit 或幂等状态查询确认激活后展示新恢复码；激活确认前只能在本机受保护暂存中保留，不得提前展示或写入日志。
+
+**SecretStore 与版本化会话缓存**
+
+- `SecretStore` 是同步、对象安全的本地受保护存储边界：`load`/`store`/`clear` 必须是线程安全的；生产实现必须以系统受保护存储（如 DPAPI CurrentUser）认证加密、原子替换并在 clear 时删除；错误只能是固定的安全分类或固定文本，不能包含载荷字节、令牌或底层错误文本。
+- 缓存载荷必须带 magic 与版本号（当前版本 1），编码后总长度硬上限 4 KiB；只允许包含：服务端 origin、账号 ID、vault ID、设备 ID、会话 ID、槽类型、`credential_generation`、`slot_generation`、`key_version`、`password_generation`、`recovery_generation`、refresh token、refresh 过期时间和 DEK。严禁包含 access token、主密码、恢复码、条目明文/密文或其它保险库数据。
+- 绑定规则：origin 只能是 `https` 或回环 `http`，不得含 userinfo、路径、query、fragment、控制字符或 0 端口；缓存 origin 必须与当前配置端点的规范化 `RemoteEndpoint::origin()` 输出逐字节精确一致（小写主机、省略默认端口，例如 `https://example.com:8443`），不得把大小写或默认端口不同的手工等价写法视为匹配，任何不等价即按 `InvalidCache` 清除缓存并锁定（fail-closed），不做宽松归一化；账号/vault/会话 ID 与设备 ID 必需，设备 ID 有字符集和长度上限；所有世代与 `key_version` 必须非零且在平台整数范围内；master 槽的 `credential_generation` 必须等于 `password_generation`，recovery 槽必须等于 `recovery_generation`；refresh token 必须非空、长度有界且为可见 ASCII；DEK 必须恰好 32 字节。
+- 编码/加载缓冲必须零化；缓存类型不可 `Clone`，`Debug` 必须隐藏 refresh token 与 DEK。解码必须严格拒绝：magic/版本不符、长度超限、任意截断、尾部多余字节、长度字段为零或超过字段上限、ID/字段长度不符、非 UTF-8、字段字符非法、世代或 `key_version` 为零、master/recovery 世代不匹配；失败只返回安全错误，绝不返回部分解出的秘密。
+- 缓存只能用于本地免密/快速解锁的受保护 DEK 与 refresh token 暂存，不代替服务端会话校验：恢复缓存 DEK 时必须先用当前摘要和完整密钥槽清单重新执行 VaultKeys 校验，并要求缓存五元组绑定与当前槽精确一致；任何世代、`key_version`、槽类型或 vault 不一致都必须丢弃缓存并回到 OPAQUE 登录。缓存不保存 access token，普通 token 过期仍按 §7.3 刷新，明确撤销或凭据世代变化时清除缓存并锁定。
+
+### 12.4 SessionManager 会话生命周期与并发规则
+
+**状态、代次与访问器**
+
+- `SessionManager` 是可克隆的 `Arc` 句柄（`Send + Sync`），配置包含 `RemoteClient`、可选 `Arc<dyn SecretStore>` 与 `keep_cache_on_lock`（本地快速解锁/Hello 策略）；仅提供脱敏 `Debug`，不得输出令牌或密钥。初始状态为 `Locked`（内存无会话，可有受保护缓存）；`SignedOut` 由登出或账号删除等显式清理产生；`Unlocked` 表示令牌与已校验的 `VaultKeys`/DEK 同时在内存。
+- `SessionInfo` 只携带非秘密元数据：`account_id`、`session_id`、`device_id`、`vault_id`、`slot_type`、`credential_generation`、`slot_generation`、`key_version`、`password_generation`、`recovery_generation`、`restore_epoch`、`current_revision`。`access_token()` 返回带脱敏 Debug 的 `SecretString` 副本；`copy_dek()` 返回零化 DEK 副本；锁定时两者与 `info()` 均为 `None`。`access_token_with_generation()` 在同一状态锁内返回 `(SecretString, u64)`，即访问令牌副本与它所属的当前 `generation`，锁定时返回 `None`；后台 HTTP/WebSocket 任务必须在开始请求或打开连接时捕获当时的 `generation`（需要访问令牌时用该方法成对取得令牌与代次），不得在处理错误时重新读取代次。
+- 内存状态由短临界区 `Mutex` 保护，并维护单调递增 `generation: u64`：登录/缓存解锁安装、锁定、致命清理、凭据轮换与密钥元数据变更均递增；普通 access/refresh 令牌刷新保持代次不变，以免令仍有效的后台任务失效。任何跨网络等待都不得持有状态锁。
+- 在途标记分别统计认证变更（密码登录/缓存在线解锁）与令牌刷新，并用取消安全的守卫在完成/出错时递减。锁定据此判断是否存在可能已经轮换服务端令牌的操作。
+
+**异步闸门与锁定非阻塞**
+
+- 密码登录与缓存在线解锁共用独立 `auth_gate` 串行化；令牌刷新使用独立 `refresh_gate`。锁定、致命清理、登出与状态访问不获取任何网络闸门，必须立即完成，不得等待在途网络请求。
+- 登录/缓存解锁在入口捕获 `start_generation`，取得闸门后、发起网络前与安装前都重新核对代次；代次变化即丢弃结果（密码登录对已取得的新会话尽力 `logout`，缓存解锁对刷新得到的新令牌尽力登出、零化，并仅在当前没有任何已安装会话时清除旧缓存），不得覆盖新会话、清除较新会话的缓存或写入缓存。等待闸门期间发生锁定/登出/致命清理时同样按过期结果拒绝。
+- `login_with_password` 在状态为 `Unlocked` 时必须拒绝并返回安全 `SessionState`，不得替换或登出当前会话；该拒绝既有 OPAQUE/网络工作前的快速预检，也有取得 `auth_gate` 后的状态与代次复检，因此并发第二次密码登录不会发起 OPAQUE/网络请求，当前会话、令牌、DEK 与缓存保持不变，也不会创建新的服务端会话或设备。`unlock_with_cached_secret` 在状态为 `Unlocked` 时同样必须在入口快速拒绝并返回安全 `SessionState`，该检查位于解析 `SecretStore`、加载缓存、递增认证在途计数与取得 `auth_gate` 之前，且取得闸门后仍复检状态与代次；因此已解锁时的拒绝不读取或修改存储、不增加在途认证计数，也不会迫使并发的 `lock(Manual/Idle/ScreenLock)` 清除保留缓存。
+- `SecretStore` 的 `load`/`store`/`clear` 同步调用一律在状态锁内执行，锁内不进行网络 `await`；纯内存的解码/编码可计算但结果必须在状态锁内复核代次后才安装或写回。锁定/致命清理与缓存更新因此由同一状态锁线性化：要么清理先发生且旧操作随后因代次不符丢弃，要么操作先安装且锁定随后按在途标记强制清除缓存。由于同步存储调用发生在会话状态互斥锁内，未来 Win32/DPAPI 集成不得在 Win32 UI 线程直接调用任何会触碰会话状态或缓存的操作（登录、缓存在线解锁、刷新、锁定、登出、设备/账号删除、致命清理与轮换应用等）；这些操作必须从后台工作线程发起，避免同步存储调用阻塞 UI 线程或与 UI 线程互锁。
+
+**单飞刷新语义与调用方规则**
+
+- `refresh_after_token_expired(failed_access_token)`：状态非 `Unlocked` 返回 `SessionLocked`；当前 access token 已不同于参数时直接返回当前令牌的新 `SecretString` 副本（零网络）。否则在 `refresh_gate` 内二次核对状态与令牌；仅当当前令牌仍等于失败令牌时，使用当前 refresh token 恰好调用一次 `POST /v1/auth/refresh`（传输层 Never 重试）。后到调用者取得闸门后若令牌已更新直接返回当前令牌，因此多个相同失败令牌的并发调用只产生一次刷新请求。
+- 刷新成功且代次/状态/当前 access token 均未变化：原地替换 access/refresh token 与过期时间（旧 `SecretString` 显式零化后释放），用新 refresh token/过期时间与当前密钥元数据重写缓存；返回新 access token 的脱敏 `SecretString` 副本。缓存写入失败时尽力清除旧存储（避免留下已被消费的 refresh token），但保持会话 `Unlocked`。
+- 刷新成功但代次/状态已变化或当前令牌已被替换：丢弃并零化新令牌，仅清除属于旧令牌的存储缓存（不得清除较新登录写入的缓存，也不得覆盖新会话），对刷新得到的新 access token 尽力 `logout`，返回 `SessionState` 安全错误；若旧会话本身仍驻留（例如并发元数据变更），则按刷新失败清空并锁定。
+- 任意刷新失败：在当前代次未变化时无条件清除 DEK/密钥/令牌与缓存、状态置 `Locked` 并递增代次；等待同一闸门的调用者取得闸门后看到非 `Unlocked` 即返回 `SessionLocked`（或安全状态错误），不得触发第二次刷新请求。调用方规则：使用返回的新令牌把原请求重试恰好一次；若再次收到 `token_expired`，调用方必须调用 `lock` 清理，管理器绝不自动循环刷新。
+
+**致命错误、锁定、登出与设备/账号删除**
+
+- `handle_session_error(observed_generation, error)`：仅当 `error.is_session_fatal()` 为真（HTTP 稳定码 `session_revoked`/`credential_generation_changed`，或 WebSocket `1008` 关闭映射的 `ClientError::SessionRevoked`/`CredentialGenerationChanged`）且当前 `state.generation == observed_generation` 时，清除内存令牌、`VaultKeys`/DEK 与缓存，状态置 `Locked`，递增代次并返回 `true`；代次不一致表示错误来自更早的请求或连接（期间已发生锁定、登出、致命清理、新登录或元数据更新），必须返回 `false` 且不修改状态或缓存。其它错误（`unexpected_data_frame`、普通断开、超时、`token_expired` 等非会话致命）始终返回 `false` 且不改变状态。调用方必须在开始 HTTP 请求或打开 WebSocket 时捕获当时的代次（例如经 `access_token_with_generation()` 成对取得），并在收到会话致命错误时把该代次传给本方法；所有后台 HTTP/WS 任务不得使用处理时刻重新读取的代次，旧代次的致命错误必须被忽略。
+- `lock(reason)`：立即清空内存令牌与 DEK/密钥、递增代次、状态置 `Locked`（`Logout`/`AccountDeleted` 原因或独立登出/删除方法置 `SignedOut`）。缓存保留规则：仅手动/空闲/锁屏原因且 `keep_cache_on_lock` 为真、并且认证与刷新在途计数均为 0 时可保留；其余原因（登出、移除设备、删除账号、会话撤销、凭据世代变化、刷新失败、无效缓存）一律清除；手动/空闲/锁屏期间若有任何在途认证或刷新操作，也强制清除缓存，避免留下可能已被轮换的旧 refresh token。在途操作返回时若发现代次变化，同样必须自行清除旧缓存且不得写回。
+- `logout()`：捕获当前 access token 后先清空内存与缓存、状态置 `SignedOut`、递增代次，再尽力调用一次（Never 重试）`/v1/auth/logout` 并返回其结果；即便原本已锁定/登出也清除缓存并返回 `Ok`，迟到的登出结果不得清除并发产生的新会话。`delete_device(session_id)` 要求 `Unlocked`，并在同一状态锁内原子捕获 `(access_token, observed_generation, is_self)`；删除当前会话时在调用前即无条件清空内存+缓存、置 `SignedOut`（即使 API 失败）；删除其它会话成功时保持当前会话不变，API 返回错误且 `error.is_session_fatal()` 时以捕获的 `observed_generation` 调用 `handle_session_error`（代次已被较新会话改变时不得清除它）并原样返回该错误。`delete_account(maintenance_token)` 在发起网络请求前捕获当前代次；成功时仅当当前 `state.generation` 仍等于该捕获代次才清空内存+缓存、置 `SignedOut` 并记录 `AccountDeleted`，若期间已发生锁定/重新登录等代次变化则保持较新会话与缓存不变并返回 `Ok`；返回会话致命错误时以该捕获代次调用 `handle_session_error`，期间若已安装更新的会话则不得清除它；非致命错误（例如活动账号被拒绝删除）保持解锁状态不变。
+
+**缓存在线解锁序列与 fail-closed 清理**
+
+1. 入口在解析 `SecretStore` 或递增在途认证计数前先检查状态，已 `Unlocked` 立即返回 `SessionState` 且不触碰存储/缓存；否则需配置 `SecretStore`，在 `auth_gate` 内的状态锁中加载载荷（仍复检状态与代次）。加载失败或没有缓存返回 `CacheUnavailable`，不改变状态、不解锁。
+2. 严格解码 `SecretCache` 并逐字节校验 `origin == client.endpoint().origin()`（必须是规范化 origin，不做等价归一化；见 §12.3）；任何格式、绑定或来源不匹配按 `InvalidCache` 清除存储、置 `Locked` 并递增代次。
+3. 使用缓存 refresh token 调用一次 `POST /v1/auth/refresh`（Never 重试）；失败按 fail-closed 清除缓存与内存、置 `Locked` 并递增代次。
+4. 使用刷新后的 access token 拉取当前 vault 摘要与完整密钥槽清单，并调用 `SecretCache::restore_vault_keys` 执行与 §12.3 一致的摘要/双槽/五元组绑定校验；刷新后的任一获取或恢复失败都 fail-closed 清空缓存与内存、置 `Locked` 并递增代次，返回安全错误，同时对已轮换的新会话尽力 `logout`。锁定原因按错误分类：`is_session_revoked()` 为 `SessionRevoked`，`is_credential_generation_changed()` 为 `CredentialGenerationChanged`，`InvalidCache`/`Protocol`/`InvalidResponse` 为 `InvalidCache`，其余获取/传输/API 失败为 `RefreshFailure`。
+5. 用缓存中的 account/session/device 身份与刷新得到的令牌构造不可克隆、字段私有、零化且 Debug 脱敏的 `LoginSession`；安装为 `Unlocked` 并递增代次；使用新 refresh token 与过期时间、最新密钥元数据重写缓存（写入失败清除旧存储但保持解锁）。
+6. 安装或写缓存前复核 `start_generation`；并发 lock/logout/fatal 之后到达的旧结果一律丢弃并零化，不得安装令牌/密钥、写缓存或复活旧缓存。刷新成功后若发现代次已变化：仅当当前没有任何已安装会话（`state.session.is_none()`）时才清除缓存（避免留下已被消费的旧 refresh token），存在较新会话时不得清除其缓存；始终尽力登出刚刷新得到的令牌、零化并返回安全状态错误。
+
+**缓存策略汇总**
+
+- `keep_cache_on_lock=false`：任何锁定都清除缓存。`keep_cache_on_lock=true`：仅手动/空闲/锁屏且无在途认证变更/刷新时保留缓存。
+- 登录成功以 `client.endpoint().origin()` 绑定并写入缓存；缓存构造/编码/存储失败时尽力清除旧缓存，但不得使成功登录或解锁失败，也不得留下解锁状态与缓存不一致的内存。
+- 刷新失败、缓存解码/来源/元数据/密钥槽校验失败、致命会话错误与凭据轮换撤销一律 fail-closed 清除存储；缓存格式与字段绑定规则、不保存 access token 的约束沿用 §12.3。
+
+**凭据轮换应用规则**
+
+- `apply_rotation(completed)` 要求当前 `Unlocked`，并在状态锁内校验 `RotationCompleted` 与当前已解锁状态：vault 仍为 active、`vault_id` 与 `key_version` 一致、目标槽类型匹配、目标 `credential_generation` 与 `slot_generation` 均恰好为当前对应目标槽 +1、摘要中目标世代同步 +1 且非目标世代不回退（保留 master 会话的 recovery 轮换要求 `password_generation` 不变）。校验失败返回安全状态错误且不改变会话。
+- 目标为 master，或当前解锁槽类型等于轮换目标（例如 recovery 会话遇到 recovery 轮换）：该轮换已撤销当前会话，清空内存与缓存、置 `Locked`、递增代次并返回 `Ok`（原因 `CredentialGenerationChanged`）。
+- 目标为 recovery 且当前为 master 会话（会话保留）：更新内存 `VaultKeys` 元数据中的新 `recovery_generation` 与 recovery `slot_generation`（保留原 DEK，`VaultKeys` 仍不可 `Clone`），递增代次使旧任务失效；使用同一会话、同一 DEK 与新绑定重写缓存，写入失败时清除旧缓存但保持解锁；access token 保持不变。
+
+**安全错误变体**
+
+- `ClientError` 新增 `SessionLocked`（当前没有已解锁会话）、`SessionState(&'static str)`（无效会话操作或并发代次变化）、`CacheUnavailable(&'static str)`（缓存缺失、受保护存储不可用或加载/写入失败）。三者只携带固定静态文案，不包含令牌、载荷字节或底层错误文本；`is_session_fatal()` 与 `is_retryable()` 对它们均为 `false`，不改变既有错误分类与重试语义。
 
 ---
 
@@ -898,11 +998,12 @@ PasswordNotebook-rs/
 - 密钥槽固定参数：HKDF-SHA256 的 KEK info 使用 `PNBS/1` + `key-slot-kek` + 完整元数据；密钥槽 AAD 使用 `PNBS/1` + `key-slot` + 元数据 + salt + nonce。元数据包含 `schema_version`、`suite_id`、`oprf_key_id`、`vault_id`、`slot_type`、`credential_generation`、`key_version`、`slot_generation`、`ksf_params`、`hkdf_params`；`credential_generation`、`key_version`、`slot_generation` 均不得为 0；默认 KSF/HKDF 参数固定，客户端必须拒绝未知或篡改的参数。
 - OPAQUE 依赖固定为 `opaque-ke = "=5.0.0-pre.0"`（features：`ristretto255`、`std`；自定义 `PnbKsf` 直接使用 `argon2 0.6.0`，不启用 opaque-ke 的 `argon2` feature），以匹配 workspace 的 RustCrypto 代际（`argon2 0.6` / `digest 0.11` / `hkdf 0.13` / `sha2 0.11` / `rand 0.10` / `zeroize 1.9`）。该版本为 pre-release，生产启用前必须重新评估维护/安全审计状态、官方标准测试向量、体积与替换方案，不得直接视为生产选型批准。
 - `hkdf = "0.13"` 用于从客户端 export key 派生 KEK；`aes-gcm 0.11.1`、`argon2 0.6.0`、`getrandom 0.4.3` 继续复用现有代际。
+- 客户端网络依赖基线：`reqwest = "0.12"`（锁定 `0.12.28`；`default-features = false`，features 仅 `rustls-tls-webpki-roots`，不启用 `json`、`gzip`、`cookies`、`multipart`、`http2`、`native-tls`/OpenSSL）、`tokio-tungstenite = "0.29"`（锁定 `0.29.0`，与 `axum 0.8` 的 WebSocket 依赖同版；`default-features = false`，features `connect`、`handshake`、`rustls-tls-webpki-roots`）、`futures-util = "0.3"`（`default-features = false`，features `std`、`sink`）、`tokio = "1"`（`default-features = false`，正式依赖最小 features `rt`、`sync`、`time`、`macros`；测试 dev-dependency 另含 `rt-multi-thread`、`net`、`io-util`）、`serde 1.0.229`（`derive`）、`serde_json 1.0.157`、`rand 0.10`、`zeroize 1.9.0` 与 `pnb-protocol`。`client-core` 不直接声明 `rustls` 或根证书依赖：TLS 实现与 `webpki-roots` 根由 `reqwest`/`tokio-tungstenite` 的特性统一提供（Rustls 0.23 + ring），确保 Linux 与 `x86_64-pc-windows-gnu` 均可构建；正式依赖不得加入 multipart/cookies/gzip/native-tls 等非必要特性。客户端测试使用 `axum`（`ws` feature）、`pnb-server`、`tokio`、`tower` 与 `sqlx`。
 - CI 必须覆盖：
   - 触发分支至少包含 `main`、`client-server`；
   - `cargo test --locked --workspace` 与 `cargo clippy --locked --workspace --all-targets -- -D warnings`；
   - 根包 Windows 目标检查与 release 构建：`cargo clippy --locked -p password-notebook --all-targets --target x86_64-pc-windows-gnu -- -D warnings`、`cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook`；
-  - 新 crate 的 Windows 目标检查：`cargo check --locked -p pnb-protocol -p pnb-server -p pnb-client-core --target x86_64-pc-windows-gnu`；
+  - 新 crate 的 Windows 目标检查：`cargo check --locked -p pnb-protocol -p pnb-server -p pnb-client-core --target x86_64-pc-windows-gnu`（包含 `pnb-client-core` 的网络/TLS/WS 依赖；`cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-gnu` 同样必须零警告）；
   - 服务端自定义 profile 构建：`cargo build --locked --profile server -p pnb-server`；PostgreSQL 集成测试使用独立 CI job，启动 `postgres` 服务并通过 `PNB_TEST_DATABASE_URL` 指向测试库，执行 `cargo test --locked -p pnb-client-core --test postgres`。
 
 
@@ -996,6 +1097,7 @@ PasswordNotebook-rs/
 ### 16.2 服务端集成测试
 
 - PostgreSQL 集成测试由 `PNB_TEST_DATABASE_URL` 启用，未设置时跳过；每个用例创建并清理独立临时数据库（异常 panic 时也需守卫清理），角色需具备 `CREATEDB`，结束时使用 `DROP DATABASE ... WITH (FORCE)`。真实数据库用例必须覆盖迁移版本记录与校验和幂等、`record_revisions` append-only 与一致性触发器、受控级联删除守卫、setup/登录/刷新单次宽限重试与固定截止时间/宽限外重用族撤销/重认证会话绑定、幂等回放与请求哈希冲突、并发 CAS 单赢、快照隔离与分页期间并发修改、`min_retained_revision`/历史缺口、跨账号拒绝、重复 vault_id、provisioning 账号删除、墓碑防复活、迁移暂存记录 ID 查重与 Manifest 标记、abort owner/lease 过期 takeover/`chunk_hash_mismatch`/并发激活拆分及服务重启后的数据持久化。
+- 客户端 `client-core` 高层会话管理（`SessionManager`/`SecretCache`）的缓存解锁、在线刷新、单飞刷新与凭据轮换必须在内存后端用例之外同时具备真实 PostgreSQL 集成覆盖：通过真实回环 HTTP 服务完成初始化与登录并写入版本化缓存；手动锁定保留缓存后，`unlock_with_cached_secret()` 经真实刷新恢复同一 DEK 且更新缓存中的 refresh token（再次锁定后仍可缓存解锁）；由 master 会话经主密码重认证及高层 `begin_rotation`/`prepare_finish`/`submit` 发起 recovery 跨槽轮换，`apply_rotation` 保持 master 会话 Unlocked、access token 与 DEK 不变并更新 recovery 世代、槽世代与缓存绑定，轮换后缓存解锁仍恢复同一 DEK；由解锁中的 master 会话经主密码重认证发起 master 槽凭据轮换并调用 `apply_rotation` 后，当前 master 会话、内存密钥与缓存被清除并置 `Locked`（`CredentialGenerationChanged`），旧 access token 被真实服务端拒绝（`session_revoked`）、旧缓存（含重新放回的旧缓存副本）不能再用于解锁，旧主密码失效而新主密码/新主槽可重新登录并恢复同一 DEK；解锁会话上多个并发任务携带同一过期 access token 同时调用 `refresh_after_token_expired()` 时，真实 `/v1/auth/refresh` 只发出一次，全部调用取得同一新 access token 而代次不变且缓存 refresh token 同步更新，之后可直接再次过期刷新并在零宽限下用缓存解锁验证新 refresh token 有效（证明真实 PostgreSQL 旋转/宽限语义与内存后端一致）；会话撤销或登出后刷新/缓存解锁失败并清空缓存与内存 DEK。
 - 跨账号访问凭据、密钥槽、当前/历史记录、维护操作、设备会话和 WebSocket 均被拒绝；`GET /v1/devices` 返回当前有效会话（`current` 标记当前会话、最多 1,000 条），`DELETE /v1/devices/{session_id}` 幂等撤销同账号会话并使 access/refresh 立即失效，跨账号/不存在返回 `session_not_found`。
 - WebSocket 真实 PostgreSQL 与内存后端集成测试必须覆盖：`POST /ws-ticket` 请求/响应严格 DTO（未知字段、非法 JSON、query 拒绝（含裸 `?` 且不消费票据）、缺失/无效 access token、跨 vault/账号）；票据一次性消费、重放拒绝、过期、全局/每账号容量与限流（真实 PostgreSQL 并发签发严格上限：70 并发下仅 64 张成功、其余 `429 rate_limited` 且库内恰 64 行）、连接后握手 `Authorization` 校验与 query 拒绝（含裸 `?` 且不消费票据）、缺票据/重复头/未知票据/跨 vault 拒绝、票据过期；消费时重新校验会话撤销/过期、`session_epoch` 失配（`session_revoked`）、凭据世代与 key slot 世代/key version 失配（`credential_generation_changed`）；所有成功写入提交后经 outbox publisher 收到 `vault_changed`，迁移 `start`/`activate`/`abort` 收到 `vault_state_changed`，幂等重放/冲突/失败/未提交事务不产生通知；`vault_state_events` 广播使用事件行自身记录的 `restore_epoch`（`outbox` 使用 vault 当前 `restore_epoch`）；慢消费者 lag 与连接上限（全局/账号/vault）触发关闭或 `429 rate_limited`（`Retry-After`）；入站超过 4 KiB 的帧/消息触发连接关闭并释放订阅计数，合法小 `Text`/`Binary` 数据帧直接以 `1008 unexpected_data_frame` 断开并释放订阅计数，`Ping` 自动应答但不刷新空闲、仅 `Pong` 刷新 `last_seen`；断线期间缺失通知通过 HTTPS delta/快照与轮询补偿，重连使用新票据；SQL 触发器拒绝 account/vault/session 不一致的 `ws_tickets` 行，`delete_account` 级联清理相关行；日志不泄漏票据/令牌/密码/恢复码，握手访问日志不查询会话表或记录账号字段；WebSocket 路径严格匹配 `/v1/vault/{32 位小写 hex}/ws` 与 `/ws-ticket`，相似路径不进入 ws 限流桶也不跳过会话查询。
 - 会话撤销主动断开与票据清理回归：logout、delete_device、refresh token 族重放、master 轮换（关闭账号下全部 master/recovery 会话）、recovery 轮换（仅关闭 recovery 会话并保留 master 会话及其连接）、delete_account 提交成功后，已建立连接收到 `1008` Close 帧且 reason 为稳定机器码 `session_revoked`/`credential_generation_changed`，hub 计数归零或仅保留未受影响会话并清理空通道，被撤销会话的未用 `ws_tickets` 被删除/升级拒绝；其它设备连接保持并可继续收到通知，新登录会话可正常建立 WS；失败校验、冲突、回滚、跨账号或不存在目标不关闭任何连接；票据已消费但尚未订阅时的撤销竞态由有界 session tombstone 拒绝（旧票据重放/旧 session 订阅失败），tombstone 过期与容量上限有界清理；连接容量 `429` 时拒绝升级不遗留连接/订阅计数、票据已消费、重新申请新票据后可连接；PostgreSQL 校验对应 `ws_tickets` 行已删除且 consume/撤销并发锁序无死锁。

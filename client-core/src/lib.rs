@@ -1,5 +1,41 @@
-//! Minimal 0.0.0 client-side OPAQUE flow for validating single-password
-//! registration and login. No UI, network transport or persistence here.
+//! Portable client core for PasswordNotebook remote mode.
+//!
+//! The crate keeps the existing OPAQUE registration/login helpers and adds a
+//! reusable background HTTP/TLS/WebSocket network layer, typed API methods and
+//! redacted error/secret wrappers. It has no Win32 dependency and can be built
+//! and tested on Linux and Windows targets.
+
+pub mod api;
+pub mod error;
+pub mod flows;
+pub mod secret_store;
+pub mod session;
+pub mod transport;
+pub mod vault_keys;
+pub mod ws;
+
+pub use api::{
+    LoginSession, LoginTokens, ReauthResult, RefreshTokens, RemoteClient, SecretString,
+    SetupFinish, SetupStart, WsTicket,
+};
+pub use error::{
+    ApiError, ClientError, TransportError, TransportErrorKind, WsCloseReason, WsError, codes,
+};
+pub use flows::{
+    PendingRotation, PreparedRotation, RotationCompleted, SetupCompleted, StagedSetup,
+    UnlockedLogin, begin_rotation, begin_setup, login_and_unlock, reauth_with_secret,
+};
+pub use secret_store::{
+    MAX_SECRET_CACHE_BYTES, MemorySecretStore, SECRET_CACHE_VERSION, SecretCache, SecretStore,
+    SecretStoreError,
+};
+pub use session::{LockReason, SessionConfig, SessionInfo, SessionManager, SessionStatus};
+pub use transport::{
+    HttpTransport, Method, RemoteEndpoint, RequestOptions, RetryConfig, RetryMode,
+    TransportConfig,
+};
+pub use vault_keys::{VaultKeyMetadata, VaultKeys};
+pub use ws::WsClient;
 
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,

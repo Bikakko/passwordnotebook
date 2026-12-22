@@ -3,7 +3,7 @@ mod common;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{to_bytes, Body};
@@ -12,7 +12,10 @@ use axum::Router;
 use common::{TestServer, WsClient, WsConnect, WsReadError, ws_connect};
 use opaque_ke::ServerSetup;
 use pnb_client_core::{
-    login_finish, login_start, registration_finish, registration_start,
+    ClientError, LockReason, MemorySecretStore, RemoteClient, RetryConfig, SecretCache,
+    SecretStore, SessionInfo, SessionManager, SessionStatus, TransportConfig, VaultKeys,
+    begin_rotation, begin_setup, login_and_unlock, login_finish, login_start, reauth_with_secret,
+    registration_finish, registration_start,
 };
 use pnb_protocol::api::*;
 use pnb_protocol::envelope::{
@@ -5084,3 +5087,942 @@ async fn postgres_ws_session_revocation_closes_connections_and_cleans_tickets() 
     db.cleanup().await;
 }
 
+fn pg_loopback_config() -> TransportConfig {
+    TransportConfig {
+        connect_timeout: Duration::from_secs(1),
+        request_timeout: Duration::from_secs(10),
+        ws_handshake_timeout: Duration::from_secs(2),
+        max_response_bytes: 256 * 1024,
+        retry: RetryConfig {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+            max_retry_after: Duration::from_millis(50),
+            max_total_delay: Duration::from_millis(100),
+        },
+        allow_loopback_http: true,
+    }
+}
+
+async fn pg_setup_empty(
+    client: &RemoteClient,
+    username: &str,
+    password: &[u8],
+    recovery_code: &[u8],
+) -> ([u8; 16], [u8; 32]) {
+    let vault_id = random_array::<16>().expect("vault id");
+    let dek = random_array::<32>().expect("dek");
+    let manifest = make_record(
+        vault_id,
+        MANIFEST_RECORD_ID,
+        RecordKind::Manifest,
+        Operation::ManifestUpdate,
+        random_array::<16>().expect("manifest mutation"),
+        1,
+        &dek,
+        b"{\"categories\":[],\"tags\":[]}",
+    );
+    let staged = begin_setup(client, username, password, recovery_code)
+        .await
+        .expect("begin setup against PostgreSQL");
+    let finished = staged
+        .finish(client, SetupMode::Empty, vault_id, &dek, Some(manifest))
+        .await
+        .expect("finish empty setup against PostgreSQL");
+    assert_eq!(finished.vault().state, VaultState::Active);
+    assert_eq!(finished.vault().vault_id, vault_id);
+    assert_eq!(finished.vault().current_revision, 1);
+    (vault_id, dek)
+}
+
+fn memory_cached_payload(store: &MemorySecretStore) -> Vec<u8> {
+    store
+        .load()
+        .expect("load cached payload")
+        .expect("cached payload present")
+        .to_vec()
+}
+
+fn assert_master_cache_binding(
+    cache: &SecretCache,
+    origin: &str,
+    info: &SessionInfo,
+    recovery_generation: u64,
+) {
+    assert_eq!(cache.origin(), origin);
+    assert_eq!(cache.account_id(), info.account_id);
+    assert_eq!(cache.vault_id(), info.vault_id);
+    assert_eq!(cache.device_id(), info.device_id);
+    assert_eq!(cache.session_id(), info.session_id);
+    assert_eq!(cache.slot_type(), SlotType::Master);
+    assert_eq!(cache.credential_generation(), 1);
+    assert_eq!(cache.slot_generation(), 1);
+    assert_eq!(cache.key_version(), 1);
+    assert_eq!(cache.password_generation(), 1);
+    assert_eq!(cache.recovery_generation(), recovery_generation);
+    let expected = cache.expected_key_slot();
+    assert_eq!(expected.vault_id, info.vault_id);
+    assert_eq!(expected.slot_type, SlotType::Master);
+    assert_eq!(expected.credential_generation, 1);
+    assert_eq!(expected.key_version, 1);
+    assert_eq!(expected.slot_generation, 1);
+}
+
+#[tokio::test]
+async fn postgres_session_cache_unlock_and_recovery_rotation() {
+    const NEW_RECOVERY: &[u8] = b"postgres session rotated recovery code";
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("session-cache-rotation");
+    let setup = setup_bytes();
+    let config = ServerConfig {
+        refresh_grace_seconds: 0,
+        ..ServerConfig::default()
+    };
+    let backend = connect_backend_with_config(&db.url, &log_dir, &setup, config).await;
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let raw_client = Client::new(router);
+    let client = RemoteClient::from_url(
+        &format!("http://{}", server.addr),
+        pg_loopback_config(),
+    )
+    .expect("remote client for the PostgreSQL test server");
+    let origin = client.endpoint().origin().to_owned();
+    let username = "PgSessionCacheRotationUser";
+    let (vault_id, dek) = pg_setup_empty(&client, username, PASSWORD, RECOVERY).await;
+
+    let store: Arc<MemorySecretStore> = Arc::new(MemorySecretStore::new());
+    let secret_store: Arc<dyn SecretStore> = store.clone();
+    let manager = SessionManager::new(client.clone(), Some(secret_store), true);
+
+    manager
+        .login_with_password(
+            username,
+            SlotType::Master,
+            PASSWORD,
+            "pg-session-cache-device",
+            "PG Session Cache Device",
+        )
+        .await
+        .expect("master login against PostgreSQL");
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert!(manager.last_lock_reason().is_none());
+    let info = manager.info().expect("session info after login");
+    assert_eq!(info.vault_id, vault_id);
+    assert_eq!(info.slot_type, SlotType::Master);
+    assert_eq!(info.credential_generation, 1);
+    assert_eq!(info.slot_generation, 1);
+    assert_eq!(info.key_version, 1);
+    assert_eq!(info.password_generation, 1);
+    assert_eq!(info.recovery_generation, 1);
+    assert_eq!(info.device_id, "pg-session-cache-device");
+    assert_eq!(manager.copy_dek().expect("dek after login").as_ref(), &dek);
+    let first_access = manager
+        .access_token()
+        .expect("access token after login")
+        .expose_secret()
+        .to_owned();
+    assert!(!first_access.is_empty());
+
+    let initial_payload = memory_cached_payload(&store);
+    let initial_cache = SecretCache::decode(&initial_payload).expect("decode initial cache");
+    assert_master_cache_binding(&initial_cache, &origin, &info, 1);
+
+    manager.lock(LockReason::Manual);
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(manager.last_lock_reason(), Some(LockReason::Manual));
+    assert!(manager.info().is_none());
+    assert!(manager.access_token().is_none());
+    assert!(manager.copy_dek().is_none());
+    assert_eq!(memory_cached_payload(&store), initial_payload);
+
+    manager
+        .unlock_with_cached_secret()
+        .await
+        .expect("cached unlock refresh against PostgreSQL");
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert!(manager.last_lock_reason().is_none());
+    assert_eq!(
+        manager.copy_dek().expect("dek after cached unlock").as_ref(),
+        &dek
+    );
+    let restored = manager.info().expect("session info after cached unlock");
+    assert_eq!(restored.account_id, info.account_id);
+    assert_eq!(restored.session_id, info.session_id);
+    assert_eq!(restored.device_id, info.device_id);
+    assert_eq!(restored.vault_id, vault_id);
+    assert_eq!(restored.slot_type, SlotType::Master);
+    assert_eq!(restored.credential_generation, 1);
+    assert_eq!(restored.slot_generation, 1);
+    assert_eq!(restored.password_generation, 1);
+    assert_eq!(restored.recovery_generation, 1);
+    let first_refreshed_access = manager
+        .access_token()
+        .expect("refreshed access token")
+        .expose_secret()
+        .to_owned();
+    assert_ne!(first_refreshed_access, first_access);
+    let first_refresh_payload = memory_cached_payload(&store);
+    assert_ne!(first_refresh_payload, initial_payload);
+    let refreshed_cache =
+        SecretCache::decode(&first_refresh_payload).expect("decode refreshed cache");
+    assert_master_cache_binding(&refreshed_cache, &origin, &restored, 1);
+
+    // With zero refresh grace, a cache that kept the pre-refresh token would
+    // hit family revocation on this second online unlock. Success proves the
+    // first cached unlock rewrote the refresh token in the protected cache.
+    manager.lock(LockReason::Manual);
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(memory_cached_payload(&store), first_refresh_payload);
+    manager
+        .unlock_with_cached_secret()
+        .await
+        .expect("second cached unlock uses the rotated refresh token");
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert_eq!(
+        manager
+            .copy_dek()
+            .expect("dek after second cached unlock")
+            .as_ref(),
+        &dek
+    );
+    let second_restored = manager.info().expect("info after second cached unlock");
+    assert_eq!(second_restored.session_id, info.session_id);
+    let second_refresh_payload = memory_cached_payload(&store);
+    assert_ne!(second_refresh_payload, first_refresh_payload);
+    let second_cache =
+        SecretCache::decode(&second_refresh_payload).expect("decode second refreshed cache");
+    assert_master_cache_binding(&second_cache, &origin, &second_restored, 1);
+    let manager_access = manager
+        .access_token()
+        .expect("access before recovery rotation")
+        .expose_secret()
+        .to_owned();
+
+    // Cross-slot recovery rotation driven from the manager's own master
+    // session: rebuild master keys from the real PostgreSQL metadata and
+    // cached DEK, reauth with the master password, then rotate the recovery
+    // credential.
+    let generation_before_rotation = manager.generation();
+    let current_summary = client
+        .get_current_vault(&manager_access)
+        .await
+        .expect("current vault summary before rotation");
+    let current_slots = client
+        .get_key_slots(&manager_access, vault_id)
+        .await
+        .expect("current key slots before rotation");
+    let expected_master = KeySlotExpectation {
+        vault_id,
+        slot_type: SlotType::Master,
+        credential_generation: second_restored.credential_generation,
+        key_version: second_restored.key_version,
+        slot_generation: second_restored.slot_generation,
+    };
+    let master_keys = VaultKeys::from_cached_dek(
+        &current_summary,
+        &current_slots,
+        SlotType::Master,
+        &expected_master,
+        manager.copy_dek().expect("dek before rotation"),
+    )
+    .expect("master keys from real PostgreSQL metadata");
+    let reauth = reauth_with_secret(
+        &client,
+        &manager_access,
+        SlotType::Master,
+        MaintenancePurpose::CredentialRotation,
+        PASSWORD,
+    )
+    .await
+    .expect("reauth with master password against PostgreSQL");
+    let pending = begin_rotation(
+        &client,
+        &manager_access,
+        reauth.maintenance_token(),
+        &master_keys,
+        SlotType::Recovery,
+        NEW_RECOVERY,
+    )
+    .await
+    .expect("begin recovery rotation");
+    assert_eq!(pending.slot_type(), SlotType::Recovery);
+    assert_eq!(pending.expected_credential_generation(), 1);
+    assert_eq!(pending.expected_slot_generation(), 1);
+    let prepared = pending
+        .prepare_finish(&master_keys, NEW_RECOVERY)
+        .expect("prepare recovery rotation finish");
+    assert_eq!(prepared.expected_credential_generation(), 1);
+    assert_eq!(prepared.expected_slot_generation(), 1);
+    let completed = prepared
+        .submit(&client, &manager_access, reauth.maintenance_token())
+        .await
+        .expect("submit recovery rotation against PostgreSQL");
+    assert_eq!(completed.slot_type(), SlotType::Recovery);
+    assert_eq!(completed.vault().recovery_generation, 2);
+    assert_eq!(completed.vault().password_generation, 1);
+    assert_eq!(completed.slot().credential_generation, 2);
+    assert_eq!(completed.slot().slot_generation, 2);
+
+    manager
+        .apply_rotation(completed)
+        .expect("recovery rotation keeps the master session");
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert_eq!(
+        manager
+            .access_token()
+            .expect("access after rotation")
+            .expose_secret(),
+        manager_access
+    );
+    assert_eq!(
+        manager.copy_dek().expect("dek after rotation").as_ref(),
+        &dek
+    );
+    assert!(manager.generation() > generation_before_rotation);
+    let updated = manager.info().expect("info after rotation");
+    assert_eq!(updated.account_id, info.account_id);
+    assert_eq!(updated.session_id, info.session_id);
+    assert_eq!(updated.device_id, info.device_id);
+    assert_eq!(updated.vault_id, vault_id);
+    assert_eq!(updated.slot_type, SlotType::Master);
+    assert_eq!(updated.credential_generation, 1);
+    assert_eq!(updated.slot_generation, 1);
+    assert_eq!(updated.key_version, 1);
+    assert_eq!(updated.password_generation, 1);
+    assert_eq!(updated.recovery_generation, 2);
+    assert_eq!(manager.slot_generation_for(SlotType::Master), Some(1));
+    assert_eq!(manager.slot_generation_for(SlotType::Recovery), Some(2));
+    let rotated_payload = memory_cached_payload(&store);
+    assert_ne!(rotated_payload, second_refresh_payload);
+    let rotated_cache = SecretCache::decode(&rotated_payload).expect("decode rotated cache");
+    assert_master_cache_binding(&rotated_cache, &origin, &updated, 2);
+    raw_client
+        .json::<VaultSummary>(
+            Method::GET,
+            "/v1/vault",
+            &[bearer(&manager_access)],
+            None,
+        )
+        .await;
+
+    manager.lock(LockReason::Manual);
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(memory_cached_payload(&store), rotated_payload);
+    manager
+        .unlock_with_cached_secret()
+        .await
+        .expect("cached unlock after recovery rotation");
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert_eq!(
+        manager
+            .copy_dek()
+            .expect("dek after post-rotation cached unlock")
+            .as_ref(),
+        &dek
+    );
+    let restored_after_rotation = manager.info().expect("info after post-rotation unlock");
+    assert_eq!(restored_after_rotation.account_id, info.account_id);
+    assert_eq!(restored_after_rotation.session_id, info.session_id);
+    assert_eq!(restored_after_rotation.device_id, info.device_id);
+    assert_eq!(restored_after_rotation.vault_id, vault_id);
+    assert_eq!(restored_after_rotation.slot_type, SlotType::Master);
+    assert_eq!(restored_after_rotation.credential_generation, 1);
+    assert_eq!(restored_after_rotation.slot_generation, 1);
+    assert_eq!(restored_after_rotation.password_generation, 1);
+    assert_eq!(restored_after_rotation.recovery_generation, 2);
+    assert_eq!(manager.slot_generation_for(SlotType::Master), Some(1));
+    assert_eq!(manager.slot_generation_for(SlotType::Recovery), Some(2));
+    let post_rotation_access = manager
+        .access_token()
+        .expect("access after post-rotation cached unlock")
+        .expose_secret()
+        .to_owned();
+    assert_ne!(post_rotation_access, manager_access);
+    let post_rotation_payload = memory_cached_payload(&store);
+    assert_ne!(post_rotation_payload, rotated_payload);
+    let post_rotation_cache =
+        SecretCache::decode(&post_rotation_payload).expect("decode post-rotation cache");
+    assert_master_cache_binding(&post_rotation_cache, &origin, &restored_after_rotation, 2);
+
+    // The new recovery credential logs in to the same vault and DEK; the old
+    // recovery code is rejected by the real PostgreSQL credential state.
+    let new_recovery_login = login_and_unlock(
+        &client,
+        username,
+        SlotType::Recovery,
+        NEW_RECOVERY,
+        "pg-new-recovery-device",
+        "PG New Recovery Device",
+    )
+    .await
+    .expect("new recovery code login after rotation");
+    assert_eq!(new_recovery_login.vault_id(), vault_id);
+    assert_eq!(
+        new_recovery_login.keys().copy_dek().as_ref(),
+        &dek
+    );
+    assert_eq!(
+        new_recovery_login.keys().credential_generation(),
+        2
+    );
+    assert_eq!(new_recovery_login.keys().slot_generation(), 2);
+    client
+        .logout(new_recovery_login.session().access_token())
+        .await
+        .expect("logout the new recovery probe session");
+    let old_recovery_login = login_and_unlock(
+        &client,
+        username,
+        SlotType::Recovery,
+        RECOVERY,
+        "pg-old-recovery-device",
+        "PG Old Recovery Device",
+    )
+    .await;
+    assert!(
+        old_recovery_login.is_err(),
+        "the old recovery code must not log in after rotation"
+    );
+
+    // Real PostgreSQL session revocation: delete the manager's own device
+    // session, then a manual lock preserves the cache but the next online
+    // cached unlock fails closed and clears the cache plus all in-memory
+    // secrets.
+    let current = manager.info().expect("info before session revocation");
+    let current_access = manager
+        .access_token()
+        .expect("access before session revocation")
+        .expose_secret()
+        .to_owned();
+    raw_client
+        .json::<EmptyResponse>(
+            Method::DELETE,
+            &format!("/v1/devices/{}", encode_id_hex(&current.session_id)),
+            &[bearer(&current_access)],
+            None,
+        )
+        .await;
+    raw_client
+        .error(
+            Method::GET,
+            "/v1/vault",
+            &[bearer(&current_access)],
+            None,
+            401,
+            "session_revoked",
+        )
+        .await;
+    manager.lock(LockReason::Manual);
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(memory_cached_payload(&store), post_rotation_payload);
+    let cached_unlock_error = manager
+        .unlock_with_cached_secret()
+        .await
+        .expect_err("revoked session must fail cached unlock");
+    assert!(
+        cached_unlock_error.is_session_revoked(),
+        "unexpected cached unlock error: {cached_unlock_error:?}"
+    );
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(
+        manager.last_lock_reason(),
+        Some(LockReason::RefreshFailure)
+    );
+    assert!(manager.info().is_none());
+    assert!(manager.access_token().is_none());
+    assert!(manager.copy_dek().is_none());
+    assert!(store.load().expect("load cache after revocation").is_none());
+
+    manager.logout().await.expect("logout after revocation");
+    assert_eq!(manager.status(), SessionStatus::SignedOut);
+    assert_eq!(manager.last_lock_reason(), Some(LockReason::Logout));
+    assert!(manager.copy_dek().is_none());
+    assert!(store.load().expect("load cache after logout").is_none());
+    let after_logout = manager
+        .unlock_with_cached_secret()
+        .await
+        .expect_err("cache must stay cleared after logout");
+    assert!(
+        matches!(after_logout, ClientError::CacheUnavailable(_)),
+        "unexpected post-logout error: {after_logout:?}"
+    );
+    assert_eq!(manager.status(), SessionStatus::SignedOut);
+
+    drop(manager);
+    drop(store);
+    drop(client);
+    drop(raw_client);
+    drop(server);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+fn assert_cache_matches_session(cache: &SecretCache, origin: &str, info: &SessionInfo) {
+    assert_eq!(cache.origin(), origin);
+    assert_eq!(cache.account_id(), info.account_id);
+    assert_eq!(cache.vault_id(), info.vault_id);
+    assert_eq!(cache.device_id(), info.device_id);
+    assert_eq!(cache.session_id(), info.session_id);
+    assert_eq!(cache.slot_type(), info.slot_type);
+    assert_eq!(cache.credential_generation(), info.credential_generation);
+    assert_eq!(cache.slot_generation(), info.slot_generation);
+    assert_eq!(cache.key_version(), info.key_version);
+    assert_eq!(cache.password_generation(), info.password_generation);
+    assert_eq!(cache.recovery_generation(), info.recovery_generation);
+    let expected = cache.expected_key_slot();
+    assert_eq!(expected.vault_id, info.vault_id);
+    assert_eq!(expected.slot_type, info.slot_type);
+    assert_eq!(expected.credential_generation, info.credential_generation);
+    assert_eq!(expected.key_version, info.key_version);
+    assert_eq!(expected.slot_generation, info.slot_generation);
+}
+
+#[derive(Clone)]
+struct RefreshGate {
+    refresh_requests: Arc<AtomicUsize>,
+    first_started: Arc<tokio::sync::Semaphore>,
+    release_first: Arc<tokio::sync::Semaphore>,
+}
+
+impl RefreshGate {
+    fn new() -> Self {
+        Self {
+            refresh_requests: Arc::new(AtomicUsize::new(0)),
+            first_started: Arc::new(tokio::sync::Semaphore::new(0)),
+            release_first: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+
+    fn refresh_count(&self) -> usize {
+        self.refresh_requests.load(Ordering::SeqCst)
+    }
+}
+
+async fn refresh_gate_middleware(
+    axum::extract::State(gate): axum::extract::State<RefreshGate>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() == Method::POST && request.uri().path() == "/v1/auth/refresh" {
+        let index = gate.refresh_requests.fetch_add(1, Ordering::SeqCst);
+        if index == 0 {
+            gate.first_started.add_permits(1);
+            if let Ok(permit) = gate.release_first.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+    next.run(request).await
+}
+
+#[tokio::test]
+async fn postgres_session_master_rotation_revokes_and_relogs() {
+    const NEW_MASTER: &[u8] = b"postgres session rotated master password";
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("session-master-rotation");
+    let setup = setup_bytes();
+    let config = ServerConfig {
+        refresh_grace_seconds: 0,
+        ..ServerConfig::default()
+    };
+    let backend = connect_backend_with_config(&db.url, &log_dir, &setup, config).await;
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let raw_client = Client::new(router);
+    let client = RemoteClient::from_url(
+        &format!("http://{}", server.addr),
+        pg_loopback_config(),
+    )
+    .expect("remote client for the PostgreSQL master rotation test");
+    let origin = client.endpoint().origin().to_owned();
+    let username = "PgSessionMasterRotationUser";
+    let (vault_id, dek) = pg_setup_empty(&client, username, PASSWORD, RECOVERY).await;
+
+    let store: Arc<MemorySecretStore> = Arc::new(MemorySecretStore::new());
+    let secret_store: Arc<dyn SecretStore> = store.clone();
+    let manager = SessionManager::new(client.clone(), Some(secret_store), true);
+    manager
+        .login_with_password(
+            username,
+            SlotType::Master,
+            PASSWORD,
+            "pg-master-rotation-device",
+            "PG Master Rotation Device",
+        )
+        .await
+        .expect("master login against PostgreSQL");
+    let info = manager.info().expect("session info before master rotation");
+    assert_eq!(info.vault_id, vault_id);
+    assert_eq!(info.slot_type, SlotType::Master);
+    assert_eq!(info.password_generation, 1);
+    assert_eq!(info.recovery_generation, 1);
+    let old_access = manager
+        .access_token()
+        .expect("access token before master rotation")
+        .expose_secret()
+        .to_owned();
+    let old_cache_payload = memory_cached_payload(&store);
+    let old_cache = SecretCache::decode(&old_cache_payload).expect("decode initial cache");
+    assert_cache_matches_session(&old_cache, &origin, &info);
+    let generation_before = manager.generation();
+
+    // Complete a real master-slot credential rotation with the manager's
+    // session, then apply the activated rotation locally.
+    let current_summary = client
+        .get_current_vault(&old_access)
+        .await
+        .expect("current vault summary before master rotation");
+    let current_slots = client
+        .get_key_slots(&old_access, vault_id)
+        .await
+        .expect("current key slots before master rotation");
+    let expected_master = KeySlotExpectation {
+        vault_id,
+        slot_type: SlotType::Master,
+        credential_generation: info.credential_generation,
+        key_version: info.key_version,
+        slot_generation: info.slot_generation,
+    };
+    let master_keys = VaultKeys::from_cached_dek(
+        &current_summary,
+        &current_slots,
+        SlotType::Master,
+        &expected_master,
+        manager.copy_dek().expect("dek before master rotation"),
+    )
+    .expect("master keys from real PostgreSQL metadata");
+    let reauth = reauth_with_secret(
+        &client,
+        &old_access,
+        SlotType::Master,
+        MaintenancePurpose::CredentialRotation,
+        PASSWORD,
+    )
+    .await
+    .expect("master reauth against PostgreSQL");
+    let pending = begin_rotation(
+        &client,
+        &old_access,
+        reauth.maintenance_token(),
+        &master_keys,
+        SlotType::Master,
+        NEW_MASTER,
+    )
+    .await
+    .expect("begin master rotation against PostgreSQL");
+    assert_eq!(pending.slot_type(), SlotType::Master);
+    let prepared = pending
+        .prepare_finish(&master_keys, NEW_MASTER)
+        .expect("prepare master rotation finish");
+    let completed = prepared
+        .submit(&client, &old_access, reauth.maintenance_token())
+        .await
+        .expect("submit master rotation against PostgreSQL");
+    assert_eq!(completed.slot_type(), SlotType::Master);
+    assert_eq!(completed.vault().password_generation, 2);
+    assert_eq!(completed.vault().recovery_generation, 1);
+    assert_eq!(completed.slot().credential_generation, 2);
+    assert_eq!(completed.slot().slot_generation, 2);
+
+    manager
+        .apply_rotation(completed)
+        .expect("master rotation revokes the current master session");
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(
+        manager.last_lock_reason(),
+        Some(LockReason::CredentialGenerationChanged)
+    );
+    assert!(manager.info().is_none());
+    assert!(manager.access_token().is_none());
+    assert!(manager.copy_dek().is_none());
+    assert!(manager.vault_id().is_none());
+    assert!(store.load().expect("load cache after master rotation").is_none());
+    assert!(manager.generation() > generation_before);
+
+    // The old access token is rejected by the real server state.
+    raw_client
+        .error(
+            Method::GET,
+            "/v1/vault",
+            &[bearer(&old_access)],
+            None,
+            401,
+            "session_revoked",
+        )
+        .await;
+
+    // The cache was cleared, and even a stale pre-rotation cache payload can
+    // no longer unlock (real refresh rejects the revoked session).
+    let no_cache = manager
+        .unlock_with_cached_secret()
+        .await
+        .expect_err("cleared cache must not unlock after master rotation");
+    assert!(
+        matches!(no_cache, ClientError::CacheUnavailable(_)),
+        "unexpected unlocked-cache error: {no_cache:?}"
+    );
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    store
+        .store(&old_cache_payload)
+        .expect("seed stale pre-rotation cache copy");
+    let stale_error = manager
+        .unlock_with_cached_secret()
+        .await
+        .expect_err("stale pre-rotation cache must fail closed");
+    assert!(
+        stale_error.is_session_revoked(),
+        "unexpected stale cache error: {stale_error:?}"
+    );
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(
+        manager.last_lock_reason(),
+        Some(LockReason::RefreshFailure)
+    );
+    assert!(manager.info().is_none());
+    assert!(manager.copy_dek().is_none());
+    assert!(store.load().expect("load cache after stale unlock").is_none());
+
+    // The old master password is no longer accepted; the new master password
+    // logs in again and unlocks the same vault DEK from the new slot.
+    let old_login = login_and_unlock(
+        &client,
+        username,
+        SlotType::Master,
+        PASSWORD,
+        "pg-old-master-after-rotation",
+        "PG Old Master After Rotation",
+    )
+    .await;
+    assert!(old_login.is_err(), "old master password must not log in");
+    manager
+        .login_with_password(
+            username,
+            SlotType::Master,
+            NEW_MASTER,
+            "pg-rotated-master-device",
+            "PG Rotated Master Device",
+        )
+        .await
+        .expect("login with rotated master password");
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    let restored = manager.info().expect("session info after rotated login");
+    assert_eq!(restored.account_id, info.account_id);
+    assert_ne!(restored.session_id, info.session_id);
+    assert_eq!(restored.device_id, "pg-rotated-master-device");
+    assert_eq!(restored.vault_id, vault_id);
+    assert_eq!(restored.slot_type, SlotType::Master);
+    assert_eq!(restored.credential_generation, 2);
+    assert_eq!(restored.slot_generation, 2);
+    assert_eq!(restored.key_version, 1);
+    assert_eq!(restored.password_generation, 2);
+    assert_eq!(restored.recovery_generation, 1);
+    assert_eq!(manager.copy_dek().expect("dek after rotated login").as_ref(), &dek);
+    let new_access = manager
+        .access_token()
+        .expect("access token after rotated login")
+        .expose_secret()
+        .to_owned();
+    assert_ne!(new_access, old_access);
+    let new_cache_payload = memory_cached_payload(&store);
+    assert_ne!(new_cache_payload, old_cache_payload);
+    let new_cache = SecretCache::decode(&new_cache_payload).expect("decode new cache");
+    assert_cache_matches_session(&new_cache, &origin, &restored);
+
+    manager.logout().await.expect("logout rotated master session");
+    assert_eq!(manager.status(), SessionStatus::SignedOut);
+
+    drop(manager);
+    drop(store);
+    drop(client);
+    drop(raw_client);
+    drop(server);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_session_single_flight_refresh() {
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("session-single-flight-refresh");
+    let setup = setup_bytes();
+    let config = ServerConfig {
+        refresh_grace_seconds: 0,
+        ..ServerConfig::default()
+    };
+    let backend = connect_backend_with_config(&db.url, &log_dir, &setup, config).await;
+    let gate = RefreshGate::new();
+    let router = build_router(&backend).layer(axum::middleware::from_fn_with_state(
+        gate.clone(),
+        refresh_gate_middleware,
+    ));
+    let server = TestServer::start(router.clone()).await;
+    let raw_client = Client::new(router);
+    let client = RemoteClient::from_url(
+        &format!("http://{}", server.addr),
+        pg_loopback_config(),
+    )
+    .expect("remote client for the PostgreSQL single-flight refresh test");
+    let origin = client.endpoint().origin().to_owned();
+    let username = "PgSessionSingleFlightUser";
+    let (vault_id, dek) = pg_setup_empty(&client, username, PASSWORD, RECOVERY).await;
+
+    let store: Arc<MemorySecretStore> = Arc::new(MemorySecretStore::new());
+    let secret_store: Arc<dyn SecretStore> = store.clone();
+    let manager = SessionManager::new(client.clone(), Some(secret_store), true);
+    manager
+        .login_with_password(
+            username,
+            SlotType::Master,
+            PASSWORD,
+            "pg-single-flight-device",
+            "PG Single Flight Device",
+        )
+        .await
+        .expect("master login against PostgreSQL");
+    let info = manager.info().expect("session info before single-flight refresh");
+    assert_eq!(info.vault_id, vault_id);
+    let failed_access = manager
+        .access_token()
+        .expect("access token before refresh")
+        .expose_secret()
+        .to_owned();
+    let initial_payload = memory_cached_payload(&store);
+    let initial_cache = SecretCache::decode(&initial_payload).expect("decode initial cache");
+    assert_cache_matches_session(&initial_cache, &origin, &info);
+    let generation_before = manager.generation();
+    assert_eq!(gate.refresh_count(), 0);
+
+    // Hold the first real refresh at the loopback router until all callers
+    // have entered refresh_after_token_expired, then release it.
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let manager = manager.clone();
+        let failed_access = failed_access.clone();
+        let started_tx = started_tx.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = started_tx.send(());
+            manager.refresh_after_token_expired(&failed_access).await
+        }));
+    }
+    drop(started_tx);
+    for _ in 0..8 {
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("refresh tasks should start")
+            .expect("refresh task start signal");
+    }
+    let first_started = tokio::time::timeout(Duration::from_secs(2), gate.first_started.acquire())
+        .await
+        .expect("refresh request should reach the PostgreSQL server")
+        .expect("first refresh start signal");
+    first_started.forget();
+    gate.release_first.add_permits(1);
+
+    let mut refreshed = Vec::new();
+    for handle in handles {
+        let token = handle
+            .await
+            .expect("refresh task join")
+            .expect("single-flight refresh result");
+        refreshed.push(token.expose_secret().to_owned());
+    }
+    assert_eq!(gate.refresh_count(), 1);
+    let new_access = refreshed[0].clone();
+    assert_ne!(new_access, failed_access);
+    for token in &refreshed {
+        assert_eq!(token, &new_access);
+    }
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert_eq!(manager.generation(), generation_before);
+    assert_eq!(
+        manager.access_token().expect("current access").expose_secret(),
+        new_access
+    );
+    assert_eq!(manager.copy_dek().expect("dek after refresh").as_ref(), &dek);
+    let after_single = manager.info().expect("info after single-flight refresh");
+    assert_eq!(after_single.session_id, info.session_id);
+    assert_eq!(after_single.vault_id, vault_id);
+    let after_single_payload = memory_cached_payload(&store);
+    assert_ne!(after_single_payload, initial_payload);
+    let single_cache =
+        SecretCache::decode(&after_single_payload).expect("decode single-flight cache");
+    assert_cache_matches_session(&single_cache, &origin, &after_single);
+
+    // Repeating the call with the old failed token returns the current token
+    // without issuing another refresh request.
+    let current = manager
+        .refresh_after_token_expired(&failed_access)
+        .await
+        .expect("current token returned without refresh");
+    assert_eq!(current.expose_secret(), new_access);
+    assert_eq!(gate.refresh_count(), 1);
+
+    // With zero refresh grace, cached unlock succeeding proves the cache now
+    // carries the rotated refresh token (the old one would revoke the family).
+    manager.lock(LockReason::Manual);
+    assert_eq!(manager.status(), SessionStatus::Locked);
+    assert_eq!(memory_cached_payload(&store), after_single_payload);
+    manager
+        .unlock_with_cached_secret()
+        .await
+        .expect("cached unlock with zero grace uses the refreshed cache token");
+    assert_eq!(gate.refresh_count(), 2);
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert_eq!(manager.copy_dek().expect("dek after cached unlock").as_ref(), &dek);
+    let cached_info = manager.info().expect("info after cached unlock");
+    assert_eq!(cached_info.session_id, info.session_id);
+    assert_eq!(cached_info.vault_id, vault_id);
+    assert_eq!(cached_info.device_id, info.device_id);
+    let cached_access = manager
+        .access_token()
+        .expect("access after cached unlock")
+        .expose_secret()
+        .to_owned();
+    assert_ne!(cached_access, new_access);
+    let after_cached_payload = memory_cached_payload(&store);
+    assert_ne!(after_cached_payload, after_single_payload);
+    let cached_cache =
+        SecretCache::decode(&after_cached_payload).expect("decode post-cached-unlock cache");
+    assert_cache_matches_session(&cached_cache, &origin, &cached_info);
+    let generation_after_unlock = manager.generation();
+
+    // A subsequent token-expired refresh on the current token rotates the
+    // already-rotated refresh token again through real PostgreSQL state.
+    let next = manager
+        .refresh_after_token_expired(&cached_access)
+        .await
+        .expect("second expired refresh against PostgreSQL");
+    assert_eq!(gate.refresh_count(), 3);
+    let next_access = next.expose_secret().to_owned();
+    assert_ne!(next_access, cached_access);
+    assert_eq!(manager.status(), SessionStatus::Unlocked);
+    assert_eq!(manager.generation(), generation_after_unlock);
+    assert_eq!(
+        manager.access_token().expect("final access").expose_secret(),
+        next_access
+    );
+    assert_eq!(manager.copy_dek().expect("final dek").as_ref(), &dek);
+
+    manager.logout().await.expect("logout after single-flight refresh");
+    assert_eq!(manager.status(), SessionStatus::SignedOut);
+    assert!(store.load().expect("load cache after logout").is_none());
+
+    drop(manager);
+    drop(store);
+    drop(client);
+    drop(raw_client);
+    drop(server);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
