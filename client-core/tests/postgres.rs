@@ -12,10 +12,13 @@ use axum::Router;
 use common::{TestServer, WsClient, WsConnect, WsReadError, ws_connect};
 use opaque_ke::ServerSetup;
 use pnb_client_core::{
-    ClientError, LockReason, MemorySecretStore, RemoteClient, RetryConfig, SecretCache,
-    SecretStore, SessionInfo, SessionManager, SessionStatus, TransportConfig, VaultKeys,
-    begin_rotation, begin_setup, login_and_unlock, login_finish, login_start, reauth_with_secret,
-    registration_finish, registration_start,
+    ClientError, ConflictKind, DecodedRecord, EntryPayload, LockReason, ManifestPayload,
+    MemorySecretStore, MemorySyncStateStore, MutationResult, PreparedMutation, RemoteClient,
+    RestoreReason, RetryConfig, SecretCache, SecretStore, SessionInfo, SessionManager,
+    SessionStatus, SharedSettings, SyncCheckpoint, SyncEngine, SyncEngineConfig, SyncError,
+    SyncStateStore, SyncStatus, TransportConfig, VaultKeys, WriteOutcome, begin_rotation,
+    begin_setup, login_and_unlock, login_finish, login_start, read_current_record,
+    reauth_with_secret, registration_finish, registration_start,
 };
 use pnb_protocol::api::*;
 use pnb_protocol::envelope::{
@@ -24,6 +27,7 @@ use pnb_protocol::envelope::{
 use pnb_protocol::keyslot::{KeySlot, KeySlotExpectation, SlotType};
 use pnb_protocol::opaque::PnbOpaqueSuite;
 use pnb_protocol::random_array;
+use pnb_protocol::{ID_LEN, KEY_LEN, SCHEMA_VERSION};
 use pnb_server::backend::ServerBackend;
 use pnb_server::db::PostgresBackend;
 use pnb_server::http::router_with_backend;
@@ -6021,6 +6025,868 @@ async fn postgres_session_single_flight_refresh() {
     drop(store);
     drop(client);
     drop(raw_client);
+    drop(server);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+fn pg_sync_engine_config(page_limit: u32) -> SyncEngineConfig {
+    SyncEngineConfig {
+        page_limit,
+        ws_poll_timeout: Duration::from_secs(20),
+        fallback_poll_interval: Duration::from_secs(45),
+        reconnect_base_delay: Duration::from_millis(250),
+        reconnect_max_delay: Duration::from_secs(5),
+        websocket_enabled: false,
+    }
+}
+
+fn pg_sync_checkpoint(store: &MemorySyncStateStore) -> Option<SyncCheckpoint> {
+    store
+        .load()
+        .expect("load sync checkpoint")
+        .map(|bytes| SyncCheckpoint::decode(bytes.as_slice()).expect("decode sync checkpoint"))
+}
+
+fn pg_sync_store_bytes(store: &MemorySyncStateStore) -> Vec<u8> {
+    store
+        .load()
+        .expect("load sync checkpoint")
+        .expect("sync checkpoint is present")
+        .to_vec()
+}
+
+/// Encrypted record wrapper whose Debug never prints ciphertext or nonce.
+#[derive(Clone, PartialEq)]
+struct PgSyncRedactedRecord(EncryptedRecord);
+
+impl std::fmt::Debug for PgSyncRedactedRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedRecord")
+            .field("record_id", &self.0.record_id)
+            .field("record_kind", &self.0.record_kind)
+            .field("record_version", &self.0.record_version)
+            .field("ciphertext_len", &self.0.ciphertext.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PgSyncManifestFingerprint {
+    version: u64,
+    categories: Vec<String>,
+    tags: Vec<String>,
+    bin_retention_days: i64,
+    record: PgSyncRedactedRecord,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PgSyncEntryFingerprint {
+    id: [u8; ID_LEN],
+    version: u64,
+    title: String,
+    record: PgSyncRedactedRecord,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PgSyncTombstoneFingerprint {
+    id: [u8; ID_LEN],
+    version: u64,
+    record: PgSyncRedactedRecord,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PgSyncFingerprint {
+    applied_revision: u64,
+    restore_epoch: [u8; ID_LEN],
+    min_retained_revision: u64,
+    manifest: Option<PgSyncManifestFingerprint>,
+    entries: Vec<PgSyncEntryFingerprint>,
+    tombstones: Vec<PgSyncTombstoneFingerprint>,
+}
+
+fn pg_sync_fingerprint(engine: &SyncEngine) -> PgSyncFingerprint {
+    engine
+        .with_vault(|vault| {
+            let manifest = match (vault.manifest_record(), vault.manifest_payload()) {
+                (Some(record), Some(payload)) => Some(PgSyncManifestFingerprint {
+                    version: record.record_version,
+                    categories: payload.categories.clone(),
+                    tags: payload.tags.clone(),
+                    bin_retention_days: payload.settings.bin_retention_days,
+                    record: PgSyncRedactedRecord(record.clone()),
+                }),
+                (None, None) => None,
+                _ => panic!("manifest record and payload must be present together"),
+            };
+            let mut entries: Vec<_> = vault
+                .entries()
+                .map(|(id, entry)| PgSyncEntryFingerprint {
+                    id: *id,
+                    version: entry.record_version(),
+                    title: entry.payload().title.clone(),
+                    record: PgSyncRedactedRecord(entry.record().clone()),
+                })
+                .collect();
+            entries.sort_by_key(|entry| entry.id);
+            let mut tombstones: Vec<_> = vault
+                .tombstones()
+                .map(|(id, tombstone)| PgSyncTombstoneFingerprint {
+                    id: *id,
+                    version: tombstone.record_version(),
+                    record: PgSyncRedactedRecord(tombstone.record().clone()),
+                })
+                .collect();
+            tombstones.sort_by_key(|tombstone| tombstone.id);
+            PgSyncFingerprint {
+                applied_revision: vault.applied_revision(),
+                restore_epoch: vault.restore_epoch(),
+                min_retained_revision: vault.min_retained_revision(),
+                manifest,
+                entries,
+                tombstones,
+            }
+        })
+        .expect("loaded sync vault for the document fingerprint")
+}
+
+fn pg_sync_manifest_record(vault_id: [u8; ID_LEN], dek: &[u8; KEY_LEN]) -> EncryptedRecord {
+    let payload = ManifestPayload::new(Vec::new(), Vec::new(), SharedSettings::default())
+        .expect("strict v1 manifest payload");
+    let plaintext = serde_json::to_vec(&payload).expect("serialize strict v1 manifest");
+    EncryptedRecord::seal(
+        dek,
+        RecordMeta {
+            vault_id,
+            record_id: MANIFEST_RECORD_ID,
+            record_kind: RecordKind::Manifest,
+            operation: Operation::ManifestUpdate,
+            mutation_id: random_array::<ID_LEN>().expect("manifest mutation id"),
+            key_version: 1,
+            record_version: 1,
+        },
+        &plaintext,
+    )
+    .expect("seal strict v1 manifest")
+}
+
+async fn pg_sync_setup_empty(client: &RemoteClient, username: &str) -> [u8; ID_LEN] {
+    let vault_id = random_array::<ID_LEN>().expect("vault id");
+    let dek = random_array::<KEY_LEN>().expect("dek");
+    let manifest = pg_sync_manifest_record(vault_id, &dek);
+    let staged = begin_setup(client, username, PASSWORD, RECOVERY)
+        .await
+        .expect("begin strict v1 setup against PostgreSQL");
+    let finished = staged
+        .finish(client, SetupMode::Empty, vault_id, &dek, Some(manifest))
+        .await
+        .expect("finish strict v1 setup against PostgreSQL");
+    assert_eq!(finished.vault().state, VaultState::Active);
+    assert_eq!(finished.vault().vault_id, vault_id);
+    assert_eq!(finished.vault().current_revision, 1);
+    vault_id
+}
+
+fn pg_sync_entry_payload(id: [u8; ID_LEN], title: &str) -> EntryPayload {
+    EntryPayload {
+        schema_version: SCHEMA_VERSION,
+        record_kind: RecordKind::Entry,
+        id: encode_id_hex(&id),
+        title: title.to_owned(),
+        username: "pg-sync-user".to_owned(),
+        password: Zeroizing::new("pg-sync-entry-password".to_owned()),
+        url: "https://sync.example.test".to_owned(),
+        api_key: Zeroizing::new("pg-sync-api-key".to_owned()),
+        api_endpoint: "https://api.sync.example.test".to_owned(),
+        notes: "pg sync notes".to_owned(),
+        category: "Work".to_owned(),
+        tags: vec!["Tag".to_owned()],
+        favorite: false,
+        created: 100,
+        updated: 200,
+        deleted: None,
+    }
+}
+
+async fn pg_sync_write_entry(
+    client: &RemoteClient,
+    access_token: &str,
+    keys: &VaultKeys,
+    id: [u8; ID_LEN],
+    title: &str,
+    base_version: u64,
+) -> PutRecordResponse {
+    let payload = pg_sync_entry_payload(id, title);
+    let prepared = PreparedMutation::prepare_entry(keys, &payload, base_version, 1)
+        .expect("prepare entry mutation");
+    match prepared
+        .submit(client, access_token)
+        .await
+        .expect("submit entry mutation against PostgreSQL")
+    {
+        WriteOutcome::Applied(MutationResult::Single(response)) => response,
+        other => panic!("entry mutation was not applied: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn postgres_sync_engine_snapshot_delta_and_conflict_recovery() {
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("sync-engine-snapshot-delta");
+    let setup = setup_bytes();
+    let backend = connect_backend(&db.url, &log_dir, &setup).await;
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let client = RemoteClient::from_url(
+        &format!("http://{}", server.addr),
+        pg_loopback_config(),
+    )
+    .expect("remote client for the PostgreSQL sync engine test");
+    let username = "PgSyncSnapshotDeltaUser";
+    let vault_id = pg_sync_setup_empty(&client, username).await;
+
+    let manager = SessionManager::new(client.clone(), None, false);
+    manager
+        .login_with_password(
+            username,
+            SlotType::Master,
+            PASSWORD,
+            "pg-sync-snapshot-delta-device",
+            "PG Sync Snapshot Delta Device",
+        )
+        .await
+        .expect("master login against PostgreSQL");
+    assert_eq!(
+        manager.info().expect("session info after login").vault_id,
+        vault_id
+    );
+    let token = manager
+        .access_token()
+        .expect("access token after login")
+        .expose_secret()
+        .to_owned();
+    let keys = manager.copy_vault_keys().expect("vault keys after login");
+
+    let store: Arc<MemorySyncStateStore> = Arc::new(MemorySyncStateStore::new());
+    let engine = SyncEngine::new(manager.clone(), store.clone(), pg_sync_engine_config(2))
+        .expect("sync engine for the snapshot delta test");
+
+    // Empty vault baseline: only the Manifest at revision 1.
+    let report = engine.full_sync().await.expect("initial full sync");
+    assert!(report.full_sync);
+    assert_eq!(report.applied_revision, 1);
+    assert_eq!(report.records, 1);
+    assert_eq!(engine.status(), SyncStatus::Ready);
+    assert!(
+        engine
+            .with_vault(|v| v.manifest_version() == Some(1) && v.applied_revision() == 1)
+            .expect("loaded vault after the initial full sync")
+    );
+    let checkpoint = pg_sync_checkpoint(&store).expect("checkpoint after the initial full sync");
+    assert_eq!(checkpoint.applied_revision(), 1);
+    assert_eq!(checkpoint.record_count(), 1);
+    assert_eq!(checkpoint.record_version(MANIFEST_RECORD_ID), Some(1));
+
+    // Five new entries at revisions 2..=6.
+    let entry_ids = [
+        random_array::<ID_LEN>().expect("entry id 0"),
+        random_array::<ID_LEN>().expect("entry id 1"),
+        random_array::<ID_LEN>().expect("entry id 2"),
+        random_array::<ID_LEN>().expect("entry id 3"),
+        random_array::<ID_LEN>().expect("entry id 4"),
+    ];
+    for (index, id) in entry_ids.iter().enumerate() {
+        let response = pg_sync_write_entry(
+            &client,
+            &token,
+            &keys,
+            *id,
+            &format!("entry-{index}"),
+            0,
+        )
+        .await;
+        assert_eq!(response.record_id, *id);
+        assert_eq!(response.record_version, 1);
+        assert_eq!(response.vault_revision, 2 + index as u64);
+    }
+
+    // page_limit=2 over six records must take three snapshot pages.
+    let report = engine
+        .full_sync()
+        .await
+        .expect("full sync with five entries");
+    assert!(report.full_sync);
+    assert!(
+        report.pages >= 3,
+        "page_limit=2 over six records must take at least three pages"
+    );
+    assert_eq!(report.records, 6);
+    assert_eq!(report.applied_revision, 6);
+    assert!(
+        engine
+            .with_vault(|v| {
+                v.entry_count() == 5
+                    && entry_ids
+                        .iter()
+                        .all(|id| v.entry(id).is_some_and(|entry| entry.record_version() == 1))
+            })
+            .expect("loaded vault after the entry full sync")
+    );
+    let checkpoint = pg_sync_checkpoint(&store).expect("checkpoint after the entry full sync");
+    assert_eq!(checkpoint.applied_revision(), 6);
+    assert_eq!(checkpoint.record_count(), 6);
+
+    // A second engine keeps the revision 6 document until the end of the
+    // conflict flow; one later delta must apply consecutive A versions.
+    let stale_store: Arc<MemorySyncStateStore> = Arc::new(MemorySyncStateStore::new());
+    let stale_engine = SyncEngine::new(
+        manager.clone(),
+        stale_store.clone(),
+        pg_sync_engine_config(10),
+    )
+    .expect("stale sync engine for the catch-up delta");
+    let stale_report = stale_engine
+        .full_sync()
+        .await
+        .expect("stale engine full sync at revision 6");
+    assert_eq!(stale_report.applied_revision, 6);
+
+    // Incremental writes: F created, A updated to v2, B purged.
+    let id_a = entry_ids[0];
+    let id_b = entry_ids[1];
+    let id_f = random_array::<ID_LEN>().expect("entry id f");
+    let added = pg_sync_write_entry(&client, &token, &keys, id_f, "entry-f", 0).await;
+    assert_eq!(added.record_version, 1);
+    assert_eq!(added.vault_revision, 7);
+    let updated = pg_sync_write_entry(&client, &token, &keys, id_a, "entry-a-v2", 1).await;
+    assert_eq!(updated.record_version, 2);
+    assert_eq!(updated.vault_revision, 8);
+    let purge =
+        PreparedMutation::prepare_purge(&keys, id_b, 1, 1).expect("prepare purge mutation");
+    let purged = match purge
+        .submit(&client, &token)
+        .await
+        .expect("submit purge mutation against PostgreSQL")
+    {
+        WriteOutcome::Applied(MutationResult::Single(response)) => response,
+        other => panic!("purge mutation was not applied: {other:?}"),
+    };
+    assert_eq!(purged.record_version, 2);
+    assert_eq!(purged.vault_revision, 9);
+
+    // Conflict before the first incremental sync. Both engines still hold A
+    // at version 1 while the writer update (the entry-a-v2 write above)
+    // already advanced the real PostgreSQL record to version 2.
+    let checkpoint_before_conflict = pg_sync_store_bytes(&store);
+    let stale_payload = pg_sync_entry_payload(id_a, "entry-a-stale-v3");
+    let stale =
+        PreparedMutation::prepare_entry(&keys, &stale_payload, 1, 1)
+            .expect("prepare stale entry mutation");
+    let conflict = match stale
+        .submit(&client, &token)
+        .await
+        .expect("stale entry mutation must return a typed conflict")
+    {
+        WriteOutcome::Conflict(conflict) => conflict,
+        other => panic!("stale entry mutation did not conflict: {other:?}"),
+    };
+    assert_eq!(conflict.kind(), ConflictKind::Version);
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(conflict.code(), "version_conflict");
+    assert!(
+        conflict.conflicts().iter().any(|detail| {
+            detail.record_id == id_a
+                && detail.current_version == updated.record_version
+                && detail.current_revision == purged.vault_revision
+        }),
+        "conflict detail must carry the real current version and revision"
+    );
+    assert_eq!(engine.status(), SyncStatus::Ready);
+    assert_eq!(engine.revision(), Some(6));
+    assert!(
+        engine
+            .with_vault(|v| {
+                v.record_version(id_a) == Some(1)
+                    && v.entry(&id_a)
+                        .is_some_and(|entry| entry.payload().title == "entry-0")
+            })
+            .expect("loaded vault after the conflict")
+    );
+    assert_eq!(
+        pg_sync_store_bytes(&store).as_slice(),
+        checkpoint_before_conflict.as_slice()
+    );
+
+    // Re-read the authoritative record and rebuild the edit on version 2.
+    let (current_record, decoded) = read_current_record(&client, &token, &keys, id_a)
+        .await
+        .expect("re-read the current record after the conflict");
+    assert_eq!(current_record.record_version, updated.record_version);
+    let mut reread_payload = match decoded {
+        DecodedRecord::Entry(payload) => payload,
+        other => panic!("re-read record is not an entry: {other:?}"),
+    };
+    assert_eq!(reread_payload.title, "entry-a-v2");
+    assert_eq!(reread_payload.id, encode_id_hex(&id_a));
+
+    // The first incremental sync still lands on revision 9 and applies the
+    // writer's A v2 plus F and the B purge.
+    let report = engine
+        .sync_incremental()
+        .await
+        .expect("incremental sync after F, the A update and the B purge");
+    assert!(!report.full_sync);
+    assert_eq!(report.applied_revision, 9);
+    assert_eq!(report.deduplicated, 0);
+    assert_eq!(report.records, 3);
+    assert!(
+        engine
+            .with_vault(|v| {
+                v.applied_revision() == 9
+                    && v.entry(&id_f).is_some_and(|entry| entry.record_version() == 1)
+                    && v.entry(&id_a).is_some_and(|entry| {
+                        entry.record_version() == 2 && entry.payload().title == "entry-a-v2"
+                    })
+                    && v.entry(&id_b).is_none()
+                    && v.tombstone(&id_b)
+                        .is_some_and(|tombstone| tombstone.record_version() == 2)
+            })
+            .expect("loaded vault after the incremental sync")
+    );
+    let checkpoint = pg_sync_checkpoint(&store).expect("checkpoint after the incremental sync");
+    assert_eq!(checkpoint.applied_revision(), 9);
+    assert_eq!(checkpoint.record_version(MANIFEST_RECORD_ID), Some(1));
+    assert_eq!(checkpoint.record_version(id_a), Some(2));
+    assert_eq!(checkpoint.record_version(id_b), Some(2));
+    assert_eq!(checkpoint.record_version(id_f), Some(1));
+
+    // Retry the re-read payload from version 2 to version 3.
+    reread_payload.title = "entry-a-reread-v3".to_owned();
+    reread_payload.updated = 300;
+    let retried = PreparedMutation::prepare_entry(
+        &keys,
+        &reread_payload,
+        current_record.record_version,
+        1,
+    )
+    .expect("prepare re-read entry mutation");
+    let retried = match retried
+        .submit(&client, &token)
+        .await
+        .expect("submit re-read entry mutation against PostgreSQL")
+    {
+        WriteOutcome::Applied(MutationResult::Single(response)) => response,
+        other => panic!("re-read entry mutation was not applied: {other:?}"),
+    };
+    assert_eq!(retried.record_version, current_record.record_version + 1);
+    assert_eq!(retried.vault_revision, purged.vault_revision + 1);
+
+    let report = engine
+        .sync_incremental()
+        .await
+        .expect("incremental sync after the re-read rewrite");
+    assert!(!report.full_sync);
+    assert_eq!(report.applied_revision, retried.vault_revision);
+    assert_eq!(report.deduplicated, 0);
+    assert_eq!(report.records, 1);
+    assert!(
+        engine
+            .with_vault(|v| {
+                v.record_version(id_a) == Some(3)
+                    && v.entry(&id_a)
+                        .is_some_and(|entry| entry.payload().title == "entry-a-reread-v3")
+                    && v.tombstone(&id_b).is_some()
+                    && v.entry(&id_f).is_some()
+            })
+            .expect("loaded vault after the re-read rewrite")
+    );
+    let checkpoint = pg_sync_checkpoint(&store).expect("checkpoint after the re-read rewrite");
+    assert_eq!(checkpoint.applied_revision(), retried.vault_revision);
+    assert_eq!(checkpoint.record_version(id_a), Some(3));
+    assert_eq!(checkpoint.record_version(id_b), Some(2));
+
+    // The stale engine applies the writer's A v2 and the re-read A v3 in one
+    // delta stream from revision 6, exercising consecutive record versions.
+    let stale_report = stale_engine
+        .sync_incremental()
+        .await
+        .expect("stale engine catches up in one delta");
+    assert!(!stale_report.full_sync);
+    assert_eq!(stale_report.applied_revision, retried.vault_revision);
+    assert_eq!(stale_report.records, 4);
+    assert_eq!(stale_report.deduplicated, 0);
+    assert_eq!(stale_report.pages, 1);
+    assert!(
+        stale_engine
+            .with_vault(|v| {
+                v.record_version(id_a) == Some(3)
+                    && v.entry(&id_a)
+                        .is_some_and(|entry| entry.payload().title == "entry-a-reread-v3")
+                    && v.tombstone(&id_b)
+                        .is_some_and(|tombstone| tombstone.record_version() == 2)
+                    && v.entry(&id_f).is_some()
+            })
+            .expect("loaded vault after the stale catch-up")
+    );
+
+    // A fresh engine sees the final server state and must match the live
+    // engine byte-for-byte: same Manifest, every entry, every tombstone and
+    // the complete checkpoint version map.
+    let summary = client
+        .get_current_vault(&token)
+        .await
+        .expect("final vault summary");
+    let fresh_store: Arc<MemorySyncStateStore> = Arc::new(MemorySyncStateStore::new());
+    let fresh = SyncEngine::new(
+        manager.clone(),
+        fresh_store.clone(),
+        pg_sync_engine_config(3),
+    )
+    .expect("fresh sync engine");
+    let report = fresh
+        .full_sync()
+        .await
+        .expect("fresh engine full snapshot sync");
+    assert!(report.full_sync);
+    assert_eq!(report.applied_revision, summary.current_revision);
+    assert_eq!(engine.revision(), Some(summary.current_revision));
+    assert!(
+        fresh
+            .with_vault(|v| {
+                v.entry_count() == 5
+                    && v.tombstone_count() == 1
+                    && v.entry(&id_a).is_some_and(|entry| {
+                        entry.record_version() == 3 && entry.payload().title == "entry-a-reread-v3"
+                    })
+                    && v.entry(&id_b).is_none()
+                    && v.tombstone(&id_b)
+                        .is_some_and(|tombstone| tombstone.record_version() == 2)
+                    && v.entry(&id_f).is_some()
+            })
+            .expect("loaded vault from the fresh engine")
+    );
+    let fresh_fingerprint = pg_sync_fingerprint(&fresh);
+    assert_eq!(fresh_fingerprint, pg_sync_fingerprint(&engine));
+    assert_eq!(fresh_fingerprint, pg_sync_fingerprint(&stale_engine));
+    assert_eq!(fresh_fingerprint.entries.len(), 5);
+    assert_eq!(fresh_fingerprint.tombstones.len(), 1);
+    assert_eq!(
+        fresh_fingerprint
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>(),
+        {
+            let mut expected = entry_ids
+                .iter()
+                .copied()
+                .filter(|id| *id != id_b)
+                .collect::<Vec<_>>();
+            expected.push(id_f);
+            expected.sort_unstable();
+            expected
+        }
+    );
+    let engine_checkpoint = pg_sync_checkpoint(&store).expect("live engine checkpoint");
+    let fresh_checkpoint = pg_sync_checkpoint(&fresh_store).expect("fresh engine checkpoint");
+    assert_eq!(fresh_checkpoint, engine_checkpoint);
+    assert_eq!(fresh_checkpoint.applied_revision(), summary.current_revision);
+    assert_eq!(fresh_checkpoint.record_count(), 7);
+    assert_eq!(fresh_checkpoint.record_version(MANIFEST_RECORD_ID), Some(1));
+    assert_eq!(fresh_checkpoint.record_version(id_a), Some(3));
+    assert_eq!(fresh_checkpoint.record_version(id_b), Some(2));
+    assert_eq!(fresh_checkpoint.record_version(id_f), Some(1));
+
+    drop(fresh);
+    drop(stale_engine);
+    drop(engine);
+    drop(manager);
+    drop(keys);
+    drop(client);
+    drop(server);
+    backend.close().await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_sync_engine_restore_and_snapshot_required_fallback() {
+    let Some(db) = create_test_database().await else {
+        return;
+    };
+    let log_dir = temp_log_dir("sync-engine-restore");
+    let setup = setup_bytes();
+    let backend = connect_backend(&db.url, &log_dir, &setup).await;
+    let router = build_router(&backend);
+    let server = TestServer::start(router.clone()).await;
+    let client = RemoteClient::from_url(
+        &format!("http://{}", server.addr),
+        pg_loopback_config(),
+    )
+    .expect("remote client for the PostgreSQL restore test");
+    let pool = PgPool::connect(&db.url)
+        .await
+        .expect("connect verification pool for the restore test");
+    let username = "PgSyncRestoreUser";
+    let vault_id = pg_sync_setup_empty(&client, username).await;
+
+    let manager = SessionManager::new(client.clone(), None, false);
+    manager
+        .login_with_password(
+            username,
+            SlotType::Master,
+            PASSWORD,
+            "pg-sync-restore-device",
+            "PG Sync Restore Device",
+        )
+        .await
+        .expect("master login against PostgreSQL");
+    let token = manager
+        .access_token()
+        .expect("access token after login")
+        .expose_secret()
+        .to_owned();
+    let keys = manager.copy_vault_keys().expect("vault keys after login");
+
+    // Two entries land at revisions 2 and 3.
+    let id_a = random_array::<ID_LEN>().expect("entry id a");
+    let id_b = random_array::<ID_LEN>().expect("entry id b");
+    let first = pg_sync_write_entry(&client, &token, &keys, id_a, "entry-a", 0).await;
+    assert_eq!(first.vault_revision, 2);
+    let second = pg_sync_write_entry(&client, &token, &keys, id_b, "entry-b", 0).await;
+    assert_eq!(second.vault_revision, 3);
+
+    let store: Arc<MemorySyncStateStore> = Arc::new(MemorySyncStateStore::new());
+    let engine = SyncEngine::new(manager.clone(), store.clone(), pg_sync_engine_config(10))
+        .expect("sync engine for the restore test");
+    let report = engine.full_sync().await.expect("initial full sync");
+    assert!(report.full_sync);
+    assert_eq!(report.applied_revision, 3);
+    assert_eq!(engine.status(), SyncStatus::Ready);
+    assert!(engine.with_vault(|v| v.entry_count() == 2).unwrap());
+    let baseline = pg_sync_store_bytes(&store);
+    let baseline_checkpoint = pg_sync_checkpoint(&store).expect("baseline checkpoint");
+    assert_eq!(baseline_checkpoint.applied_revision(), 3);
+    assert_eq!(baseline_checkpoint.record_count(), 3);
+    let baseline_fingerprint = pg_sync_fingerprint(&engine);
+    assert_eq!(baseline_fingerprint.entries.len(), 2);
+    assert!(baseline_fingerprint.tombstones.is_empty());
+    assert_eq!(
+        baseline_fingerprint.manifest.as_ref().map(|m| m.version),
+        Some(1)
+    );
+
+    // A server-side restore epoch change must require explicit confirmation.
+    let old_epoch = engine.restore_epoch().expect("restore epoch after full sync");
+    let new_epoch = random_array::<ID_LEN>().expect("new restore epoch");
+    assert_ne!(old_epoch, new_epoch);
+    sqlx::query("UPDATE vaults SET restore_epoch = $1 WHERE id = $2")
+        .bind(new_epoch.as_slice())
+        .bind(vault_id.as_slice())
+        .execute(&pool)
+        .await
+        .expect("rotate the real restore epoch");
+
+    assert!(matches!(
+        engine.sync_incremental().await,
+        Err(SyncError::RestoreRequired)
+    ));
+    assert_eq!(engine.status(), SyncStatus::RestoreRequired);
+    let requirement = engine
+        .restore_requirement()
+        .expect("restore requirement after the epoch change");
+    assert_eq!(requirement.reason, RestoreReason::RestoreEpochChanged);
+    assert_eq!(requirement.stored_restore_epoch, old_epoch);
+    assert_eq!(requirement.observed_restore_epoch, new_epoch);
+    assert_eq!(requirement.stored_applied_revision, 3);
+    assert_eq!(requirement.observed_revision, 3);
+    assert_eq!(
+        pg_sync_fingerprint(&engine),
+        baseline_fingerprint,
+        "RestoreRequired must not change any part of the in-memory document"
+    );
+    assert_eq!(pg_sync_store_bytes(&store).as_slice(), baseline.as_slice());
+
+    // A full sync while RestoreRequired is rejected without auto-accepting.
+    assert!(matches!(
+        engine.full_sync().await,
+        Err(SyncError::RestoreRequired)
+    ));
+    assert_eq!(engine.status(), SyncStatus::RestoreRequired);
+    assert!(engine.restore_requirement().is_some());
+    assert_eq!(pg_sync_fingerprint(&engine), baseline_fingerprint);
+    assert_eq!(pg_sync_store_bytes(&store).as_slice(), baseline.as_slice());
+
+    let accepted = engine
+        .accept_restore_snapshot()
+        .await
+        .expect("accept the restore snapshot");
+    assert!(accepted.full_sync);
+    assert_eq!(accepted.applied_revision, 3);
+    assert_eq!(engine.status(), SyncStatus::Ready);
+    assert_eq!(engine.restore_epoch(), Some(new_epoch));
+    assert!(engine.restore_requirement().is_none());
+    assert!(engine.with_vault(|v| v.entry_count() == 2).unwrap());
+    let accepted_fingerprint = pg_sync_fingerprint(&engine);
+    let expected_after_accept = PgSyncFingerprint {
+        applied_revision: baseline_fingerprint.applied_revision,
+        restore_epoch: new_epoch,
+        min_retained_revision: baseline_fingerprint.min_retained_revision,
+        manifest: baseline_fingerprint.manifest.clone(),
+        entries: baseline_fingerprint.entries.clone(),
+        tombstones: baseline_fingerprint.tombstones.clone(),
+    };
+    assert_eq!(
+        accepted_fingerprint, expected_after_accept,
+        "accepted restore must rebuild exactly the same records under the new epoch"
+    );
+    let accepted_checkpoint = pg_sync_checkpoint(&store).expect("accepted checkpoint");
+    assert_eq!(accepted_checkpoint.restore_epoch(), new_epoch);
+    assert_eq!(accepted_checkpoint.applied_revision(), 3);
+
+    // A same-binding checkpoint beyond the observed head requires a restore.
+    let info = engine.session().info().expect("session info for the checkpoint");
+    let highwater = SyncCheckpoint::new(
+        accepted_checkpoint.origin().to_owned(),
+        info.account_id,
+        info.vault_id,
+        info.key_version,
+        info.password_generation,
+        info.recovery_generation,
+        accepted_checkpoint.restore_epoch(),
+        accepted_checkpoint.applied_revision() + 10,
+        accepted_checkpoint.record_versions().clone(),
+    )
+    .expect("high-water checkpoint variant");
+    let highwater_bytes = highwater.encode().expect("encode high-water checkpoint").to_vec();
+    let rollback_store: Arc<MemorySyncStateStore> = Arc::new(MemorySyncStateStore::new());
+    rollback_store
+        .store(highwater_bytes.as_slice())
+        .expect("store high-water checkpoint");
+    let rollback = SyncEngine::new(
+        manager.clone(),
+        rollback_store.clone(),
+        pg_sync_engine_config(10),
+    )
+    .expect("rollback sync engine");
+    assert!(matches!(
+        rollback.full_sync().await,
+        Err(SyncError::RestoreRequired)
+    ));
+    assert_eq!(rollback.status(), SyncStatus::RestoreRequired);
+    let requirement = rollback
+        .restore_requirement()
+        .expect("high-water restore requirement");
+    assert_eq!(requirement.reason, RestoreReason::RevisionRegression);
+    assert_eq!(
+        requirement.stored_applied_revision,
+        highwater.applied_revision()
+    );
+    assert_eq!(requirement.observed_revision, 3);
+    assert!(requirement.stored_applied_revision > requirement.observed_revision);
+    assert_eq!(
+        rollback_store
+            .load()
+            .expect("load high-water checkpoint")
+            .expect("high-water checkpoint is present")
+            .as_slice(),
+        highwater_bytes.as_slice()
+    );
+    let recovered = rollback
+        .accept_restore_snapshot()
+        .await
+        .expect("accept the high-water restore");
+    assert!(recovered.full_sync);
+    assert_eq!(recovered.applied_revision, 3);
+    assert_eq!(rollback.status(), SyncStatus::Ready);
+    let restored_fingerprint = pg_sync_fingerprint(&rollback);
+
+    // The server retention floor forces a snapshot fallback.
+    let id_c = random_array::<ID_LEN>().expect("entry id c");
+    let third = pg_sync_write_entry(&client, &token, &keys, id_c, "entry-c", 0).await;
+    assert_eq!(third.vault_revision, 4);
+    sqlx::query("UPDATE vaults SET min_retained_revision = $1 WHERE id = $2")
+        .bind(4_i64)
+        .bind(vault_id.as_slice())
+        .execute(&pool)
+        .await
+        .expect("advance the real retention floor");
+    let before_snapshot = pg_sync_store_bytes(&rollback_store);
+
+    assert!(matches!(
+        rollback.sync_incremental().await,
+        Err(SyncError::SnapshotRequired)
+    ));
+    assert_eq!(rollback.status(), SyncStatus::SnapshotRequired);
+    assert_eq!(
+        pg_sync_fingerprint(&rollback),
+        restored_fingerprint,
+        "SnapshotRequired must not change any part of the in-memory document"
+    );
+    assert_eq!(
+        pg_sync_store_bytes(&rollback_store).as_slice(),
+        before_snapshot.as_slice()
+    );
+    assert_eq!(
+        pg_sync_checkpoint(&rollback_store)
+            .expect("checkpoint after the snapshot-required delta")
+            .applied_revision(),
+        3
+    );
+
+    let snapshot_report = rollback
+        .sync_once()
+        .await
+        .expect("sync_once rebuilds from a full snapshot");
+    assert!(snapshot_report.full_sync);
+    assert_eq!(snapshot_report.applied_revision, 4);
+    assert_eq!(rollback.status(), SyncStatus::Ready);
+    assert!(
+        rollback
+            .with_vault(|v| v.applied_revision() == 4 && v.entry_count() == 3)
+            .expect("loaded vault after the snapshot fallback")
+    );
+    let fallback_fingerprint = pg_sync_fingerprint(&rollback);
+    assert_eq!(fallback_fingerprint.applied_revision, 4);
+    assert_eq!(fallback_fingerprint.entries.len(), 3);
+    assert_eq!(fallback_fingerprint.tombstones, restored_fingerprint.tombstones);
+    for restored_entry in &restored_fingerprint.entries {
+        assert!(
+            fallback_fingerprint
+                .entries
+                .iter()
+                .any(|entry| entry == restored_entry),
+            "snapshot fallback must preserve every previously synchronized entry"
+        );
+    }
+    assert!(
+        fallback_fingerprint
+            .entries
+            .iter()
+            .any(|entry| entry.id == id_c && entry.version == 1 && entry.title == "entry-c")
+    );
+    let final_checkpoint =
+        pg_sync_checkpoint(&rollback_store).expect("checkpoint after the snapshot fallback");
+    assert_eq!(final_checkpoint.applied_revision(), 4);
+    assert_eq!(final_checkpoint.record_count(), 4);
+    assert_eq!(final_checkpoint.record_version(MANIFEST_RECORD_ID), Some(1));
+    assert_eq!(final_checkpoint.record_version(id_c), Some(1));
+
+    // Accepting a restore is rejected once the engine is Ready again.
+    assert!(matches!(
+        rollback.accept_restore_snapshot().await,
+        Err(SyncError::State(_))
+    ));
+
+    pool.close().await;
+    drop(rollback);
+    drop(engine);
+    drop(manager);
+    drop(keys);
+    drop(client);
     drop(server);
     backend.close().await;
     let _ = std::fs::remove_dir_all(&log_dir);

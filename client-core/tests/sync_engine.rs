@@ -3605,7 +3605,14 @@ async fn realtime_ws_ticket_and_connect_failures_use_new_tickets_and_recover() {
     assert!(first_auth.starts_with("Bearer "));
     assert!(second_auth.starts_with("Bearer "));
     assert_ne!(first_auth, second_auth, "a fresh ticket must be used");
-    assert_eq!(engine.status(), SyncStatus::Ready);
+    assert!(
+        wait_until(
+            || engine.status() == SyncStatus::Ready,
+            Duration::from_secs(3)
+        )
+        .await,
+        "engine did not leave Reconnecting after the post-reconnect catch-up poll"
+    );
 
     let id = unique_record_id(0);
     put_new_entry(&vault, id, "after-reconnect", 1).await;

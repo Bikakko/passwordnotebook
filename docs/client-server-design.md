@@ -1148,6 +1148,7 @@ PasswordNotebook-rs/
 - access token 为不透明随机值且仅存哈希，账号级 `session_epoch` 递增 O(1) 使旧 token 失效；墓碑集合拒收低版本重放；DPAPI 锁定策略与安全设置拆分回归。
 - 通知只在提交后发生；通知丢失/乱序/自己推送先到/token 过期可恢复，WS 票据不出现在 URL 或日志。
 - 合法数据库回滚生成 restore epoch；已有高水位客户端不会永久卡死，也不会未经用户确认自动接受旧快照。
+- 客户端 `SyncEngine` 与真实 PostgreSQL 组合覆盖：严格 v1 Manifest 建立空库后，多页全量快照与增量在真实服务端上核对条目/墓碑/Manifest 版本、游标与本地检查点；`PreparedMutation` 版本冲突必须返回类型化 409，随后 `read_current_record`（`get_record` 完整流程）重读当前密文并按新版本重试成功；`restore_epoch` 变更使全量/增量进入 `RestoreRequired` 且整份文档（Manifest、全部条目与墓碑、密文与应用修订）和检查点逐字节不变，只有显式 `accept_restore_snapshot` 才重建；同绑定高水位高于服务端 head 触发 `RevisionRegression`；抬高 `min_retained_revision` 使增量返回 `snapshot_required` 并由同步入口安全回退全量，失败阶段整份文档与检查点不变；新建引擎的全量结果必须与增量引擎的完整文档指纹及完整检查点版本表一致。
 - 服务端日志按 UTC 日切分、7 天保留窗口清理且不误删无关文件、JSON 保留字段不可被业务字段覆盖，日志中不得出现密码、OPAQUE 消息、会话令牌、密钥材料、密文正文或条目明文。
 - 一期不包含 DEK 轮换测试或上线承诺；其二期测试另行立项。
 
