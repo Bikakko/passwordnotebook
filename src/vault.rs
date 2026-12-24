@@ -32,8 +32,15 @@ pub struct VaultService {
     /// 所以不靠各个 API 自己回滚(那要各自克隆一份文档),而是如实把这个状态标记出来,
     /// 让界面在状态栏持续提示,并在锁定/退出这类**真的会丢内存**的动作前拦一下。
     dirty: bool,
+    /// 在线模式的只读镜像标记。
+    ///
+    /// Win32 层有约 94 处 `vault.*` 同步读调用,逐处改成异步不现实。在线模式下
+    /// 由后台事件把 `SyncedVault` 映射成 `Document` 写进 `document`(不额外复制),
+    /// 读接口照旧走内存;**所有本地写接口在镜像模式下都返回
+    /// [`VaultError::ReadOnly`]** —— 写入只能经后台草稿命令完成,失败也绝不可
+    /// 退化成整库本地覆盖。
+    online_mirror: bool,
 }
-
 impl Default for VaultService {
     fn default() -> Self {
         Self::new()
@@ -49,12 +56,61 @@ impl VaultService {
             path: None,
             unlocked_with_recovery: false,
             dirty: false,
+            online_mirror: false,
         }
     }
 
     // ---------- 状态 ----------
 
+    /// 在线镜像模式:文档来自远端同步,本地写接口一律只读。
+    pub fn is_online_mirror(&self) -> bool {
+        self.online_mirror
+    }
+
+    /// 安装/替换在线镜像文档(由后台事件在 UI 线程调用)。
+    ///
+    /// 同时清掉 `dirty`:镜像不是本地未落盘改动,锁定/退出前不该拦用户。
+    pub fn install_online_mirror(&mut self, document: Document) {
+        self.online_mirror = true;
+        self.document = Some(document);
+        self.dek = None;
+        self.file = None;
+        // 清掉本地库路径:在线镜像不是本地库,path() 若残留会误导界面的
+        // 「数据库路径」显示,并让导出/导入的防覆盖检查以为这里有本地库。
+        self.path = None;
+        self.unlocked_with_recovery = false;
+        self.dirty = false;
+    }
+
+    /// 清空在线镜像并回到「锁定」形态(不改磁盘文件)。
+    ///
+    /// 只在当前确实是**在线镜像**时才动状态:若本地库正解锁(online_mirror 为假),
+    /// 一条迟到的在线失败/锁定事件调用这里绝不能把已解锁的本地文档连同 DEK 一起
+    /// 清掉。
+    pub fn clear_online_mirror(&mut self) {
+        if !self.online_mirror {
+            return;
+        }
+        self.online_mirror = false;
+        self.document = None;
+        self.dek = None;
+        self.file = None;
+        self.path = None;
+        self.unlocked_with_recovery = false;
+        self.dirty = false;
+    }
+
+    fn reject_online_write(&self) -> Result<()> {
+        if self.online_mirror {
+            return Err(VaultError::ReadOnly);
+        }
+        Ok(())
+    }
+
     pub fn is_unlocked(&self) -> bool {
+        if self.online_mirror {
+            return self.document.is_some();
+        }
         self.dek.is_some() && self.document.is_some() && self.file.is_some()
     }
 
@@ -79,7 +135,9 @@ impl VaultService {
         self.dek = None;
         self.document = None;
         self.file = None;
+        self.path = None;
         self.unlocked_with_recovery = false;
+        self.online_mirror = false;
         // 内存里的改动已经随 document 一起没了,标记要一起清掉,
         // 否则重新解锁后会误报一条根本不存在的内容。
         self.dirty = false;
@@ -232,6 +290,7 @@ impl VaultService {
         self.unlocked_with_recovery = via_recovery;
         // 刚从磁盘读出来,内存与磁盘天然一致。
         self.dirty = false;
+        self.online_mirror = false;
     }
 
     fn adopt(&mut self, path: &Path, file: VaultFile, dek: Zeroizing<Vec<u8>>, via_recovery: bool) -> Result<()> {
@@ -250,6 +309,7 @@ impl VaultService {
     // ---------- 保存 ----------
 
     pub fn save(&mut self) -> Result<()> {
+        self.reject_online_write()?;
         let path = self.path.clone().ok_or(VaultError::Locked)?;
         let file = self.file.as_mut().ok_or(VaultError::Locked)?;
         let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
@@ -366,6 +426,7 @@ impl VaultService {
     // ---------- 登录密码 ----------
 
     pub fn change_master_password(&mut self, current: &str, new: &str) -> Result<()> {
+        self.reject_online_write()?;
         let path = self.path.clone().ok_or(VaultError::Locked)?;
         if !Self::verify_master_password(&path, current)? {
             return Err(VaultError::WrongSecret("当前登录密码不正确。"));
@@ -384,6 +445,7 @@ impl VaultService {
     /// 空闲锁定与锁屏事件都会因 `mode != Unlocked` 而跳过 `vault.lock()`,
     /// 明文 DEK 会一直留到进程退出。
     pub fn reset_master_password(&mut self, new: &str) -> Result<()> {
+        self.reject_online_write()?;
         let result = self.reset_master_password_inner(new);
         if result.is_err() {
             self.lock();
@@ -398,6 +460,7 @@ impl VaultService {
 
     /// 重新生成恢复码,返回新码(旧码立即失效;返回值为 Zeroizing 容器)。
     pub fn regenerate_recovery_code(&mut self) -> Result<Zeroizing<String>> {
+        self.reject_online_write()?;
         self.flush_pending_before_slot_write();
 
         let code = recovery::generate()?;
@@ -494,6 +557,7 @@ impl VaultService {
         entry.updated = entry.created;
         entry.deleted = None;
 
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         normalize_category(&mut document.categories, &mut entry.category);
         normalize_tags(&mut document.tags, &mut entry.tags);
@@ -502,6 +566,7 @@ impl VaultService {
     }
 
     pub fn update_entry(&mut self, mut entry: Entry) -> Result<()> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         // 先确认目标存在,再做分类/标签规范化:NotFound 时不能把新标签/分类留在内存里。
         let target_index = document
@@ -530,6 +595,7 @@ impl VaultService {
 
     pub fn move_to_bin(&mut self, id: &str) -> Result<()> {
         let now = now_secs();
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         let target = document
             .entries
@@ -544,6 +610,7 @@ impl VaultService {
     /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
     pub fn move_entries_to_bin(&mut self, ids: &[String]) -> Result<usize> {
         let now = now_secs();
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         if ids.is_empty() {
             return Ok(0);
@@ -563,6 +630,7 @@ impl VaultService {
     }
 
     pub fn restore_from_bin(&mut self, id: &str) -> Result<()> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         let target = document
             .entries
@@ -576,6 +644,7 @@ impl VaultService {
     /// 批量从回收站恢复(仅处理回收站条目,单次落盘),返回实际恢复的条数。
     /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
     pub fn restore_entries_from_bin(&mut self, ids: &[String]) -> Result<usize> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         if ids.is_empty() {
             return Ok(0);
@@ -600,6 +669,7 @@ impl VaultService {
     /// 允许绕过「先删除、再彻底删除」的产品语义直接抹掉活跃条目。
     /// 未知 id 维持「无事发生」的旧行为。
     pub fn purge(&mut self, id: &str) -> Result<()> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         if document.entries.iter().any(|e| e.id == id && !e.is_deleted()) {
             return Err(VaultError::Invalid("彻底删除只对回收站中的条目生效。".into()));
@@ -613,6 +683,7 @@ impl VaultService {
     /// 若传入 id 中包含任意活跃条目,整体拒绝且不做任何修改。
     /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
     pub fn purge_entries(&mut self, ids: &[String]) -> Result<usize> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         if ids.is_empty() {
             return Ok(0);
@@ -640,6 +711,7 @@ impl VaultService {
     /// 不复制条目密码/API 密钥。未解锁时(含空列表)统一返回 `VaultError::Locked`。
     pub fn move_entries_to_category(&mut self, ids: &[String], category: &str) -> Result<usize> {
         let now = now_secs();
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         if ids.is_empty() {
             return Ok(0);
@@ -674,6 +746,7 @@ impl VaultService {
     }
 
     pub fn empty_bin(&mut self) -> Result<()> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         document.entries.retain(|e| !e.is_deleted());
         self.commit_in_place()
@@ -729,6 +802,7 @@ impl VaultService {
             categories,
             tags,
         } = incoming.into();
+        self.reject_online_write()?;
         let mut draft = self.document.as_ref().ok_or(VaultError::Locked)?.clone();
         let mut outcome = ImportOutcome::default();
         let now = now_secs();
@@ -855,6 +929,7 @@ impl VaultService {
 
     pub fn add_category(&mut self, name: &str) -> Result<()> {
         let name = trimmed_name(name)?;
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         reject_duplicate(&document.categories, name, "该分类已存在。")?;
         document.categories.push(name.to_string());
@@ -868,6 +943,7 @@ impl VaultService {
             return Ok(());
         }
 
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         // 排除旧名自身:允许仅大小写变更(Work → work),但拒绝与其它分类撞名
         // (同时检查列表与条目独有名称,防止静默合并)。
@@ -896,6 +972,7 @@ impl VaultService {
     /// 删除分类;用到它的条目退回「未分类」。
     pub fn remove_category(&mut self, name: &str) -> Result<()> {
         let name = name.trim();
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         document
             .categories
@@ -911,6 +988,7 @@ impl VaultService {
     pub fn add_tag(&mut self, name: &str) -> Result<()> {
         let name = trimmed_name(name)?;
         reject_tag_separators(name)?;
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         reject_duplicate(&document.tags, name, "该标签已存在。")?;
         document.tags.push(name.to_string());
@@ -925,6 +1003,7 @@ impl VaultService {
             return Ok(());
         }
 
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         // 与分类同口径:允许仅大小写变更,排除旧名自身后再查重(含条目独有标签)。
         let all_tags: Vec<String> = document
@@ -959,6 +1038,7 @@ impl VaultService {
     /// 删除标签;同时把它从所有条目上摘掉。
     pub fn remove_tag(&mut self, name: &str) -> Result<()> {
         let name = name.trim();
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         document
             .tags
@@ -971,6 +1051,7 @@ impl VaultService {
 
     /// 更新库内的设置(设置与条目一起加密保存)。
     pub fn update_settings(&mut self, settings: crate::model::Settings) -> Result<()> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         document.settings = settings;
         self.commit_in_place()
@@ -978,6 +1059,9 @@ impl VaultService {
 
     /// 清理回收站中超过保留期的条目,返回删除数量。
     pub fn purge_expired_bin_entries(&mut self, retention_days: i64) -> Result<usize> {
+        // 在线镜像下写接口一律 ReadOnly:先拒绝,再谈保留期,免得和其他写接口
+        // 行为不一致(只有这里会在 retention<=0 时静默返回 Ok(0))。
+        self.reject_online_write()?;
         if retention_days <= 0 {
             return Ok(0);
         }
@@ -991,6 +1075,7 @@ impl VaultService {
     /// 清理删除时间早于 `cutoff`(Unix 秒)的回收站条目。
     pub fn purge_bin_entries_older_than(&mut self, cutoff: i64) -> Result<usize> {
         let removed = {
+            self.reject_online_write()?;
             let document = self.document.as_mut().ok_or(VaultError::Locked)?;
             let before = document.entries.len();
             document
@@ -1009,6 +1094,7 @@ impl VaultService {
 
     /// 切换条目的收藏状态,返回切换后的值。
     pub fn toggle_favorite(&mut self, id: &str) -> Result<bool> {
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         let target = document
             .entries
@@ -1026,6 +1112,7 @@ impl VaultService {
     /// 未解锁时(含空列表)统一返回 `VaultError::Locked`。
     pub fn set_favorites(&mut self, ids: &[String], favorite: bool) -> Result<usize> {
         let now = now_secs();
+        self.reject_online_write()?;
         let document = self.document.as_mut().ok_or(VaultError::Locked)?;
         if ids.is_empty() {
             return Ok(0);
@@ -1119,7 +1206,7 @@ fn write_document(file: &mut VaultFile, dek: &[u8], path: &Path, document: &Docu
 }
 
 /// 名称校验:去首尾空白,空名称按统一文案报错。返回去空白后的名字。
-fn trimmed_name(name: &str) -> Result<&str> {
+pub(crate) fn trimmed_name(name: &str) -> Result<&str> {
     let name = name.trim();
     if name.is_empty() {
         return Err(VaultError::Invalid("名称不能为空。".into()));
@@ -1138,7 +1225,7 @@ fn trimmed_name(name: &str) -> Result<&str> {
 ///   导入进来的;在这里拦会让这类条目**完全无法保存**,比留着坏标签更糟。
 ///
 /// 兜底在导出侧:含这种标签时 CSV 导出直接报错,不会悄悄把它们拆散。
-fn reject_tag_separators(name: &str) -> Result<()> {
+pub(crate) fn reject_tag_separators(name: &str) -> Result<()> {
     if crate::export_import::tag_name_breaks_csv(name) {
         return Err(VaultError::Invalid(
             "标签名不能包含 ; | 或换行（导出为 CSV 时会被拆成多个标签）。".into(),
@@ -1148,7 +1235,7 @@ fn reject_tag_separators(name: &str) -> Result<()> {
 }
 
 /// 列表里已有同名项(ASCII 大小写不敏感)则按调用方给的文案报错。
-fn reject_duplicate(names: &[String], name: &str, message: &str) -> Result<()> {
+pub(crate) fn reject_duplicate(names: &[String], name: &str, message: &str) -> Result<()> {
     if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return Err(VaultError::Invalid(message.into()));
     }

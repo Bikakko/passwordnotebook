@@ -12,6 +12,8 @@ pub enum VaultError {
     WrongSecret(&'static str),
     /// 处于锁定状态。
     Locked,
+    /// 在线模式下只能通过后台命令写入，本地写接口一律拒绝。
+    ReadOnly,
     /// 找不到目标条目。
     NotFound,
     /// 输入不合法。
@@ -26,6 +28,10 @@ impl fmt::Display for VaultError {
             VaultError::Crypto(m) => write!(f, "{m}"),
             VaultError::WrongSecret(m) => write!(f, "{m}"),
             VaultError::Locked => write!(f, "密码本已锁定。"),
+            VaultError::ReadOnly => write!(
+                f,
+                "在线模式下不能在本地直接修改，请通过同步命令操作。"
+            ),
             VaultError::NotFound => write!(f, "找不到该条目。"),
             VaultError::Invalid(m) => write!(f, "{m}"),
         }

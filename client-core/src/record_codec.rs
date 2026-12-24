@@ -47,7 +47,7 @@ impl Default for SharedSettings {
 /// Field names and types mirror the local `.pkk` `Entry` JSON, with explicit
 /// schema metadata and no legacy missing-field defaults. The type is
 /// deliberately not `Clone`; `Debug` never prints `password` or `api_key`.
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub struct EntryPayload {
     pub schema_version: u16,
     pub record_kind: RecordKind,
@@ -86,6 +86,32 @@ impl EntryPayload {
     /// Decodes the plaintext `id` field into its 16-byte record identifier.
     pub fn record_id(&self) -> Result<[u8; ID_LEN], ClientError> {
         decode_id_hex(&self.id).map_err(|_| ClientError::Protocol(ProtocolError::InvalidRecord))
+    }
+
+    /// Copies only the fields a local edit may change onto this payload.
+    ///
+    /// Identity, creation time, revision timestamp and recycle-bin state are
+    /// server-owned and stay untouched; callers set `updated` explicitly.
+    pub fn apply_editable_fields_from(&mut self, source: &EntryPayload) {
+        self.title = source.title.clone();
+        self.username = source.username.clone();
+        self.password = Zeroizing::new(source.password.as_str().to_owned());
+        self.url = source.url.clone();
+        self.api_key = Zeroizing::new(source.api_key.as_str().to_owned());
+        self.api_endpoint = source.api_endpoint.clone();
+        self.notes = source.notes.clone();
+        self.category = source.category.clone();
+        self.tags = source.tags.clone();
+        self.favorite = source.favorite;
+    }
+
+    /// Refreshes server-owned fields from the record read back on a conflict.
+    ///
+    /// A retry must not resurrect a record another client moved to the recycle
+    /// bin, nor rewrite its creation time.
+    pub fn refresh_retained_fields_from(&mut self, current: &EntryPayload) {
+        self.created = current.created;
+        self.deleted = current.deleted;
     }
 }
 
@@ -803,6 +829,52 @@ mod tests {
         assert!(rendered.contains(REDACTED));
         assert!(!rendered.contains("secret-password"));
         assert!(!rendered.contains("secret-api-key"));
+    }
+
+    #[test]
+    fn entry_payload_field_merge_preserves_server_owned_fields() {
+        let mut base = entry_payload([9; ID_LEN]);
+        base.created = 10;
+        base.updated = 20;
+        base.deleted = Some(30);
+        let mut edit = entry_payload([8; ID_LEN]);
+        edit.title = "edited".into();
+        edit.username = "bob".into();
+        edit.password = Zeroizing::new("new-password".into());
+        edit.url = "https://new.example.test".into();
+        edit.api_key = Zeroizing::new("new-api-key".into());
+        edit.api_endpoint = "https://api.new.example.test".into();
+        edit.notes = "new-notes".into();
+        edit.category = "Personal".into();
+        edit.tags = vec!["new-tag".into()];
+        edit.favorite = true;
+        edit.created = 99;
+        edit.updated = 99;
+        edit.deleted = None;
+
+        base.apply_editable_fields_from(&edit);
+        assert_eq!(base.title, "edited");
+        assert_eq!(base.username, "bob");
+        assert_eq!(base.password.as_str(), "new-password");
+        assert_eq!(base.url, "https://new.example.test");
+        assert_eq!(base.api_key.as_str(), "new-api-key");
+        assert_eq!(base.api_endpoint, "https://api.new.example.test");
+        assert_eq!(base.notes, "new-notes");
+        assert_eq!(base.category, "Personal");
+        assert_eq!(base.tags, vec!["new-tag".to_owned()]);
+        assert!(base.favorite);
+        assert_eq!(base.id, encode_id_hex(&[9; ID_LEN]), "identity is kept");
+        assert_eq!(base.created, 10, "created is server-owned");
+        assert_eq!(base.updated, 20, "caller sets updated explicitly");
+        assert_eq!(base.deleted, Some(30), "bin state is server-owned");
+
+        let mut retry = entry_payload([9; ID_LEN]);
+        retry.created = 1;
+        retry.deleted = None;
+        retry.refresh_retained_fields_from(&base);
+        assert_eq!(retry.created, 10);
+        assert_eq!(retry.deleted, Some(30));
+        assert_eq!(retry.title, "Example", "only retained fields change");
     }
 
     #[test]

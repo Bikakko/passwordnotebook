@@ -1096,6 +1096,8 @@ fn preview_host(
             dpi,
             main: HWND::default(),
             mode,
+            online: None,
+            online_state: super::online::OnlineUiState::default(),
         });
         app::state().font = ui::create_ui_font(false, dpi);
         app::state().font_bold = ui::create_ui_font(true, dpi);

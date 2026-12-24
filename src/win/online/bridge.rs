@@ -1,0 +1,746 @@
+//! 后台线程 + 命令/事件通道 + PostMessage 桥。
+//!
+//! # 线程模型
+//!
+//! UI 线程只做两件事:`try_send` 命令、`try_recv` 事件;所有网络/TLS/WebSocket
+//! 与 Argon2 都在 `pnb-online` 线程的 current_thread 运行时里跑,UI 线程绝不
+//! `block_on`。每条命令的结果投递进事件队列后,用 `PostMessage(WM_ONLINE_NOTIFY)`
+//! 唤醒主窗口,#10c 在消息处理里循环 `try_recv` 直到队列为空。
+//!
+//! # 事件通道背压(刻意选择阻塞 send)
+//!
+//! 事件通道是 `std::sync::mpsc::sync_channel(256)`,投递用阻塞 `send`。理由:
+//! `Locked`/`Opened`/`RestoreRequired` 这类事件丢掉会让 UI 永远停在旧状态,
+//! 所以宁可背压也不丢。后台任务是 current_thread 运行时上的协作式任务,UI 卡住
+//! 时队列填满会让整个 worker 停摆 —— 这正是我们要的背压:UI 不消费就不继续
+//! 产生更多结果。要求(也是 #10c 的契约):每收到一条 `WM_ONLINE_NOTIFY` 必须
+//! 把队列清空(`while let Some(event) = bridge.try_recv()`),否则通道迟早填满。
+//!
+//! # 生命周期命令的优先级
+//!
+//! `Lock`/`Shutdown` 在命令循环里**同步**处理(不 spawn),它们先于队列里排队的
+//! Sync 生效:UI 发出 Lock 之后,先前排队的同步结果即使回传,其代次也已过期,
+//! UI 依代次过滤丢弃。`Logout` 作为独立任务运行(网络部分最长 3 秒,不能卡住
+//! 命令循环);UI 侧的锁定另有 fail-closed 同步路径(session::lock 直接调门面),
+//! 不依赖这里的命令队列。
+//!
+//! # 关闭路径
+//!
+//! [`OnlineBridge::shutdown`] / `Drop`:停实时驱动 → 已解锁则 `lock(Manual)`
+//! (清内存、保留快速解锁缓存与高水位检查点)→ 尽力投递 `Shutdown` 并关闭命令通道
+//! (循环随即退出)→ 轮询 join 最多 5 秒,超时 detach(进程退出时由系统回收)。
+//! 后台线程收到 Shutdown 或通道关闭时,先 `abort_all` 在途任务,再重复一遍
+//! 停实时/锁定(幂等),最后 `shutdown_timeout(2s)` 丢弃运行时。
+//!
+//! 关闭不是登出:用户只是关程序,下次启动仍应能用 DPAPI/Windows Hello 快速解锁;
+//! 真正的登出走 [`OnlineCommand::Logout`],由 `SessionManager` 无条件清缓存。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use pnb_client_core::{
+    LockReason, RemoteClient, RemoteVaultService, ServiceError, SyncEngineConfig, TransportConfig,
+};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Sender, channel};
+use tokio::task::JoinSet;
+use windows::Win32::Foundation::HWND;
+
+use super::events::{
+    OnlineCommand, OnlineEvent, OnlineWrite, OpenSummary, RestoreSummary, SafeError, SafeErrorKind,
+};
+use super::store::{DpapiSecretStore, DpapiSyncStateStore, StoreError, default_data_dir};
+use super::write::WriteState;
+use super::WM_ONLINE_NOTIFY;
+
+/// 命令队列容量。UI 只会串行地把用户操作变成命令,16 足够且能尽早暴露滥用。
+const COMMAND_QUEUE: usize = 16;
+/// 事件队列容量(见文件头的背压说明)。
+const EVENT_QUEUE: usize = 256;
+/// 主线程等待后台线程结束的上限。超时后 detach,不拖住退出。
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 后台线程关闭运行时前给在途任务的收尾时间。
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 退出登录的网络部分上限。本地内存与缓存清理在 await 之前就已完成,不应为了
+/// 一次服务端请求把关闭流程拖过主线程的 join 超时。
+const LOGOUT_NETWORK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 构建或驱动后台运行时失败的安全错误(不含端点凭据、令牌或载荷)。
+#[derive(Debug)]
+pub enum BridgeError {
+    /// 主窗口句柄为空,无法投递唤醒消息。
+    InvalidWindow,
+    /// 端点非法(非 https,或 loopback http 未启用)。
+    Config,
+    /// 本地受保护存储初始化失败。
+    Store(StoreError),
+    /// 门面构建失败(配置/引擎校验)。
+    Service(ServiceError),
+    /// 命令队列已满:UI 应立即提示「稍后再试」,而不是静默丢弃。
+    Busy,
+    /// 后台线程已关闭。
+    Closed,
+    /// 无法创建后台线程(系统资源不足等)。
+    Thread,
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidWindow => f.write_str("online bridge requires a valid window handle"),
+            Self::Config => f.write_str("online bridge endpoint configuration is invalid"),
+            Self::Store(error) => write!(f, "online bridge store failed: {error}"),
+            Self::Service(_) => f.write_str("online bridge service could not be created"),
+            Self::Busy => f.write_str("online bridge command queue is full"),
+            Self::Closed => f.write_str("online bridge is closed"),
+            Self::Thread => f.write_str("online bridge background thread could not start"),
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
+/// 事件投递端:阻塞入队 + 唤醒主窗口。可跨线程克隆。
+#[derive(Clone)]
+pub(crate) struct EventSink {
+    events: SyncSender<OnlineEvent>,
+    /// `HWND` 不是 `Send`,跨线程只传裸指针值,投递时重新包成句柄。
+    hwnd: isize,
+}
+
+impl EventSink {
+    pub(crate) fn emit(&self, event: OnlineEvent) {
+        // 阻塞 send 是刻意的背压:关键事件不能丢;UI 卡住时挂起自己而不是
+        // 让状态机与界面分叉(详见文件头)。
+        if self.events.send(event).is_err() {
+            // 接收端已销毁(桥被关闭):没有 UI 需要结果了,直接放弃。
+            return;
+        }
+        let _ = crate::win::ui::post_message(
+            HWND(self.hwnd as *mut core::ffi::c_void),
+            WM_ONLINE_NOTIFY,
+            0,
+            0,
+        );
+    }
+}
+
+/// 在线模式后台运行时句柄(由 UI 线程持有,自身不是 `Send`)。
+pub struct OnlineBridge {
+    commands: Option<Sender<OnlineCommand>>,
+    /// `None` 表示桥已关闭:接收端被丢弃,后台线程的投递会立即失败而不再阻塞。
+    events: Mutex<Option<Receiver<OnlineEvent>>>,
+    /// 置位后后台循环不再处理排队命令,立刻走收尾路径(退出不必等队尾的同步跑完)。
+    closing: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    service: RemoteVaultService,
+    /// 唤醒目标窗口。事件投递端另有同样的值,这里保留一份供 UI 侧查询。
+    hwnd: HWND,
+    device_id: String,
+    device_name: String,
+    /// 桥绑定到的服务端地址。换地址必须先关旧桥再新建,否则会把凭据发给旧服务器。
+    endpoint: String,
+    /// 写路径共享状态。UI 侧保留一份句柄,以便锁定/关闭时**同步**丢弃待重试
+    /// 草稿(其中含条目明文),不等命令队列。
+    write: Arc<WriteState>,
+    /// 下一条写入的 UI 序号(单调递增,只增不减)。
+    next_write_op: u64,
+}
+
+impl OnlineBridge {
+    /// 构建 DPAPI 存储与门面并启动 `pnb-online` 线程。
+    ///
+    /// 只做本地准备(不发起网络请求),因此允许在 UI 线程执行;真正的 I/O 与
+    /// 加解密都在后台线程的运行时里。
+    pub fn start(
+        hwnd: HWND,
+        endpoint: &str,
+        device_id: &str,
+        device_name: &str,
+    ) -> Result<Self, BridgeError> {
+        if hwnd.is_invalid() {
+            return Err(BridgeError::InvalidWindow);
+        }
+
+        let dir = default_data_dir().map_err(BridgeError::Store)?;
+        let secret_store = std::sync::Arc::new(DpapiSecretStore::new(&dir));
+        let sync_store = std::sync::Arc::new(DpapiSyncStateStore::new(&dir));
+
+        let client = RemoteClient::from_url(endpoint, TransportConfig::default())
+            .map_err(|_| BridgeError::Config)?;
+        let service = RemoteVaultService::new(
+            client,
+            Some(secret_store),
+            sync_store,
+            SyncEngineConfig::default(),
+        )
+        .map_err(BridgeError::Service)?;
+
+        let (command_tx, command_rx) = channel::<OnlineCommand>(COMMAND_QUEUE);
+        let (event_tx, event_rx) = sync_channel::<OnlineEvent>(EVENT_QUEUE);
+        let sink = EventSink {
+            events: event_tx,
+            hwnd: hwnd.0 as isize,
+        };
+        let closing = Arc::new(AtomicBool::new(false));
+        // 写状态由后台线程独占持有:UI 侧只通过命令下发,不需要另存一份。
+        let write = Arc::new(WriteState::new());
+        let background_service = service.clone();
+        let background_closing = closing.clone();
+        let background_write = write.clone();
+        let thread = std::thread::Builder::new()
+            .name("pnb-online".to_owned())
+            .spawn(move || {
+                run_background(
+                    command_rx,
+                    sink,
+                    background_service,
+                    background_closing,
+                    background_write,
+                );
+            })
+            .map_err(|_| BridgeError::Thread)?;
+
+        Ok(Self {
+            commands: Some(command_tx),
+            events: Mutex::new(Some(event_rx)),
+            closing,
+            thread: Some(thread),
+            service,
+            hwnd,
+            device_id: device_id.to_owned(),
+            device_name: device_name.to_owned(),
+            endpoint: endpoint.to_owned(),
+            write,
+            next_write_op: 0,
+        })
+    }
+
+    /// 同步丢弃待重试草稿并取消在途写任务(锁定/关闭路径调用,不等命令队列)。
+    pub(crate) fn clear_pending_writes(&self) {
+        self.write.clear();
+    }
+
+    /// 同步丢弃指定写入序号对应的待重试草稿(用户放弃覆盖时调用)。
+    pub(crate) fn discard_pending_write(&self, op: u64) {
+        self.write.discard(op);
+    }
+
+    /// 事件唤醒目标窗口。
+    #[must_use]
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// 只读门面句柄:同步状态/修订号/文档查询都走这里(不发起网络)。
+    #[must_use]
+    pub fn service(&self) -> &RemoteVaultService {
+        &self.service
+    }
+
+    /// 本机设备标识(登录时随命令下发,避免每处都重读文件)。
+    #[must_use]
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// 设备显示名。
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// 桥当前绑定的服务端地址。
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// 投递一条命令。
+    ///
+    /// 队列满返回 [`BridgeError::Busy`](而不是静默丢弃):UI 语义命令(登录、
+    /// 同步、锁定)丢失会让界面与真实状态分叉。
+    pub fn send(&self, command: OnlineCommand) -> Result<(), BridgeError> {
+        let Some(commands) = self.commands.as_ref() else {
+            return Err(BridgeError::Closed);
+        };
+        match commands.try_send(command) {
+            Ok(()) => Ok(()),
+            // 队列里的命令被退回时会连同凭据一起 drop,`Zeroizing` 负责清零。
+            Err(TrySendError::Full(_)) => Err(BridgeError::Busy),
+            Err(TrySendError::Closed(_)) => Err(BridgeError::Closed),
+        }
+    }
+
+    /// 提交一条在线写入,返回 UI 侧的写入序号(用于把结果事件与请求配对)。
+    ///
+    /// 序号由桥自身单调递增;同一序号对应的结果事件一次写入只会产生一条
+    /// (冲突后的覆盖重试会复用同一序号)。队列满时返回 `Busy`,调用方提示
+    /// 「稍后重试」。
+    pub fn send_write(&mut self, write: OnlineWrite) -> Result<u64, BridgeError> {
+        if !self.service.session().is_unlocked() {
+            return Err(BridgeError::Closed);
+        }
+        let start_generation = self.service.session().generation();
+        self.next_write_op += 1;
+        let op = self.next_write_op;
+        self.send(OnlineCommand::Write {
+            op,
+            start_generation,
+            write: Box::new(write),
+        })?;
+        Ok(op)
+    }
+
+    /// 提交一条冲突覆盖重试;必须仍在已解锁会话中,命令绑定当前代次。
+    pub(crate) fn send_retry_write(&self, op: u64) -> Result<(), BridgeError> {
+        if !self.service.session().is_unlocked() {
+            return Err(BridgeError::Closed);
+        }
+        let start_generation = self.service.session().generation();
+        self.send(OnlineCommand::RetryWrite {
+            op,
+            start_generation,
+        })
+    }
+
+    /// 非阻塞取一条事件;`WM_ONLINE_NOTIFY` 处理里应循环取到 `None`。
+    #[must_use]
+    pub fn try_recv(&self) -> Option<OnlineEvent> {
+        self.events_lock()
+            .as_ref()
+            .and_then(|events| events.try_recv().ok())
+    }
+
+    /// 当前会话代次。UI 接受事件前应与 `event.generation()` 比对。
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.service.session().generation()
+    }
+
+    /// 关闭后台线程(幂等;`Drop` 也会走同一条路径)。
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn events_lock(&self) -> MutexGuard<'_, Option<Receiver<OnlineEvent>>> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn stop(&mut self) {
+        // 先置关闭标记:后台循环即便还有排队命令也会立刻走收尾,不再逐条执行。
+        self.closing.store(true, Ordering::SeqCst);
+        // 再丢弃事件接收端:后台线程若正卡在阻塞 send(UI 没消费导致队列满),
+        // 会立刻拿到 Disconnected 而继续走到 Shutdown,避免 join 白等 5 秒。
+        *self.events_lock() = None;
+        // 停实时驱动并锁定:在途任务随后拿到的都是过期的会话代次,
+        // 门面会自行丢弃结果。用 `Manual` 而不是 `Logout`:关程序不是登出,
+        // 下次启动仍应能用 DPAPI 快速解锁(显式登出走 `OnlineCommand::Logout`)。
+        self.service.stop_realtime();
+        if self.service.session().is_unlocked() {
+            self.service.lock(LockReason::Manual);
+        }
+        self.write.clear();
+        // 尽力投递 Shutdown;队列满也没关系 —— drop 掉 Sender 会关闭通道,
+        // 命令循环读到 None 同样会退出。
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.try_send(OnlineCommand::Shutdown);
+            drop(commands);
+        }
+        if let Some(thread) = self.thread.take() {
+            join_with_timeout(thread, SHUTDOWN_JOIN_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for OnlineBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 轮询 `is_finished` 实现带超时的 join。
+///
+/// `std::thread::JoinHandle` 没有带超时的 join;进程退出路径上多等几毫秒可以
+/// 接受,超时后直接 detach(句柄 drop 即分离,线程由系统在进程结束时回收)。
+fn join_with_timeout(thread: JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            crate::logging::warn("在线后台线程未在超时内结束，已分离");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = thread.join();
+}
+
+/// 生命周期命令:在命令循环里同步执行,关闭时仍然要处理(至少要幂等收尾)。
+fn is_lifecycle(command: &OnlineCommand) -> bool {
+    matches!(
+        command,
+        OnlineCommand::Lock(_) | OnlineCommand::Logout | OnlineCommand::Shutdown
+    )
+}
+
+/// 后台线程主体:建运行时、跑命令循环、退出时收尾。
+fn run_background(
+    mut commands: tokio::sync::mpsc::Receiver<OnlineCommand>,
+    sink: EventSink,
+    service: RemoteVaultService,
+    closing: Arc<AtomicBool>,
+    write: Arc<WriteState>,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            sink.emit(OnlineEvent::SyncFailed {
+                generation: service.session().generation(),
+                error: SafeError {
+                    kind: SafeErrorKind::Other,
+                    retryable: false,
+                    session_lost: false,
+                },
+            });
+            return;
+        }
+    };
+
+    runtime.block_on(async {
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        loop {
+            // 关闭标记优先:UI 收尾时不该再执行排在后面的同步/登录。
+            if closing.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::select! {
+                maybe = commands.recv() => {
+                    let Some(command) = maybe else { break };
+                    // 收到命令后再看一次关闭标记:收尾时排在队尾的 Sync/Open
+                    // 不应再启动,否则关闭会被一次完整网络往返拖住。
+                    if closing.load(Ordering::SeqCst) && !is_lifecycle(&command) {
+                        continue;
+                    }
+                    match command {
+                        // 三个生命周期命令在此同步处理,先于排队命令生效。
+                        OnlineCommand::Shutdown => break,
+                        OnlineCommand::Lock(reason) => {
+                            service.lock(reason);
+                            write.clear();
+                            let generation = service.session().generation();
+                            sink.emit(OnlineEvent::Locked { generation, reason });
+                            sink.emit(OnlineEvent::StatusChanged {
+                                generation,
+                                status: service.status(),
+                            });
+                        }
+                        OnlineCommand::Logout => {
+                            // 登出作为独立任务跑:网络部分最长 3 秒,不能卡住
+                            // 命令循环(期间的 Lock/Shutdown/关桥检查都得让路)。
+                            write.clear();
+                            let task_service = service.clone();
+                            let task_sink = sink.clone();
+                            tasks.spawn(async move {
+                                logout(&task_service, &task_sink).await;
+                            });
+                        }
+                        OnlineCommand::Write {
+                            op,
+                            start_generation,
+                            write: request,
+                        } => {
+                            // 队列里还没出队的旧会话写命令直接丢弃,不启动任务。
+                            if !crate::online_write::session_matches(
+                                start_generation,
+                                service.session().generation(),
+                                service.session().is_unlocked(),
+                            ) {
+                                continue;
+                            }
+                            let task_service = service.clone();
+                            let task_sink = sink.clone();
+                            let task_write = write.clone();
+                            let handle = tasks.spawn(async move {
+                                super::write::perform_write(
+                                    &task_service,
+                                    &task_sink,
+                                    &task_write,
+                                    op,
+                                    start_generation,
+                                    *request,
+                                )
+                                .await;
+                                // 写后补发当前状态快照,UI 不必等下一拍 1s 轮询
+                                // 才知道引擎已进入 Reconnecting/Ready。
+                                task_sink.emit(OnlineEvent::StatusChanged {
+                                    generation: task_service.session().generation(),
+                                    status: task_service.status(),
+                                });
+                            });
+                            write.register_inflight(handle);
+                        }
+                        OnlineCommand::RetryWrite {
+                            op,
+                            start_generation,
+                        } => {
+                            if !crate::online_write::session_matches(
+                                start_generation,
+                                service.session().generation(),
+                                service.session().is_unlocked(),
+                            ) {
+                                continue;
+                            }
+                            let task_service = service.clone();
+                            let task_sink = sink.clone();
+                            let task_write = write.clone();
+                            let handle = tasks.spawn(async move {
+                                super::write::retry_write(
+                                    &task_service,
+                                    &task_sink,
+                                    &task_write,
+                                    op,
+                                    start_generation,
+                                )
+                                .await;
+                                task_sink.emit(OnlineEvent::StatusChanged {
+                                    generation: task_service.session().generation(),
+                                    status: task_service.status(),
+                                });
+                            });
+                            write.register_inflight(handle);
+                        }
+                        other => {
+                            let generation = service.session().generation();
+                            let task_service = service.clone();
+                            let task_sink = sink.clone();
+                            tasks.spawn(async move {
+                                dispatch(task_service, task_sink, other, generation).await;
+                            });
+                        }
+                    }
+                }
+                // 回收已结束的任务,避免 JoinSet 无限增长。空集合不轮询,免得
+                // `join_next()` 立即返回 None 把 select 变成忙循环。
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+
+        // 关闭:取消在途任务(它们持有的代次随之失效),再幂等收尾。
+        // 注意 `abort_all` 只能打断 await 点;卡在阻塞 `emit` 里的任务要靠
+        // `stop()` 丢弃事件接收端才会返回 —— 那条路径总是先于 Shutdown 发生。
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        write.clear();
+        service.stop_realtime();
+        if service.session().is_unlocked() {
+            // 与 `stop()` 同一条语义:关程序≠登出,保留快速解锁缓存。
+            service.lock(LockReason::Manual);
+        }
+    });
+
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+}
+
+/// 退出登录:网络部分带超时(本地清理已在 `logout()` 入口完成)。
+async fn logout(service: &RemoteVaultService, sink: &EventSink) {
+    let result = tokio::time::timeout(LOGOUT_NETWORK_TIMEOUT, service.logout()).await;
+    let generation = service.session().generation();
+    match result {
+        Ok(Ok(())) => sink.emit(OnlineEvent::LoggedOut { generation }),
+        Ok(Err(error)) => sink.emit(OnlineEvent::LogoutFailed {
+            generation,
+            error: SafeError::from_service(&error),
+        }),
+        Err(_) => sink.emit(OnlineEvent::LogoutFailed {
+            generation,
+            // 本地已登出,只是服务端请求超时;网络类错误可稍后由服务端过期兜底。
+            error: SafeError {
+                kind: SafeErrorKind::Client,
+                retryable: true,
+                session_lost: false,
+            },
+        }),
+    }
+    sink.emit(OnlineEvent::StatusChanged {
+        generation,
+        status: service.status(),
+    });
+}
+
+/// 一条非生命周期命令的执行体。
+async fn dispatch(
+    service: RemoteVaultService,
+    sink: EventSink,
+    command: OnlineCommand,
+    generation: u64,
+) {
+    match command {
+        OnlineCommand::OpenPassword {
+            username,
+            slot,
+            secret,
+            device_id,
+            device_name,
+        } => {
+            let result = service
+                .open_with_password(&username, slot, &secret, &device_id, &device_name)
+                .await;
+            finish_open(&service, &sink, result);
+        }
+        OnlineCommand::OpenRecovery {
+            username,
+            secret,
+            device_id,
+            device_name,
+        } => {
+            let result = service
+                .open_with_recovery(&username, &secret, &device_id, &device_name)
+                .await;
+            finish_open(&service, &sink, result);
+        }
+        OnlineCommand::UnlockCached => {
+            let result = service.unlock_cached().await;
+            match result {
+                Ok(report) => sink.emit(OnlineEvent::Opened {
+                    generation: service.session().generation(),
+                    summary: OpenSummary::from_report(&report),
+                }),
+                // 解锁失败往往伴随代次变化(缓存被判非法会锁定),事件代次必须
+                // 取完成后的值,否则 UI 会按代次把它当旧结果丢掉。
+                Err(error) => emit_failure(
+                    &sink,
+                    service.session().generation(),
+                    &error,
+                    FailureKind::CachedUnlock,
+                ),
+            }
+        }
+        OnlineCommand::SyncOnce => {
+            let result = service.sync_once().await;
+            match result {
+                Ok(report) => sink.emit(OnlineEvent::Synced {
+                    generation,
+                    full_sync: report.full_sync,
+                    revision: service.revision().unwrap_or(report.applied_revision),
+                    entries: service
+                        .with_document(|vault| vault.entry_count())
+                        .unwrap_or(report.records),
+                }),
+                Err(error) => emit_failure(&sink, generation, &error, FailureKind::Sync),
+            }
+        }
+        OnlineCommand::AcceptRestore => {
+            let result = service.accept_restore_snapshot().await;
+            match result {
+                Ok(report) => sink.emit(OnlineEvent::RestoreAccepted {
+                    generation,
+                    revision: report.applied_revision,
+                }),
+                Err(error) => emit_failure(&sink, generation, &error, FailureKind::Sync),
+            }
+        }
+        OnlineCommand::StartRealtime => match service.start_realtime() {
+            Ok(()) => sink.emit(OnlineEvent::RealtimeStarted { generation }),
+            Err(error) => emit_failure(&sink, generation, &error, FailureKind::Sync),
+        },
+        OnlineCommand::StopRealtime => {
+            service.stop_realtime();
+            sink.emit(OnlineEvent::RealtimeStopped { generation });
+        }
+        // 生命周期命令与写命令在命令循环里单独分派,不会走到这里。
+        OnlineCommand::Lock(_)
+        | OnlineCommand::Logout
+        | OnlineCommand::Shutdown
+        | OnlineCommand::Write { .. }
+        | OnlineCommand::RetryWrite { .. } => {}
+    }
+
+    // 每条命令都补一条状态快照,UI 不必自己推断状态机。状态在命令结束后采样,
+    // 因此代次也取当前值:期间被 Lock/Logout 抢先时,这份快照描述的是真实
+    // 当前状态,而不是已经作废的旧会话。
+    sink.emit(OnlineEvent::StatusChanged {
+        generation: service.session().generation(),
+        status: service.status(),
+    });
+}
+
+/// 打开系列命令的结果收口(登录与缓存解锁共用)。
+fn finish_open(
+    service: &RemoteVaultService,
+    sink: &EventSink,
+    result: Result<pnb_client_core::OpenReport, ServiceError>,
+) {
+    match result {
+        Ok(report) => sink.emit(OnlineEvent::Opened {
+            generation: service.session().generation(),
+            summary: OpenSummary::from_report(&report),
+        }),
+        // 打开失败与缓存解锁失败是不同事件(UI 文案不同),这里只处理登录路径。
+        Err(error) => emit_failure(
+            sink,
+            service.session().generation(),
+            &error,
+            FailureKind::Open,
+        ),
+    }
+}
+
+/// 失败事件的分流:恢复要求单独成事件,其余按命令来源归类。
+enum FailureKind {
+    Open,
+    CachedUnlock,
+    Sync,
+}
+
+fn emit_failure(
+    sink: &EventSink,
+    generation: u64,
+    error: &ServiceError,
+    kind: FailureKind,
+) {
+    // SessionChanged 的含义是「操作期间代次变了、结果被丢弃」,不是真失败;
+    // 跟着再弹一次错误只会让刚手动锁定/重新登录的用户莫名其妙。
+    // 登录/缓存解锁在途被锁定/重新登录时,SessionManager 返回的是
+    // ClientError::SessionState("session changed during login"),语义相同,一并吞掉,
+    // 否则会贴着新代次发出一条「登录失败」。
+    if matches!(error, ServiceError::SessionChanged)
+        || matches!(
+            error,
+            ServiceError::Client(pnb_client_core::ClientError::SessionState(_))
+        )
+    {
+        return;
+    }
+    // 恢复请求必须让 UI 弹确认框,不能被当成普通失败吞掉。
+    if let Some(requirement) = error.restore_requirement() {
+        sink.emit(OnlineEvent::RestoreRequired {
+            generation,
+            requirement: RestoreSummary::from_requirement(requirement),
+        });
+        return;
+    }
+    let safe = SafeError::from_service(error);
+    match kind {
+        FailureKind::Open => sink.emit(OnlineEvent::OpenFailed {
+            generation,
+            error: safe,
+        }),
+        FailureKind::CachedUnlock => sink.emit(OnlineEvent::CachedUnlockFailed {
+            generation,
+            error: safe,
+        }),
+        FailureKind::Sync => sink.emit(OnlineEvent::SyncFailed {
+            generation,
+            error: safe,
+        }),
+    }
+}

@@ -547,7 +547,7 @@ Content-Type: application/json
 1. 验证账号、会话、vault 归属/active 状态、维护状态和字段约束。
 2. 锁定 vault 行，串行化 revision 分配。
 3. 先检查幂等键；相同原始请求直接返回第一次响应，相同键不同请求哈希则拒绝。
-4. 对首次请求检查 `base_version`、永久墓碑、`key_version` 和 `base_manifest_version == Manifest.record_version`（不匹配返回 `409 manifest_conflict`）。
+4. 对首次请求先检查 `base_manifest_version == Manifest.record_version`（不匹配返回 `409 manifest_conflict`），再判永久墓碑（返回 `409 record_purged`），再检查 `key_version` 与记录 `base_version`（不匹配返回 `409 version_conflict`）。
 5. 分配一个 `vault_revision`，同时写入当前 `records`、追加式 `record_revisions`、幂等结果和 outbox。
 6. 提交成功后唤醒 outbox 派发任务广播通知（提交前或回滚不广播）；派发失败、崩溃或其它实例写入的事件由 2 秒低频兜底轮询从未发布 outbox 补发。
 
@@ -586,6 +586,9 @@ Idempotency-Key: <batch-mutation-id>
 - 默认不静默覆盖、不按客户端时间做 LWW；提供“重新编辑最新版本”“保留为副本”“放弃本次修改”。
 - 分类/标签变更与引用它们的条目写入通过 `base_manifest_version` 串行化；不匹配返回 `manifest_conflict`。分类重命名、批量收藏和批量移动使用原子批次；冲突后先重新读取再决定。
 - 回收/恢复/彻底删除沿用同一版本线；任何旧版本编辑都不能覆盖较新的 purge。
+- 服务端单条写入的判定顺序是：先 `base_manifest_version`（不匹配返回 409 `manifest_conflict`），再永久墓碑（返回 409 `record_purged`），最后记录 `base_version`（不匹配返回 409 `version_conflict`）。所以已 purge 且 Manifest 也已变化的记录会先收到 `manifest_conflict`。客户端把 `record_purged` 当作独立的终态冲突类（与 `version_conflict`/`manifest_conflict` 并列），读取当前记录得到的是墓碑负载，提示用户并放弃本次编辑，绝不重试同一内容。
+- 冲突报告必须基于本次操作实际写入的记录：冲突响应若夹带其它 `record_id` 的明细，忽略之，只按自己的记录 ID 重新读取。否则草稿会被错误地 rebase 到另一条记录的版本上。读回若发现该记录已是永久墓碑（例如 409 之后、GET 之前被其它设备彻底删除），无论 409 是 `version_conflict` 还是 `record_purged`，统一归一为 `ConflictKind::Purged`（负载为 Tombstone），不得把墓碑版本写回草稿或暂存覆盖重试。
+- 创建草稿（`base_version=0`）的 `base_version` 在任何冲突后都不 rebase：把 "创建" 变成 "覆盖同 ID 的现有记录" 是静默数据丢失。创建草稿遇记录版本冲突是终态（`CreateBlocked`），不会被覆盖重试；Manifest 冲突也只允许按服务器当前 Manifest 版本重新合并。
 
 ### 9.4 幂等与重试边界
 
@@ -595,8 +598,9 @@ Idempotency-Key: <batch-mutation-id>
 - 未持久化“待提交意图”时，只保证进程内及正常重试幂等，不宣称进程崩溃后的 exactly-once 自动续传；重启后先查询记录/游标再决定。
 - 客户端写入原语：本地校验通过后才发起网络，错误快速返回。单条检查 `record.vault_id == vault_id`、`record.validate_envelope()`、`base_version + 1 == record_version`（checked_add 防溢出）、`ManifestUpdate` 的 `base_version == base_manifest_version`；批次检查 `changes` 非空且不超过 `MAX_BATCH_RECORDS`、顶层 `mutation_id == Idempotency-Key`、所有 change 共享该 `mutation_id`、`change.record_id == change.record.record_id` 且不重复、各记录信封与 `vault_id` 合法一致、`base_version + 1 == record_version`、`ManifestUpdate` 的 `base_version == request.base_manifest_version`；单条与批次精确序列化请求体均不超过 `MAX_BATCH_BODY_BYTES`（8 MiB，含边界），单条明文/密文限制由协议信封保证；请求序列化必须经有界零化写入器，超过上限立即中止并安全失败，不得先无界序列化再检查；批次构造在累计已封存密文字节超过 8 MiB 时提前拒绝（base64/json 封装只会更大）；本地错误文案不含密文、令牌或请求体。
 - 写入请求体精确序列化一次为 `Zeroizing<Vec<u8>>`，`Idempotency-Key` 必须等于 `encode_id_hex(record.mutation_id)`（批次等于顶层 `mutation_id`）。`PreparedMutation` 保存 `vault_id`、`mutation_id`、幂等键与不可变请求体，不实现 `Clone`，`Debug` 只显示标识与字节数；同一调用内的自动重试与对同一对象的重复 `submit`（网络错误、超时、408、429、5xx 等失败后）始终复用完全相同的请求体字节与幂等键；内容变化或 409 冲突后的新逻辑必须新建 `PreparedMutation` 并由协议 CSPRNG 生成新的随机 `mutation_id`（随机失败安全返回）。
+- 门面草稿级幂等缓存：`Draft`/`ManifestDraft` 记住上一次 `PreparedMutation` 及**封存时的负载与基准版本**。可重试失败后内容未变的草稿重试复用同一 mutation_id/幂等键（崩溃或丢响应后的重放语义）；负载或基准版本发生变化则丢弃缓存、重新构造并换新随机 mutation_id——用旧键重放旧字节会被 `idempotency_key_reused` 拒绝，或在服务端幂等缓存过期后静默写入旧内容。冲突、成功、不可重试失败都清空缓存。
 - `PreparedMutation` 构造帮助覆盖 Entry 创建/更新（`base_version=0` 写入版本 1，`base_version>0` 写入 `base_version+1`，checked_add）、Purge（写最小墓碑）、Manifest 更新（固定 `MANIFEST_RECORD_ID`，`base_manifest_version == base_version == 旧 Manifest 版本`，新版本加 1）以及原子批次（共享一个随机批次 `mutation_id`，每个 change 用各自 `base_version` 计算下一版本，并执行批次上限、重复记录、Manifest 基准与字节数本地校验）。
-- 写入结果映射：2xx（含服务端幂等重放）返回 `WriteOutcome::Applied(T)`；仅 HTTP 409 的稳定码 `version_conflict`/`manifest_conflict` 返回 `WriteOutcome::Conflict(WriteConflict)`，含种类、合并 `conflict`/`conflicts` 并去重的 `Vec<ConflictDetail>` 与状态码/稳定码/安全消息/请求 ID，不含密文、令牌或原始响应体；其它 409（如 `idempotency_key_reused`）及其它 4xx/错误返回 `Err(ClientError::Api)` 或对应错误。409 与内容冲突绝不自动重试或覆盖内容；客户端通过 `GET /v1/vault/{vault_id}/records/{record_id}` 取得当前密文并用 `open_record` 校验解码后，基于当前版本构造新的 `PreparedMutation` 与新 `mutation_id` 重试；原子批次冲突整批不提交，同样重新读取当前密文后再决定。
+- 写入结果映射：2xx（含服务端幂等重放）返回 `WriteOutcome::Applied(T)`；仅 HTTP 409 的稳定码 `version_conflict`/`manifest_conflict`/`record_purged` 返回 `WriteOutcome::Conflict(WriteConflict)`，含种类、合并 `conflict`/`conflicts` 并去重的 `Vec<ConflictDetail>` 与状态码/稳定码/安全消息/请求 ID，不含密文、令牌或原始响应体；其它 409（如 `idempotency_key_reused`）及其它 4xx/错误返回 `Err(ClientError::Api)` 或对应错误。409 与内容冲突绝不自动重试或覆盖内容；客户端通过 `GET /v1/vault/{vault_id}/records/{record_id}` 取得当前密文并用 `open_record` 校验解码后，基于当前版本构造新的 `PreparedMutation` 与新 `mutation_id` 重试；原子批次冲突整批不提交，同样重新读取当前密文后再决定。
 - 写响应关联校验：2xx 写入响应在返回 `WriteOutcome::Applied` 前必须与请求精确关联。单条响应要求 `mutation_id == record.mutation_id`、`record_id == record.record_id`、`record_version == record.record_version`；批次响应要求 `mutation_id == request.mutation_id`，且 `results` 必须与 `changes` 按 `record_id` 一一对应（不依赖结果顺序：无缺失、无多余、无重复、无未知 `record_id`，每项 `record_version == 对应 change.record.record_version`）。错配属于非法响应，返回固定安全文案的 `ClientError::InvalidResponse`（不含密文、明文、令牌或原始响应体），不得视为成功、不得自动重试，且不改变 409 冲突或其它 4xx/5xx 语义。`RemoteClient::put_record`/`write_batch` 与 `PreparedMutation::submit` 的所有 2xx `Applied` 路径都必须经过该校验；`PreparedMutation` 构造时保存轻量期望元数据（`record_id`/`record_version` 列表，不保存明文/请求体、不新增 `Clone`、`Debug` 不输出 body），校验失败后仍可对同一对象再次 `submit`，复用完全相同的请求体字节与 `Idempotency-Key` 以支持幂等重放。
 
 
@@ -705,6 +709,15 @@ VaultService / RemoteVaultService 门面
 - 锁定、退出和对话框销毁必须取消或忽略过期的后台结果，防止旧结果重新填充已锁定界面。
 - 所有任务携带会话代次；退出登录、凭据轮换、restore epoch 变化或二期 DEK 轮换后，旧代次结果一律丢弃。
 
+Windows 接入的固定绑定：
+
+- 后台线程名为 `pnb-online`，持有 Tokio current_thread 运行时；`RemoteVaultService` 在该线程内构建并驱动全部异步调用，UI 线程只做 `try_send`/`try_recv`，不得 `block_on`。
+- 命令经 `tokio::sync::mpsc::channel(16)` 下发，事件经 `std::sync::mpsc::sync_channel(256)` 回传（阻塞 send 作背压，关键事件不丢）；每次投递结果后用 `PostMessage(hwnd, WM_APP + 32, 0, 0)`（`WM_ONLINE_NOTIFY`）唤醒主窗口，UI 必须在每条通知里清空队列。
+- 打开、同步、接受恢复各自作为独立 Tokio 任务运行；`Logout` 也作为独立任务（网络部分带超时，不阻塞命令循环）。`Lock`/`Shutdown` 在命令循环内同步处理，先于排队命令生效；UI 侧的锁定另有一层 fail-closed 同步路径（见下条）。每条事件携带会话代次，UI 只接受 `generation == 当前代次` 的结果（不再给 `Locked`/`LoggedOut` 开特例，避免队列里残留的旧代次锁定事件清掉新会话镜像）。
+- 跨线程事件只含状态、记录 ID、版本与安全错误分类；命令中的主密码/恢复码用零化字节缓冲单次传递，不做复制，事件永不携带秘密。
+- 关闭（窗口销毁/`Drop`）停实时驱动并以 `Manual` 锁定（保留快速解锁缓存与高水位检查点）；真正的登出只有显式 `Logout` 命令，由 `SessionManager` 无条件清缓存。
+- 本地受保护存储（DPAPI `CurrentUser`，两文件使用独立 entropy）：`%LOCALAPPDATA%\PasswordNotebook\online-session.bin`（≤4 KiB 会话缓存）与 `online-sync.bin`（≤4 MiB 同步检查点），都原子替换，不写明文配置。
+
 ### 11.3 客户端状态机
 
 ```text
@@ -758,6 +771,37 @@ Ready / Reconnecting / SnapshotRequired / RestoreRequired / Inactive / Error
 - 达到数万至十万条时，启动流量、解密时间和内存占用需要重新设定上限。
 
 将来若需要离线能力或更大规模，再设计本地加密索引和持久缓存，不在一期预先实现。
+
+### 11.6 Win32 接入分层（实现顺序与只读/写入边界）
+
+在线模式接入拆成两层，避免一次改动同时触碰状态机与写入路径：
+
+1. **骨架层（只读）**：
+   - `dlg_online.rs` 提供服务器地址、用户名、主密码/恢复码输入（恢复码复选框切换，密码与恢复码均默认遮蔽），设备名取 `COMPUTERNAME`（非输入项）；提交 `OpenPassword`/`OpenRecovery` 后关闭输入框，由主窗口 50ms 定时器轮询事件直到 `Opened`/`OpenFailed`（不在阻塞的模态消息循环里等待）。密码/恢复码输入复用 `ui::block_sensitive_copy` + `ui::disable_ime`。
+   - `AppState` 增加 `online: Option<OnlineBridge>`；桥绑定服务端地址（`OnlineBridge::endpoint`），地址变化时先关旧桥再新建，绝不把凭据发给旧服务器。服务器地址暂存 `%LOCALAPPDATA%\PasswordNotebook\server.txt`（不存凭据；`client-settings.json` 属 §11.4 后续工作）。
+   - `main_window` 在 `WM_ONLINE_NOTIFY` 里循环 `try_recv` 直到空，丢弃 `generation` 不匹配的旧事件。登录态用显式字段跟踪，**不得用 `!active` 反推失败**（复用同地址旧桥重登会被误判）：
+     - `login_in_progress`：UI 50ms 轮询进行中；UI 侧 30 秒超时后归零。
+     - `login_pending`：后台 Open 命令已发出、尚未收到终态；**跨 UI 超时存活**，锁屏/空闲的锁判据必须同时包含它和 `backend_unlocked()`，不能只看 `vault.is_unlocked()`。
+     - UI 30 秒超时即调 `session::lock()` 取消在途后台登录并递增代次；不允许超时后迟到的成功自动进入主界面。
+     - 状态指示映射 `ServiceStatus` → 状态栏文案（规则在 `src/online_sync.rs`，Linux 可测）。
+   - 锁定期间（含登录在途被锁屏/空闲/手动锁定）用 `auto_unlock_blocked` 阻止后台成功结果自动装回界面：`session::lock()` 无条件锁定后台并递增代次，`start_login`/`accept_restore` 才解除；锁定期间迟到的 `Opened` 只锁后台、不装镜像。
+   - 本地/在线解锁互斥：`login_busy()`（`login_in_progress || login_pending`）期间禁用并拦截本地密码解锁、Windows Hello、静默免密、找回与新建；`install_mirror` 不得覆盖已解锁的本地库；`clear_online_mirror` 仅在在线镜像态生效（否则迟到的在线失败事件会清掉本地已解锁文档与 DEK）；本地库已解锁时收到在线成功事件只锁后台会话（`lock_online_backend_only`），不动本地会话。
+   - 恢复确认框不得在 50ms 定时器/WM_ONLINE_NOTIFY 泵里重入堆叠（`ui::confirm` 是裸 MessageBoxW，不登记 `MODAL_DEPTH`）：用 `RESTORE_PROMPT_OPEN` 防重入；取消恢复必须显式 `session::lock()` 并提示「在线会话已锁定」。
+   - 列表/回收站/详情/搜索/排序从 `RemoteVaultService::with_document()` 的 `SyncedVault` 映射为只读 `Entry` 视图（复用 `search.rs`）。骨架阶段本层是只读基线；开启写入层后条目新建/编辑/删除（移入回收站）/收藏/恢复/彻底删除与分类/标签新增走后台草稿，分类/标签重命名与删除、批量移动及导出/导入仍拦截（设置保存识别 `ReadOnly` 不覆盖运行时设置、不动 DPAPI 缓存）。
+   - 实时驱动把远端改动拉进引擎但不 `PostMessage`：UI 用 1s 定时器比对门面修订号（`session::poll_realtime`），变化即重装镜像；`RestoreRequired` 时弹确认框并经 `AcceptRestore` 继续。会话撤销/登出/锁定（含 `StatusChanged(Locked|SignedOut)`）立即清镜像并退回解锁界面。
+   - 锁屏、空闲、手动锁定走 `session::lock()`：直接同步 `service.stop_realtime()` + `service.lock(Manual)`（fail-closed，不依赖可能失败的命令队列）；窗口销毁走 `OnlineBridge::shutdown`。两者都保留 DPAPI 快速解锁缓存，显式登出才清缓存。
+2. **写入层（草稿/冲突）**：
+   - 所有写操作先构造 `Draft`/`ManifestDraft`，命令提交后事件回传 `Applied` 或 `ConflictReport`；内存文档只在成功后由引擎增量刷新，不得先乐观更新。
+   - 在线写路径规则集中在可移植的 `online_write.rs`（Linux 可测）：`EntryIntent` 区分「新建 / 整条替换 / 收藏 / 移入回收站 / 恢复 / 彻底删除」——**只有彻底删除写终态墓碑**，回收站与恢复都是普通 `Entry/Upsert`（只改密文内的 `deleted`）；`should_stage_retry` 仅允许「非创建的记录版本冲突」暂存草稿，`conflict_advice`/`conflict_message` 把冲突映射为「覆盖重试（仅确有暂存草稿）/ 创建阻断 / 重新载入 Manifest / 墓碑终态 / 刷新后重做」及对应提示——收藏、回收站、恢复、彻底删除、批量与 Manifest 冲突绝不承诺覆盖；`merge_names` 把本地意图叠加到服务器最新分类/标签集合。
+   - Win32 侧 `win/online/write.rs` 在 `pnb-online` 线程按值接管草稿：写入用 `tokio::sync::Mutex` 串行化（并发写都以旧 `base_version` 出发必然冲突，串行让后一个看到前一个提交换来的新文档）。`Write`/`RetryWrite` 命令携带提交时的 `start_generation`：出队时先比对会话代次，任务拿到串行锁后、构造草稿后及批量每一步之前都核对仍解锁且代次一致；锁定/登出同步清空暂存草稿并 abort 在途写任务，尚未出队的旧写命令直接丢弃。只有版本冲突且非创建时才把已 rebase 的草稿按 `op` 存入 `WriteState`（暂存时在同一把锁内再次核对草稿代次等于当前已解锁会话），事件用 `retry_staged` 明确告知 UI；用户选「覆盖」后用 `RetryWrite` 带同一草稿重试，放弃或发送失败立即同步丢弃该草稿。创建/墓碑/Manifest 冲突是终态，不暂存草稿。重试前用服务器当前负载回填 `created`/`deleted` 并刷新 `updated`，避免把其它设备刚移入回收站的条目复活。彻底删除通过 `purge_record_expected` 绑定起始代次，关闭代次竞争窗口。
+   - `ConflictReport` 回传记录 ID、版本、标题与本次实际写入记录的当前负载（`ConflictPayload::{Entry, Manifest, Tombstone}`，`Debug` 脱敏且不打印条目标题）；门面只读一份记录、不做二次明文拷贝。读回为墓碑时种类统一归一为 `Purged`，不把墓碑版本写回草稿或暂存；UI 用它展示/合并，重试仍经 `save_draft`/`save_manifest_draft`（草稿已被 rebase）。
+   - 写入结果以事件 `WriteApplied`/`WriteFailed`/`WriteConflict` 回传，事件代次统一使用命令的 `start_generation`（不回读完成时的新会话代次）；会话失效类错误（`SessionLocked`/`SessionChanged`/会话状态错）吞掉不伪造失败。写任务结束补发一条当前 `StatusChanged`。**写入冲突与提交后失败（本地参数校验失败与缺暂存草稿的纯本地失败除外）在回传前先直接调用门面 `sync_once` 向服务器同步最新文档**：成功则先发 `Synced` 事件（UI 重装镜像并刷新列表）并在冲突事件带 `refreshed=true`；失败则 `refreshed=false`，文案如实说明尚未取得服务器最新版本、不宣称列表已刷新，引擎通常处于 `Reconnecting` 使编辑入口保持只读，UI 再次请求 `SyncOnce` 等待恢复，避免用户立刻基于旧版本重做再撞同一冲突。UI 在事件泵后由 `handle_write_notices` 统一处理（成功重装镜像并刷新、失败弹错误、冲突按建议处理），用独立重入标志防 `MessageBoxW` 消息泵重入叠加；写入结果仅在当前在线镜像且未锁定时入队，锁定/重登/登出清空提示与暂存草稿。当前不允许弹框（锁屏/解锁页/已有模态）时保留队首，由 1s 刷新定时器与登录轮询稍后重试，不丢弃；覆盖确认框返回后再次核对允许弹框且仍是在线镜像，否则只丢弃暂存草稿静默返回。成功但引擎尚未回到 `Ready`（写后增量刷新失败）时状态栏提示「已保存，正在同步最新状态」；终态/无草稿冲突在已同步后再用单按钮提示；覆盖重试投递失败或后台找不到草稿时回传明确失败提示，不空等。
+   - 门面写后刷新：写成功后的增量刷新失败不把已提交写入报成失败（`vault_revision` 回退服务端响应 revision，引擎状态进入 `Reconnecting`/`SnapshotRequired` 并在必要时补偿一次 `sync_once`）；写或刷新期间代次变化则返回 `SessionLocked`/`SessionChanged` 丢弃结果。`token_expired` 触发刷新时，即使刷新失败是 503/网络错（`SessionManager` 会锁定会话），也经代次校验归为 `SessionLocked`，不报告为可重试网络错误。
+   - `Reconnecting` 期间编辑入口禁用（与 `ensure_editable` 一致）；`session::writable()` 仅在镜像已装好、`active` 且 `ServiceStatus::Ready` 时为真。未保存草稿在锁定/退出/切换条目前必须确认；详情弹窗的「编辑…」在在线模式走与列表编辑相同的 `Replace` 提交流程并关闭详情，由主窗口统一处理结果提示。
+   - Manifest 写入（分类、标签、`bin_retention_days`）走 `begin_manifest`/`save_manifest_draft`，基准数据取自门面最新 Manifest。在线**新增分类/标签**只改共享 Manifest、不级联条目，可直接走在线写路径；空名、重名与标签 `;`/`|`/换行分隔符按本地同一套规则在提交前拒绝，集合无变化时不发无操作 Manifest 写入。**重命名/删除会级联改写多条条目**，在批量原子批次接入前整体拦截（`block_online_write`），不静默半改。
+   - 条目级批量操作（收藏、移动、恢复、彻底删除）按记录串行提交，不构成协议层原子批次：中途某条冲突/失败即停止后续记录，界面按服务器真实状态刷新（已知边界）。
+   - `purge_record` 冲突提示刷新后重试，不自动覆盖；`record_purged`（记录已被他端彻底删除）是终态，提示后放弃。
+   - 创建草稿冲突后不得 rebase 成覆盖；冲突报告只读回本记录，UI 不采用响应里其它记录的版本。
 
 ---
 
@@ -852,7 +896,7 @@ GET    /v1/vault/{vault_id}/ws
 - 错误与稳定码：`ClientError` 区分 `Api(ApiError)`（HTTP 状态、稳定 `code`、安全 `message`、`retry_after_seconds`、`retry_after_header`、`conflict(s)`、`request_id`）、传输/超时分类、无效/不安全端点、响应过大、非法 JSON、重定向拒绝、协议错误与 WebSocket 错误。分类 helper 仅按稳定码/状态工作：`token_expired` 允许刷新一次；`session_revoked`、`credential_generation_changed` 与会话致命错误必须清空 DEK 并锁定，不依赖文案分支（§7.3）；`is_retryable()` 仅对网络/超时传输错误、HTTP 408、429 与 5xx 为真，解密失败、400/401/403/404/409、响应过大、非法响应、不安全端点与重定向均不自动重试。会话管理器新增本地安全变体 `SessionLocked`、`SessionState(&'static str)` 与 `CacheUnavailable(&'static str)`（只含固定静态文案，不含令牌、载荷或底层错误文本；均非会话致命、非可重试，语义见 §12.4）。
 - 重试边界：仅 `GET` 与调用方显式标记为安全幂等的原始请求（例如携带相同 `Idempotency-Key` 的 `PUT`/批次重放）自动重试；注册/登录/refresh/logout/reauth/rotation 的 start/finish、ws-ticket、设备删除与账号删除等有状态 POST/DELETE 一律不盲目自动重试，由调用方按协议查询幂等结果或重新开始流程（§9.4）。重试使用指数退避 + 随机抖动（默认最多 3 次尝试、base 250 ms、max 4 s；`SysRng` 失败时退回固定保守退避，不 panic），并遵守 `Retry-After` 头（整数秒或 IMF-fixdate）与 `ErrorResponse.retry_after_seconds` 的较大值；若请求的等待超过配置的单次 `max_retry_after` 或总等待预算 `max_total_delay`，客户端不睡眠、不再重试，直接返回带 `retry_after` 的 `ApiError` 供调用方调度。重试必须复用同一份已序列化请求字节与同一幂等键，不得重新生成 nonce、密文或 mutation ID。
 - 数据面客户端 API：`RemoteClient` 提供 `get_record`、`snapshot`、`delta`（默认安全 GET 重试）与 `put_record`、`write_batch`（返回 `Result<WriteOutcome<T>, ClientError>`）；快照/增量只能通过固定类型参数和 crate 内部 `DataQuery` 生成（参数顺序固定，`after_record_id` 缺省时省略，不暴露任意 query 字符串）；传输层内部已序列化字节入口只接受内部校验后的请求体，保留响应大小上限、3xx 拒绝、安全错误映射与零化边界，不新增公开 raw URL/query 或任意 body 接口。
-- 写入请求在本地完成 §9 校验并一次序列化为 `Zeroizing<Vec<u8>>`，`put_record`/`write_batch` 与 `PreparedMutation::submit` 使用 `RetryMode::Idempotent`，自动重试和重复提交复用完全相同的请求体字节与 `Idempotency-Key`；409 `version_conflict`/`manifest_conflict` 映射为 `WriteOutcome::Conflict` 且不自动重试，其它 409/4xx/5xx 保持 `ClientError::Api` 或原错误分类；本地校验失败在任何网络请求前返回安全错误。
+- 写入请求在本地完成 §9 校验并一次序列化为 `Zeroizing<Vec<u8>>`，`put_record`/`write_batch` 与 `PreparedMutation::submit` 使用 `RetryMode::Idempotent`，自动重试和重复提交复用完全相同的请求体字节与 `Idempotency-Key`；409 `version_conflict`/`manifest_conflict`/`record_purged` 映射为 `WriteOutcome::Conflict` 且不自动重试，其它 409/4xx/5xx 保持 `ClientError::Api` 或原错误分类；本地校验失败在任何网络请求前返回安全错误。
 - 响应关联校验：`get_record` 收到 `EncryptedRecord` 后必须校验 `record.vault_id == vault_id` 且 `record.record_id == record_id`，不匹配返回固定安全文案的 `ClientError::InvalidResponse`（不含密文或令牌）；`read_current_record` 在解码前防御性重查 `record.vault_id == keys.vault_id()` 与 `record.record_id == record_id`，不得把同库另一条合法记录或错误 vault 的合法密文当作请求记录返回或交给 `open_record`。写入响应关联规则见 §9.4，校验帮助集中在 `write.rs` 并由 `RemoteClient::put_record`/`write_batch` 与 `PreparedMutation::submit` 共用，所有 2xx `Applied` 路径返回前执行；错配不自动重试、不泄露响应体，同一 `PreparedMutation` 仍可复用原字节与原幂等键重新提交。
 - 敏感值与日志：客户端不得记录或打印令牌、WS 票据、密码、恢复码、OPAQUE 消息、密文或请求/响应体；`ApiError`/`TransportError`/`WsError`/`RequestOptions` 的 Debug 与 Display 不包含密钥头或原始错误体。返回调用方的登录结果、刷新结果、setup 结果、reauth 结果与 WS 票据均使用不 Clone、字段私有、以 `Zeroizing<String>` 包装秘密的专用类型，并提供完全脱敏（redacted）Debug（令牌/票据/OPAQUE 消息不出现）；不含 bearer 的普通 DTO 可直接返回但不得打印。请求 JSON 与成功响应缓冲使用零化缓冲；但传输栈所有权边界如下：序列化后的 `Zeroizing<Vec<u8>>` 是本 crate 唯一保证零化的请求副本，交给 `reqwest` 的 owned body（每次尝试均按需构造以支持原字节重试）以及底层 HTTP/TLS 连接缓冲中的副本不受本 crate 的零化保证，令牌/请求体在传输栈内的库拥有副本无法全部由本 crate 控制。因此请求体只允许包含协议必需内容且不得写入或记录日志（请求/响应体与令牌均不打印）；密码与恢复码原文不得直接进入 HTTP 请求体，只能按协议作为 OPAQUE 注册/登录/重认证/轮换消息参与认证（OPAQUE 消息同样不得记录）；access/refresh/维护令牌只放请求头，不进入 URL 或请求体。
 - WebSocket 客户端：握手 URL 为 `/v1/vault/{32 位小写 hex vault_id}/ws` 且不带任何 query；一次性票据只放单一 `Authorization: Bearer <ticket>` 握手头。握手设置独立超时，拒绝 3xx、不做自动重连或用旧票重试；非 101 响应按与 HTTP 相同的错误模型映射为 `ApiError`（含 `Retry-After`；尤其 `429 rate_limited` 时票据已被服务端消费，调用方必须重新调用 `POST /v1/vault/{vault_id}/ws-ticket` 取新票后再连，见 §7.3、§10.4）。依赖边界与二次上限：`tokio-tungstenite 0.29`/`tungstenite 0.29` 在客户端握手中以内部 `AttackCheck` 限制读取（单次读取 4 KiB 缓冲；总读取超 64 KiB、读取次数超 512 或 64 次后平均每次不足 128 字节均报 `AttackAttempt` 并终止握手），本 crate 将 `AttackAttempt` 映射为安全的握手错误；非 101 响应由 tungstenite 在解析完响应头后以 `Error::Http` 返回已缓冲在头部之后的尾部字节（不继续排空完整响应体；无尾字节时 body 为空并按稳定 fallback 处理），所以响应体读取已受依赖 64 KiB 总握手读取上限约束，本 crate 在其返回的受限切片上再以 `max_response_bytes` 做二次长度检查后再映射状态、头与可用 body（错误正文永不进入日志或错误 Debug/Display）。入站 `max_frame_size` 与 `max_message_size` 均设为 64 KiB（`MAX_WS_MESSAGE_BYTES`），超限帧/消息由底层协议栈以容量错误拒绝并映射为非会话致命、可重连的 `WsError::InvalidMessage`，不得无界分配或 panic。连接后客户端不发送任何 Text/Binary 数据帧，仅由底层协议栈自动回复 Ping/Pong 与 Close；读取由 `next_notification` 主动轮询驱动，调用方必须持续轮询且单次等待超时短于服务端心跳/空闲窗口（服务端 `Ping` 间隔 30 秒、空闲超时 90 秒；例如单次等待不超过 30 秒），以便排队的自动 `Pong` 回复在下一次读取轮询时写出并刷新；不得让已连接套接字长期无人轮询。读取循环把严格解析失败的文本帧、Binary 帧、连接断开与超时映射为可重连的 `WsError`（非会话致命）。Close 帧映射与 §7.4 一致：代码 `1008` 且 reason 为 `session_revoked` → `ClientError::SessionRevoked`；`credential_generation_changed` → `ClientError::CredentialGenerationChanged`（两者 `is_session_fatal()`，必须清空 DEK 并锁定）；`unexpected_data_frame` 与其他 Close/EOF/协议错误 → 非致命的可重连分类，不当作静默重连或会话失效处理；收到 Close 后、返回上述映射错误前，先对底层排队的自动 Close 回复执行一次有界（约 1 秒）尽力刷新并忽略刷新错误，不发送任何 Text/Binary 数据帧，刷新失败不得改写映射错误；Close reason 字符串不得进入 Display/Debug/日志。
@@ -1118,7 +1162,7 @@ PasswordNotebook-rs/
 - 空记录、超长记录、非法 Base64、截断数据、未知枚举和未知版本有界拒绝。
 - 敏感结构、OPAQUE 消息、WS 票据和调试输出不泄露秘密；登录错误与伪凭据流程不增加用户枚举侧信道。
 - 客户端 v1 负载编解码：Entry/Manifest/PurgeTombstone 严格 JSON 往返、缺失/未知字段拒收、`deleted` 显式 `null`、Purge 夹带旧条目字段拒收、Manifest 名称 trim/ASCII 大小写判重与首次拼写（含 `;`/`|`/换行的旧标签必须原样保留并可往返，管理入口分隔符规则不属于编解码层）；信封与明文的 `schema_version`、`record_kind`、`operation`、`id`/`record_id` 不一致必须拒绝；错误密钥/库/`key_version`、AAD 字段篡改、截断、超限与非法 JSON 均安全失败；密码/API 密钥字段与编解码缓冲使用 `Zeroizing`，`EntryPayload`/`PreparedMutation` 不 Clone 且 Debug 脱敏，错误 Debug/Display 不含明文、密文、serde 原始错误或令牌。
-- 客户端数据面与原语：`snapshot`/`delta` 精确固定 query（含/不含 `after_record_id`）、`limit=0` 本地拒绝、通用路径仍拒绝 `?`、URL/query 不含令牌、安全 GET 重试保持 query 一致且响应正确解码；`put_record`/`write_batch`/`PreparedMutation` 成功、`Idempotency-Key == encode_id_hex(mutation_id)`、自动重试与重复 `submit` 复用完全相同字节和幂等键、服务端幂等重放返回相同结果且只分配唯一 revision；本地校验拒绝空批、超过记录/字节上限、重复 `record_id`、`mutation_id`/`vault_id`/信封/Manifest 基准不匹配、`base_version` 溢出与超过 8 MiB 的精确请求体且不发起网络请求；新 PreparedMutation 使用不同随机 `mutation_id`；PreparedMutation 帮助覆盖 Entry 创建/更新、Purge、Manifest 更新和原子批次；409 `version_conflict`/`manifest_conflict` 映射类型化 `WriteConflict`（合并 `conflict`/`conflicts`、安全诊断字段）且不自动重试，其它 409/4xx 仍为错误；批次冲突整批无提交，按 `record_id` 读取当前密文解码后以新 `mutation_id`/新字节重试成功。
+- 客户端数据面与原语：`snapshot`/`delta` 精确固定 query（含/不含 `after_record_id`）、`limit=0` 本地拒绝、通用路径仍拒绝 `?`、URL/query 不含令牌、安全 GET 重试保持 query 一致且响应正确解码；`put_record`/`write_batch`/`PreparedMutation` 成功、`Idempotency-Key == encode_id_hex(mutation_id)`、自动重试与重复 `submit` 复用完全相同字节和幂等键、服务端幂等重放返回相同结果且只分配唯一 revision；本地校验拒绝空批、超过记录/字节上限、重复 `record_id`、`mutation_id`/`vault_id`/信封/Manifest 基准不匹配、`base_version` 溢出与超过 8 MiB 的精确请求体且不发起网络请求；新 PreparedMutation 使用不同随机 `mutation_id`；PreparedMutation 帮助覆盖 Entry 创建/更新、Purge、Manifest 更新和原子批次；409 `version_conflict`/`manifest_conflict`/`record_purged` 映射类型化 `WriteConflict`（合并 `conflict`/`conflicts`、安全诊断字段）且不自动重试，其它 409/4xx 仍为错误；批次冲突整批无提交，按 `record_id` 读取当前密文解码后以新 `mutation_id`/新字节重试成功。
 - 客户端响应关联回归：`get_record` 与 `read_current_record` 收到同库另一条合法记录的 200 JSON 或错误 vault 的合法密封记录时必须拒绝为固定安全 `InvalidResponse`，不得返回或解码错配记录；`put_record`/`write_batch`/`PreparedMutation` 收到 200 但 `mutation_id`/`record_id`/`record_version` 不匹配，或批次 `results` 缺失、多余、重复、未知 `record_id`、版本不符时必须返回安全错误且只发出一次请求，错误 Display/Debug/文案不含令牌、明文或密文；合法响应（批次结果乱序）正常通过；错配后同一 `PreparedMutation` 再次 `submit` 复用相同请求体字节与 `Idempotency-Key` 并成功（模拟响应丢失/错配后的幂等重放）。
 
 - 客户端同步状态机与检查点：多页全量快照固定 `snapshot_revision`/`restore_epoch`/`min_retained_revision`、页内跨页记录严格排序与 `next_after_record_id` 校验、缺失/重复 Manifest 拒绝、同版本不同密文拒绝、不同绑定检查点按新基线、所有失败保留旧文档与旧检查点；`SyncCheckpoint` 严格二进制往返、截断/尾部/超限/乱序重复/零世代拒绝与大小/记录数上限、绑定与世代 helper、`MemorySyncStateStore` 替换/清除/脱敏与固定错误文本；增量页版本规则（已有记录恰好 +1、新条目从 1、墓碑仅删除现有条目、同版本相同密文去重、同版本不同密文/版本倒退/跳号/墓碑后复活/固定 Manifest 非 Manifest 冲突/重复 Manifest 拒绝）、`next_cursor`/`latest_revision`/`has_more`/`change_revision` 连续性与记录排序、整页校验后先写检查点再原子应用、存储失败不推进且已提交页面保留；`snapshot_required` 高水位回退进入 `RestoreRequired`、否则自动回退全量、历史缺口与 `min_retained_revision`；`RestoreRequired` 对 epoch/世代/key version/revision 倒退/检查点记录缺失保留高水位与文档且必须显式接受，清除检查点失败保持 `RestoreRequired`，清除后全量失败保持空文档可重试；会话集成覆盖 `token_expired` 原请求刷新重放一次与二次过期锁定清理、致命错误代次感知清理、旧代次在途成功/致命错误不覆盖新会话、代次变化清空旧明文/墓碑、手动锁定保留检查点；实时驱动覆盖先同步再取票、每次连接新票、可重连票务/连接失败退避恢复、永久性票务错误不重试直接退出、WS 与轮询兜底互补、WS 通知触发增量、重复/乱序/错误 vault 通知忽略、终态 `RestoreRequired`/`Error` 不被状态通知改写、状态/epoch 变化不自动接受恢复、手动锁定与撤销 Close 清理退出及可停止。

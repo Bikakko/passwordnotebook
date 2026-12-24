@@ -1207,3 +1207,106 @@ fn move_entries_to_category_persists_when_only_categories_list_changes() {
         vec!["Orphan".to_string()]
     );
 }
+
+/// 在线镜像:读接口照旧工作,但所有本地写路径都必须 fail-closed。
+#[test]
+fn online_mirror_is_read_only_and_clears_on_lock() {
+    use password_notebook::model::Document;
+
+    let mut document = Document {
+        categories: vec!["Work".into()],
+        tags: vec!["Tag".into()],
+        ..Default::default()
+    };
+    let mut live = entry("Online", "Work", &["Tag"]);
+    live.id = Entry::new_id().unwrap();
+    let live_id = live.id.clone();
+    document.entries.push(live);
+
+    let mut vault = VaultService::new();
+    vault.install_online_mirror(document);
+    assert!(vault.is_online_mirror());
+    assert!(vault.is_unlocked(), "镜像模式下文档存在即可视为已解锁");
+    // 读接口正常。
+    assert_eq!(vault.entry_count(), 1);
+    assert_eq!(vault.known_categories(), vec!["Work".to_string()]);
+    assert_eq!(vault.known_tags(), vec!["Tag".to_string()]);
+
+    // 所有本地写接口都只读。
+    let write_errors = [
+        vault.add_entry(entry("Blocked", "Work", &[])).map(|_| ()),
+        vault.update_entry(entry("Blocked", "Work", &[])),
+        vault.move_to_bin(&live_id),
+        vault.move_entries_to_bin(std::slice::from_ref(&live_id)).map(|_| ()),
+        vault.restore_from_bin(&live_id),
+        vault.restore_entries_from_bin(std::slice::from_ref(&live_id)).map(|_| ()),
+        vault.purge(&live_id),
+        vault.purge_entries(std::slice::from_ref(&live_id)).map(|_| ()),
+        vault.move_entries_to_category(std::slice::from_ref(&live_id), "Other").map(|_| ()),
+        vault.empty_bin(),
+        vault.add_category("Other"),
+        vault.rename_category("Work", "Job"),
+        vault.remove_category("Work"),
+        vault.add_tag("Other"),
+        vault.rename_tag("Tag", "Label"),
+        vault.remove_tag("Tag"),
+        vault.update_settings(Default::default()),
+        vault.purge_expired_bin_entries(30).map(|_| ()),
+        vault.purge_bin_entries_older_than(0).map(|_| ()),
+        vault.toggle_favorite(&live_id).map(|_| ()),
+        vault.set_favorites(std::slice::from_ref(&live_id), true).map(|_| ()),
+        vault.save(),
+    ];
+    for result in write_errors {
+        assert!(
+            matches!(result, Err(VaultError::ReadOnly)),
+            "镜像模式下的本地写必须被拒绝, got {result:?}"
+        );
+    }
+    // 文档没有被任何一次失败写入改动。
+    assert_eq!(vault.entry_count(), 1);
+    assert!(vault.document().unwrap().entries[0].deleted.is_none());
+
+    // 导入同样被拒绝(它在副本上算,提交前就必须拦下)。
+    let import = ImportData {
+        entries: vec![entry("Imported", "Work", &[])],
+        categories: vec![],
+        tags: vec![],
+    };
+    assert!(matches!(
+        vault.import_entries(import, DuplicateStrategy::Append),
+        Err(VaultError::ReadOnly)
+    ));
+
+    // 锁定会清掉镜像标记与文档。
+    vault.lock();
+    assert!(!vault.is_online_mirror());
+    assert!(!vault.is_unlocked());
+    assert!(vault.document().is_none());
+
+    // clear_online_mirror 同样回到锁定形态。
+    let mut document = Document::default();
+    document.entries.push(entry("Again", "", &[]));
+    vault.install_online_mirror(document);
+    assert!(vault.is_online_mirror());
+    vault.clear_online_mirror();
+    assert!(!vault.is_online_mirror());
+    assert!(!vault.is_unlocked());
+}
+
+#[test]
+fn clear_online_mirror_never_wipes_an_unlocked_local_vault() {
+    let tv = TempVault::new("mirror-guard");
+    tv.create(PASSWORD);
+    let mut vault = VaultService::new();
+    vault.open(&tv.path, PASSWORD).unwrap();
+    vault.add_entry(entry("Local", "", &[])).unwrap();
+    assert!(vault.is_unlocked() && !vault.is_online_mirror());
+
+    // 迟到的在线失败/锁定事件调用 clear_online_mirror 时,本地已解锁会话必须原样保留。
+    vault.clear_online_mirror();
+    assert!(vault.is_unlocked());
+    assert!(!vault.is_online_mirror());
+    assert_eq!(vault.entry_count(), 1);
+    assert!(vault.path().is_some());
+}

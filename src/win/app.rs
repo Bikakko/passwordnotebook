@@ -23,6 +23,10 @@ pub struct AppState {
     pub main: HWND,
     /// 主窗口当前处于哪种形态。
     pub mode: Mode,
+    /// 在线模式会话(后台桥 + UI 侧状态)。`None` 表示单机模式。
+    pub online: Option<super::online::OnlineBridge>,
+    /// 在线模式的显示状态(与 `online` 同生命周期,单独存便于状态栏读取)。
+    pub online_state: super::online::OnlineUiState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

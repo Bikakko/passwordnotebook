@@ -338,8 +338,16 @@ fn copy_clicked(dialog: HWND, child: HWND) {
     ui::set_text(s.status, &message);
 }
 
-/// 「编辑…」:嵌套打开条目编辑器,保存后就地刷新本弹窗。
+/// 「编辑…」:嵌套打开条目编辑器,本地模式就地刷新,在线模式提交后台草稿。
 fn edit_entry(hwnd: HWND) {
+    let online = app::state().vault.is_online_mirror();
+    if online && !crate::win::online::session::writable() {
+        ui::set_text(
+            st(hwnd).status,
+            &format!("{}，暂不能修改", main_ui::online_status_hint()),
+        );
+        return;
+    }
     let (entry, id) = {
         let s = st(hwnd);
         (s.entry.clone(), s.entry.id.clone())
@@ -354,6 +362,28 @@ fn edit_entry(hwnd: HWND) {
     let Some(updated) = updated else {
         return;
     };
+
+    if online {
+        if !crate::win::online::session::writable() {
+            ui::set_text(
+                st(hwnd).status,
+                &format!("{}，暂不能修改", main_ui::online_status_hint()),
+            );
+            return;
+        }
+        let payload = crate::win::online::write::entry_to_payload(&updated);
+        let main = st(hwnd).main;
+        main_ui::submit_online_write(
+            main,
+            crate::win::online::OnlineWrite::Replace { payload },
+            "修改",
+        );
+        st(hwnd).changed = true;
+        // 在线保存是异步的:关闭详情把结果/冲突提示交回主窗口统一处理,
+        // 避免详情快照停在提交前的旧值。
+        ui::destroy_window(hwnd);
+        return;
+    }
 
     let result = app::state().vault.update_entry(updated);
 

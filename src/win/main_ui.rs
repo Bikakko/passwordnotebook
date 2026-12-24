@@ -25,8 +25,8 @@ use super::tokens::*;
 use super::ui;
 use super::ui::{scale, unscale};
 use super::{
-    clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_recovery, dlg_settings,
-    dlg_taxonomy, dlg_transfer, dpapi, hello, idle, listview_select,
+    clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_online, dlg_recovery,
+    dlg_settings, dlg_taxonomy, dlg_transfer, dpapi, hello, idle, listview_select,
 };
 
 /// 列表列定义:(列标题, 96 DPI 基准逻辑像素宽度, 默认百分比分配)
@@ -65,6 +65,8 @@ pub const ID_HELLO_BTN: usize = 2010;
 const ID_FORGOT_BTN: usize = 2011;
 pub const ID_GOTO_CREATE_BTN: usize = 2012;
 const ID_UNLOCK_ERROR: usize = 2013;
+/// 解锁页「在线登录…」入口。
+const ID_ONLINE_BTN: usize = 2014;
 
 const ID_CREATE_TITLE: usize = 2101;
 const ID_CREATE_HINT: usize = 2102;
@@ -170,6 +172,8 @@ pub struct MainUi {
     pub hello_btn: HWND,
     pub forgot_btn: HWND,
     pub goto_create_btn: HWND,
+    /// 解锁页「在线登录…」:走后台桥登录自建服务端。
+    pub online_btn: HWND,
     pub unlock_error: HWND,
 
     pub create_title: HWND,
@@ -278,6 +282,7 @@ impl MainUi {
             hello_btn: zero,
             forgot_btn: zero,
             goto_create_btn: zero,
+            online_btn: zero,
             unlock_error: zero,
             create_title: zero,
             create_hint: zero,
@@ -347,7 +352,7 @@ fn st(hwnd: HWND) -> &'static mut MainUi {
 const ALL_CONTROL_IDS: &[usize] = &[
     ID_UNLOCK_TITLE, ID_UNLOCK_HINT, ID_UNLOCK_PATH_LABEL, ID_UNLOCK_PATH, ID_UNLOCK_PW_LABEL,
     ID_UNLOCK_PW, ID_UNLOCK_SHOW, ID_UNLOCK_BTN, ID_HELLO_BTN, ID_FORGOT_BTN, ID_GOTO_CREATE_BTN,
-    ID_UNLOCK_ERROR,
+    ID_ONLINE_BTN, ID_UNLOCK_ERROR,
     ID_CREATE_TITLE, ID_CREATE_HINT, ID_CREATE_PATH_LABEL, ID_CREATE_PATH, ID_CREATE_PW_LABEL,
     ID_CREATE_PW, ID_CREATE_SHOW, ID_CREATE_PW2_LABEL, ID_CREATE_PW2, ID_CREATE_STRENGTH,
     ID_CREATE_BTN, ID_CREATE_ERROR,
@@ -531,6 +536,7 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.hello_btn = button(hwnd, "使用 Windows Hello 解锁", BS_PUSHBUTTON, ID_HELLO_BTN);
     s.forgot_btn = button(hwnd, "忘记登录密码？", BS_PUSHBUTTON, ID_FORGOT_BTN);
     s.goto_create_btn = button(hwnd, "创建新密码本", BS_PUSHBUTTON, ID_GOTO_CREATE_BTN);
+    s.online_btn = button(hwnd, "在线登录…", BS_PUSHBUTTON, ID_ONLINE_BTN);
     s.unlock_error = text(hwnd, "", ID_UNLOCK_ERROR);
 
     s.create_title = text(hwnd, "创建新密码本", ID_CREATE_TITLE);
@@ -686,6 +692,10 @@ pub fn apply_mode(hwnd: HWND) {
         bin_empty_icon,
         bin_rows_empty,
         hello_btn,
+        online_btn,
+        unlock_btn,
+        forgot_btn,
+        create_btn,
         hello_available,
         unlock_path,
         create_path,
@@ -724,6 +734,10 @@ pub fn apply_mode(hwnd: HWND) {
             s.bin_empty_icon,
             s.bin_rows.is_empty(),
             s.hello_btn,
+            s.online_btn,
+            s.unlock_btn,
+            s.forgot_btn,
+            s.create_btn,
             s.hello_available,
             s.unlock_path,
             s.create_path,
@@ -761,9 +775,17 @@ pub fn apply_mode(hwnd: HWND) {
     // Windows Hello 按钮只在解锁界面出现(且要有可用的免密缓存)。
     // 注意:必须在**所有**形态下显式设置它 —— 只写 `if unlock` 的话,
     // 从解锁界面切走时它会保持可见,一路带到密码管理界面上。
+    // 在线登录在途时互斥本地解锁/新建/找回入口,避免两边同时解锁互相覆盖。
+    let online_busy = crate::win::online::session::login_busy();
+    ui::enable(unlock_btn, !online_busy);
+    ui::enable(forgot_btn, !online_busy);
+    ui::enable(goto_create_btn, !online_busy);
+    ui::enable(create_btn, !online_busy);
+
     if unlock {
         let cached = has_quick_unlock_cache();
         ui::set_visible(hello_btn, hello_available && cached);
+        ui::enable(hello_btn, !online_busy);
     } else {
         ui::set_visible(hello_btn, false);
         // 顺带把可能还在轮询的 Hello 验证停掉,别让它跨形态继续生效。
@@ -771,6 +793,17 @@ pub fn apply_mode(hwnd: HWND) {
         hello::cancel();
         st(hwnd).pending_hello_dek = None;
     }
+
+    // 在线登录入口只在解锁界面出现,且登录进行中/已登录时隐藏:
+    // 没有桥、上一次登录失败或已锁定(login_in_progress 与 active 均为假)时放出来,
+    // 让用户能重试或换服务器。
+    let online_entry = unlock && {
+        let state = app::state();
+        !state.online_state.login_in_progress
+            && !state.online_state.login_pending
+            && !state.online_state.active
+    };
+    ui::set_visible(online_btn, online_entry);
 
     // 数据库位置只读显示。正常情况下只给文件名,避免界面上出现绝对路径。
     let display = crate::paths::vault_display_path();
@@ -813,6 +846,7 @@ struct FormControls {
     hello_btn: HWND,
     forgot_btn: HWND,
     goto_create_btn: HWND,
+    online_btn: HWND,
     strength: HWND,
     pw2_label: HWND,
     pw2: HWND,
@@ -853,6 +887,7 @@ fn layout_inner(hwnd: HWND) {
                     hello_btn: HWND::default(),
                     forgot_btn: HWND::default(),
                     goto_create_btn: HWND::default(),
+                    online_btn: HWND::default(),
                     strength: s.create_strength,
                     pw2_label: s.create_pw2_label,
                     pw2: s.create_pw2,
@@ -871,6 +906,7 @@ fn layout_inner(hwnd: HWND) {
                     hello_btn: s.hello_btn,
                     forgot_btn: s.forgot_btn,
                     goto_create_btn: s.goto_create_btn,
+                    online_btn: s.online_btn,
                     strength: HWND::default(),
                     pw2_label: HWND::default(),
                     pw2: HWND::default(),
@@ -1125,6 +1161,10 @@ fn layout_form(s: &FormControls, x: i32, mut y: i32, w: i32, create: bool) {
         y += scale(50);
         ui::move_to(s.forgot_btn, x, y, scale(150), scale(30));
         ui::move_to(s.goto_create_btn, x + scale(166), y, scale(160), scale(30));
+        // 面板最窄可到 320:在线登录入口放在第三行左起,与上面两行同宽,
+        // 不再外推到 x+342(会超出窄面板右缘)。
+        y += scale(36);
+        ui::move_to(s.online_btn, x, y, scale(160), scale(30));
         y += scale(44);
         ui::move_to(s.error, x, y, w, scale(48));
     } else {
@@ -1539,13 +1579,22 @@ fn update_status(hwnd: HWND) {
     } else {
         String::new()
     };
+    // 在线模式在状态栏第一行末尾挂一个状态指示(单机模式为空串)。
+    let online_part = {
+        let label = app::state().online_state.label();
+        if label.is_empty() {
+            String::new()
+        } else {
+            format!(" · {label}")
+        }
+    };
     // 有改动没能落盘:必须一直挂在状态栏上,不能只在出错那一下弹个框。
     // 这些改动**不丢数据**(下次任何一次成功保存都会一并写出),但会随锁定消失,
     // 也不能说成「已保存」——两边都不能骗用户。
     ui::set_text(
         s.status,
         &format!(
-            "共 {total} 条，显示 {}{bin_part}{fav_part}{sel_part}\r\n{}{}",
+            "共 {total} 条，显示 {}{bin_part}{fav_part}{sel_part}{online_part}\r\n{}{}",
             s.rows.len(),
             vault_path_text(),
             unsaved_note(),
@@ -1635,6 +1684,15 @@ fn selected_bin_entry_ids(hwnd: HWND) -> Vec<String> {
     ui::listview_selected_indices(s.bin_list)
         .into_iter()
         .filter_map(|index| s.bin_rows.get(index as usize).cloned())
+        .collect()
+}
+
+/// 当前回收站(已删除)条目的全部 id(清空回收站用)。
+fn deleted_entry_ids() -> Vec<String> {
+    app::state()
+        .vault
+        .deleted_entries()
+        .map(|entry| entry.id.clone())
         .collect()
 }
 
@@ -1766,12 +1824,21 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
         ID_UNLOCK_BTN if code == BN_CLICKED => unlock_with_password(hwnd),
         ID_HELLO_BTN if code == BN_CLICKED => unlock_with_hello(hwnd),
         ID_FORGOT_BTN if code == BN_CLICKED => {
+            if crate::win::online::session::login_busy() {
+                set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+                return;
+            }
             let path = vault_path();
             if dlg_recovery::show_recover(hwnd, &path) {
                 after_unlock(hwnd);
             }
         }
+        ID_ONLINE_BTN if code == BN_CLICKED => online_login(hwnd),
         ID_GOTO_CREATE_BTN if code == BN_CLICKED => {
+            if crate::win::online::session::login_busy() {
+                set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+                return;
+            }
             {
                 let state = app::state();
                 // 只有尚未解锁的形态才允许切到创建页;已解锁时绝不能把界面切走。
@@ -1827,6 +1894,9 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             apply_mode(hwnd);
         }
         ID_TAXONOMY_BTN if code == BN_CLICKED => {
+            if block_online_write(hwnd) {
+                return;
+            }
             dlg_taxonomy::show(hwnd);
             if is_unlocked_mode() {
                 refresh_all(hwnd);
@@ -1858,8 +1928,20 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
 
         // --- 回收站 ---
         ID_BIN_RESTORE_BTN if code == BN_CLICKED => {
+            let online = app::state().vault.is_online_mirror();
+            if online && !online_write_ready(hwnd) {
+                return;
+            }
             let ids = selected_bin_entry_ids(hwnd);
             if !ids.is_empty() {
+                if online {
+                    submit_online_write(
+                        hwnd,
+                        crate::win::online::OnlineWrite::RestoreFromBin { ids },
+                        "恢复",
+                    );
+                    return;
+                }
                 if let Err(e) = app::state().vault.restore_entries_from_bin(&ids) {
                     report_op_failed(hwnd, &e, "恢复失败");
                 }
@@ -1868,6 +1950,10 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_BIN_PURGE_BTN if code == BN_CLICKED => {
+            let online = app::state().vault.is_online_mirror();
+            if online && !online_write_ready(hwnd) {
+                return;
+            }
             let ids = selected_bin_entry_ids(hwnd);
             let prompt = if ids.len() == 1 {
                 "彻底删除后无法恢复，确定继续吗？".to_string()
@@ -1879,6 +1965,14 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
                     apply_mode(hwnd);
                     return;
                 }
+                if online {
+                    submit_online_write(
+                        hwnd,
+                        crate::win::online::OnlineWrite::Purge { ids },
+                        "彻底删除",
+                    );
+                    return;
+                }
                 if let Err(e) = app::state().vault.purge_entries(&ids) {
                     report_save_failed(hwnd, &e);
                 }
@@ -1886,12 +1980,29 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_BIN_EMPTY_BTN if code == BN_CLICKED => {
+            let online = app::state().vault.is_online_mirror();
+            if online && !online_write_ready(hwnd) {
+                return;
+            }
             if app::state().vault.deleted_count() == 0 {
                 return;
             }
             if ui::confirm(hwnd, "将彻底删除回收站中的所有条目，确定继续吗？", "清空回收站") {
                 if app::state().mode != Mode::Bin || !app::state().vault.is_unlocked() {
                     apply_mode(hwnd);
+                    return;
+                }
+                if online {
+                    // 在线:回收站里所有条目的 ID 逐条彻底删除(在线镜像的回收站条目
+                    // 就是 deleted != None 的那些)。
+                    let ids = deleted_entry_ids();
+                    if !ids.is_empty() {
+                        submit_online_write(
+                            hwnd,
+                            crate::win::online::OnlineWrite::Purge { ids },
+                            "清空回收站",
+                        );
+                    }
                     return;
                 }
                 if let Err(e) = app::state().vault.empty_bin() {
@@ -2312,6 +2423,10 @@ pub fn on_column_resized(hwnd: HWND) {
     if app::state().mode != Mode::Unlocked || !app::state().vault.is_unlocked() {
         return;
     }
+    // 在线镜像下设置不可写:列宽只在内存里变,不要落盘、也不要弹失败框。
+    if app::state().vault.is_online_mirror() {
+        return;
+    }
     let s = st(hwnd);
     let logical_widths: Vec<i32> = (0..MAIN_LIST_COLUMNS.len())
         .map(|i| {
@@ -2334,6 +2449,10 @@ fn save_favorites_only(hwnd: HWND) {
         return;
     }
     app::state().settings.favorites_only = checked;
+    // 在线镜像下设置不可写:只在内存里记住筛选状态,不落盘也不弹失败框。
+    if app::state().vault.is_online_mirror() {
+        return;
+    }
     let settings = app::state().settings.clone();
     if let Err(e) = app::state().vault.update_settings(settings) {
         // 勾选状态已改在内存里,状态栏的未落盘警告会如实提示。
@@ -2634,6 +2753,10 @@ fn category_add(hwnd: HWND) {
         apply_mode(hwnd);
         return;
     }
+    // 在线:新增分类只改共享 Manifest(不级联条目),可直接走在线写路径。
+    if try_online_taxonomy_add(hwnd, Some(&name), None) {
+        return;
+    }
     match app::state().vault.add_category(&name) {
         Ok(()) => refresh_all(hwnd),
         Err(e) => {
@@ -2659,6 +2782,9 @@ fn current_category(hwnd: HWND) -> Option<String> {
 }
 
 fn category_rename(hwnd: HWND) {
+    if block_online_write(hwnd) {
+        return;
+    }
     let Some(old) = current_category(hwnd) else {
         ui::info(hwnd, "请先选中一个分类。", "提示");
         return;
@@ -2682,6 +2808,9 @@ fn category_rename(hwnd: HWND) {
 }
 
 fn category_delete(hwnd: HWND) {
+    if block_online_write(hwnd) {
+        return;
+    }
     let Some(name) = current_category(hwnd) else {
         ui::info(hwnd, "请先选中一个分类。", "提示");
         return;
@@ -2728,6 +2857,10 @@ fn tag_add(hwnd: HWND) {
         apply_mode(hwnd);
         return;
     }
+    // 在线:新增标签只改共享 Manifest(不级联条目),可直接走在线写路径。
+    if try_online_taxonomy_add(hwnd, None, Some(&name)) {
+        return;
+    }
     match app::state().vault.add_tag(&name) {
         Ok(()) => refresh_all(hwnd),
         Err(e) => {
@@ -2766,6 +2899,9 @@ fn refresh_and_select_tag(hwnd: HWND, target: &str) {
 }
 
 fn tag_rename(hwnd: HWND) {
+    if block_online_write(hwnd) {
+        return;
+    }
     let Some(old) = current_tag(hwnd) else {
         ui::info(hwnd, "请先选中一个标签。", "提示");
         return;
@@ -2789,6 +2925,9 @@ fn tag_rename(hwnd: HWND) {
 }
 
 fn tag_delete(hwnd: HWND) {
+    if block_online_write(hwnd) {
+        return;
+    }
     let Some(name) = current_tag(hwnd) else {
         ui::info(hwnd, "请先选中一个标签。", "提示");
         return;
@@ -2829,6 +2968,9 @@ fn tag_delete(hwnd: HWND) {
 }
 
 fn move_selected_to_category(hwnd: HWND, category: String) {
+    if block_online_write(hwnd) {
+        return;
+    }
     let ids = selected_entry_ids(hwnd);
     if ids.is_empty() {
         return;
@@ -2854,6 +2996,12 @@ fn move_selected_to_category(hwnd: HWND, category: String) {
 
 pub fn on_timer(hwnd: HWND, id: usize) {
     match id {
+        ONLINE_LOGIN_TIMER => {
+            on_online_timer(hwnd);
+        }
+        ONLINE_REFRESH_TIMER => {
+            on_online_refresh_timer(hwnd);
+        }
         TIMER_CLIPBOARD => {
             let s = st(hwnd);
 
@@ -2906,7 +3054,14 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             // 保存必然失败、用户填的内容白填。对话框关闭后定时器会再评估。
             // 判据用「库是否解锁」而不是形态:回收站页(Bin)同样握着解锁键,
             // 原来按 `mode != Unlocked` 判断会把整个回收站页漏掉。
-            if !app::state().vault.is_unlocked() || dialog::is_modal_open() {
+            if dialog::is_modal_open() {
+                return;
+            }
+            // 同锁屏:在线登录在途/后台已解锁时,即使镜像尚未安装也要能锁。
+            let online_pending = ONLINE_LOGIN_POLLS.get() > 0
+                || crate::win::online::session::login_pending()
+                || crate::win::online::session::backend_unlocked();
+            if !app::state().vault.is_unlocked() && !online_pending {
                 return;
             }
             // `is_none_or`:拿不到输入信息(检测失败)时按已超时处理 ——
@@ -2972,12 +3127,23 @@ fn idle_timeout_seconds() -> Option<u64> {
             return Some(t as u64);
         }
     }
+    // 在线模式尚无本地安全设置（§11.4 的 LocalSettings 拆分在 M7/#10c2）：
+    // Settings::default() 的 0 = 跟随屏保，而系统未启用屏保时会落到「永不锁定」。
+    // 在设置可写之前先回退到固定保守值，避免在线库长时间不锁。
+    if app::state().vault.is_online_mirror() || crate::win::online::session::login_busy() {
+        return Some(5 * 60);
+    }
     None
 }
 
 pub fn on_session_locked(hwnd: HWND) {
-    // 判据同空闲锁定:回收站页(Bin)也是已解锁状态,不能漏掉。
-    if app::state().vault.is_unlocked() {
+    // 不能只看 vault.is_unlocked():在线登录在途(镜像未装)或 RestoreRequired
+    // 已清镜像时 vault 未解锁,但后台会话可能已经/即将解锁。锁屏必须 fail-closed,
+    // 否则后台登录成功后会把明文装进锁屏状态的界面。
+    let online_pending = ONLINE_LOGIN_POLLS.get() > 0
+        || crate::win::online::session::login_pending()
+        || crate::win::online::session::backend_unlocked();
+    if app::state().vault.is_unlocked() || online_pending {
         // 锁屏是系统事件,不能弹窗 —— 未落盘的改动会随这次锁定丢失。
         lock_vault(hwnd, false);
     }
@@ -3058,6 +3224,12 @@ fn reset_unlock_form(hwnd: HWND) {
 }
 
 fn unlock_with_password(hwnd: HWND) {
+    // 在线登录在途时不允许同时本地解锁:两边都成功时,后到的在线镜像会覆盖
+    // 本地会话。等在线登录成功/失败后再操作。
+    if crate::win::online::session::login_busy() {
+        set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+        return;
+    }
     let path = vault_path();
     let password = ui::get_secret(st(hwnd).unlock_pw);
     if password.is_empty() {
@@ -3082,6 +3254,10 @@ fn unlock_with_password(hwnd: HWND) {
 }
 
 fn unlock_with_hello(hwnd: HWND) {
+    if crate::win::online::session::login_busy() {
+        set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+        return;
+    }
     let path = vault_path();
     let header = match VaultService::peek_header(Path::new(&path)) {
         Ok(header) => header,
@@ -3124,6 +3300,11 @@ fn finish_hello(hwnd: HWND, verified: bool) {
     if app::state().mode != Mode::Unlock || app::state().vault.is_unlocked() {
         return;
     }
+    // 指纹框是异步的:验证期间用户可能已发起在线登录。此时不能再本地解锁,
+    // 否则要走到 Opened 才被互斥挡住(还会留下 30 秒空轮询)。dek 随 Drop 清零。
+    if crate::win::online::session::login_busy() {
+        return;
+    }
 
     if !verified {
         crate::logging::warn("Windows Hello 验证未通过");
@@ -3152,6 +3333,9 @@ fn finish_hello(hwnd: HWND, verified: bool) {
 /// 启动时尝试静默免密解锁(仅当缓存不要求 Windows Hello)。
 pub fn try_auto_unlock(hwnd: HWND) {
     if app::state().mode != Mode::Unlock {
+        return;
+    }
+    if crate::win::online::session::login_busy() {
         return;
     }
     let path = vault_path();
@@ -3259,7 +3443,676 @@ fn after_unlock(hwnd: HWND) {
     apply_mode(hwnd);
 }
 
+// ---------- 在线模式 ----------
+
+/// 在线镜像模式下拦截本地写入口:写入只能走后台草稿命令(下一子任务接入)。
+///
+/// 返回 `true` 表示已拦截并给了提示,调用方应直接返回。放在每个写入口最前面,
+/// 而不是靠 `VaultService` 的 `ReadOnly` 报错兜底 —— 后者会让用户走到确认框
+/// 之后才看到「不能修改」,还会调用 `refresh_*` 重绘一个并未变化的列表。
+/// 在线镜像模式下拦截尚未接入在线写路径的本地写入口。
+///
+/// 条目新建/编辑/删除/收藏/回收站已改走后台草稿(见 [`submit_online_write`]);
+/// 这里剩下的是分类/标签管理与「移动到分类」——它们会级联改写多条记录,在
+/// Manifest 写入(#10c2b)与批量移动接入前先整体拦截,给出明确提示。
+fn block_online_write(hwnd: HWND) -> bool {
+    if !app::state().vault.is_online_mirror() {
+        return false;
+    }
+    ui::info(
+        hwnd,
+        "在线模式下暂不支持在此管理分类/标签或批量移动。\n条目本身可以新建、编辑、删除、收藏与彻底删除。",
+        "在线模式",
+    );
+    true
+}
+
+/// 在线写入口的前置检查:只有「已就绪」的在线镜像可写。
+///
+/// `Reconnecting`/`FullSync`/`RestoreRequired` 等状态不允许编辑(与门面
+/// `ensure_editable` 一致);不满足时给出提示并返回 false,调用方直接返回。
+fn online_write_ready(hwnd: HWND) -> bool {
+    if crate::win::online::session::writable() {
+        return true;
+    }
+    flash_status(hwnd, &format!("{}，暂不能修改", online_status_hint()));
+    false
+}
+
+/// 不可写时的具体原因(状态栏提示用)。
+pub(crate) fn online_status_hint() -> &'static str {
+    match app::state().online_state.status {
+        pnb_client_core::ServiceStatus::Reconnecting => "在线正在重连（只读）",
+        pnb_client_core::ServiceStatus::FullSync => "在线正在同步",
+        pnb_client_core::ServiceStatus::SnapshotRequired => "在线需要全量同步",
+        pnb_client_core::ServiceStatus::RestoreRequired(_) => "在线需要确认恢复",
+        pnb_client_core::ServiceStatus::Inactive(_) => "在线库不可用",
+        pnb_client_core::ServiceStatus::Error => "在线状态错误",
+        _ => "在线尚未就绪",
+    }
+}
+
+/// 提交一条在线写入;失败(桥关闭/队列满)时提示而不静默丢弃。
+///
+/// 真正的成功/失败/冲突结果在 `WriteApplied`/`WriteFailed`/`WriteConflict`
+/// 事件里回传,由 [`handle_write_notices`] 处理。
+pub(crate) fn submit_online_write(hwnd: HWND, write: crate::win::online::OnlineWrite, action: &str) {
+    match crate::win::online::session::submit_write(write) {
+        Ok(_op) => flash_status(hwnd, &format!("正在提交{action}…")),
+        Err(crate::win::online::BridgeError::Busy) => {
+            flash_status(hwnd, "在线写入队列忙，请稍后重试")
+        }
+        Err(_) => flash_status(hwnd, "在线会话已关闭，无法写入"),
+    }
+}
+
+/// 在线新增分类/标签:只改共享 Manifest(不级联改写条目),合并进当前集合后提交。
+///
+/// 返回 `true` 表示已走在线路径(调用方不要再走本地写)。重命名/删除会级联改写
+/// 条目,本函数不处理,调用方仍在 `block_online_write` 里拦截。
+fn try_online_taxonomy_add(hwnd: HWND, category: Option<&str>, tag: Option<&str>) -> bool {
+    if !app::state().vault.is_online_mirror() {
+        return false;
+    }
+    if !online_write_ready(hwnd) {
+        return true;
+    }
+    if category.is_none() && tag.is_none() {
+        return true;
+    }
+    let action = if category.is_some() {
+        "新建分类失败"
+    } else {
+        "新建标签失败"
+    };
+    // 以门面最新 Manifest 为准(含 bin_retention_days),而不是可能滞后的
+    // 界面缓存;空名/重名/标签分隔符在提交前按本地同一套规则拒绝,集合
+    // 没有真正变化时绝不发出一次无操作 Manifest 写入。
+    let manifest = app::state()
+        .online
+        .as_ref()
+        .and_then(|bridge| {
+            bridge
+                .service()
+                .with_document(|vault| vault.manifest_payload().cloned())
+        })
+        .flatten();
+    let Some(manifest) = manifest else {
+        report_op_failed(hwnd, &crate::error::VaultError::Locked, action);
+        return true;
+    };
+    let mut categories = manifest.categories.clone();
+    let mut tags = manifest.tags.clone();
+    let result = (|| -> Result<(), crate::error::VaultError> {
+        if let Some(raw) = category {
+            let name = crate::vault::trimmed_name(raw)?;
+            crate::vault::reject_duplicate(&categories, name, "该分类已存在。")?;
+            categories = crate::online_write::merge_names(&categories, &[name.to_owned()]);
+        }
+        if let Some(raw) = tag {
+            let name = crate::vault::trimmed_name(raw)?;
+            crate::vault::reject_tag_separators(name)?;
+            crate::vault::reject_duplicate(&tags, name, "该标签已存在。")?;
+            tags = crate::online_write::merge_names(&tags, &[name.to_owned()]);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        report_op_failed(hwnd, &error, action);
+        return true;
+    }
+    submit_online_write(
+        hwnd,
+        crate::win::online::OnlineWrite::Manifest {
+            categories,
+            tags,
+            bin_retention_days: manifest.settings.bin_retention_days,
+        },
+        "分类与标签",
+    );
+    true
+}
+
+/// 处理后台回传的写入提示(成功/失败/冲突)。
+///
+/// 在事件泵之后调用:成功刷新列表、失败弹出错误、冲突弹确认框并决定是否覆盖
+/// 重试。`ui::confirm`/`ui::error` 是裸 `MessageBoxW`(自带消息泵却不登记
+/// `MODAL_DEPTH`),消息泵会重入 `WM_ONLINE_NOTIFY` 再调本函数,因此用
+/// `WRITE_NOTICE_OPEN` 防重入,避免弹框叠加。
+pub fn handle_write_notices(hwnd: HWND) {
+    use crate::win::online::session::WriteNotice;
+    thread_local! {
+        static WRITE_NOTICE_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WRITE_NOTICE_OPEN.with(|c| c.set(false));
+        }
+    }
+    if WRITE_NOTICE_OPEN.with(std::cell::Cell::get) {
+        return;
+    }
+    WRITE_NOTICE_OPEN.with(|c| c.set(true));
+    let _guard = Guard;
+    loop {
+        if crate::win::online::session::peek_write_notice().is_none() {
+            break;
+        }
+        // 成功/失败/冲突都在同一规则下让路:锁屏、解锁页、已有模态框时保留
+        // 队首稍后再处理(1s 刷新定时器与登录轮询都会再次调用本函数)。
+        if !online_write_dialog_allowed() {
+            return;
+        }
+        let Some(notice) = crate::win::online::session::take_write_notice() else {
+            break;
+        };
+        match notice {
+            WriteNotice::Applied { label } => {
+                // 写入成功后引擎已增量刷新;立刻重装镜像让列表反映最新数据,
+                // 不依赖下一次 1s 轮询。若刷新本身失败(引擎重连/需全量),
+                // 如实提示「已保存，正在同步最新状态」而不是假装已同步。
+                refresh_from_mirror_now(hwnd);
+                let synced = app::state()
+                    .online
+                    .as_ref()
+                    .is_some_and(|bridge| {
+                        matches!(
+                            bridge.service().status(),
+                            pnb_client_core::ServiceStatus::Ready
+                        )
+                    });
+                if synced {
+                    flash_status(hwnd, &format!("{label}已保存"));
+                } else {
+                    flash_status(hwnd, &format!("{label}已保存，正在同步最新状态"));
+                }
+            }
+            WriteNotice::Failed { label, error } => {
+                // 批量操作可能已提交了前面若干条:先按服务器真实状态刷新,再提示。
+                refresh_from_mirror_now(hwnd);
+                ui::error(
+                    hwnd,
+                    &format!("{label}失败：{}", online_write_error_text(error)),
+                    label,
+                );
+            }
+            WriteNotice::Conflict {
+                op,
+                kind,
+                is_create,
+                retry_staged,
+                refreshed,
+            } => {
+                let advice =
+                    crate::online_write::conflict_advice(kind, is_create, retry_staged);
+                let (title, body) = crate::online_write::conflict_message(
+                    kind,
+                    is_create,
+                    retry_staged,
+                    refreshed,
+                );
+                if matches!(advice, crate::online_write::ConflictAdvice::OverwriteOnRetry) {
+                    let confirmed = ui::confirm(hwnd, body, title);
+                    // 确认框是自带消息泵的 MessageBoxW:期间可能已锁屏/锁定
+                    // 或清掉在线镜像。此时只静默丢弃暂存草稿,不在锁定后的
+                    // 界面上继续弹错误或刷状态栏。
+                    if !dialog::still_open(hwnd)
+                        || !online_write_dialog_allowed()
+                        || !app::state().vault.is_online_mirror()
+                    {
+                        crate::win::online::session::discard_pending_write(op);
+                        return;
+                    }
+                    if confirmed {
+                        match crate::win::online::session::retry_write(op) {
+                            Ok(()) => flash_status(hwnd, "正在覆盖保存…"),
+                            Err(error) => {
+                                crate::win::online::session::discard_pending_write(op);
+                                refresh_from_mirror_now(hwnd);
+                                let hint = match error {
+                                    crate::win::online::BridgeError::Busy => {
+                                        "在线写入队列忙，请稍后重新操作。"
+                                    }
+                                    _ => "在线会话已关闭，无法覆盖保存。",
+                                };
+                                ui::error(hwnd, hint, "保存冲突");
+                            }
+                        }
+                    } else {
+                        // 放弃本次修改:同步丢弃后台暂存的明文草稿。后台
+                        // 回传冲突前已尝试向服务器同步;若当时同步失败,
+                        // 这里再请求一次并如实提示尚未取得最新版本。
+                        crate::win::online::session::discard_pending_write(op);
+                        if refreshed {
+                            refresh_from_mirror_now(hwnd);
+                            flash_status(hwnd, "已放弃本次修改");
+                        } else {
+                            let _ = crate::win::online::session::sync_now();
+                            refresh_from_mirror_now(hwnd);
+                            flash_status(
+                                hwnd,
+                                "已放弃本次修改；尚未取得服务器最新版本，请等待同步完成",
+                            );
+                        }
+                    }
+                } else {
+                    // 终态/无草稿可重试:后台回传前已尝试同步服务器最新
+                    // 状态;若未成功,再请求一次同步,文案也会说明尚未刷新,
+                    // 不引导用户立刻基于旧列表重做。
+                    if !refreshed {
+                        let _ = crate::win::online::session::sync_now();
+                    }
+                    refresh_from_mirror_now(hwnd);
+                    ui::info(hwnd, body, title);
+                }
+            }
+        }
+    }
+}
+
+/// 弹冲突/失败框前的安全检查:无锁屏、无自动锁定、无其它模态。
+fn online_write_dialog_allowed() -> bool {
+    let state = app::state();
+    if state.online_state.auto_unlock_blocked || state.mode == Mode::Unlock {
+        return false;
+    }
+    !dialog::is_modal_open()
+}
+
+fn online_write_error_text(error: crate::win::online::SafeError) -> &'static str {
+    use crate::win::online::SafeErrorKind;
+    match error.kind {
+        SafeErrorKind::SessionLocked => "会话已锁定，请重新登录",
+        SafeErrorKind::SessionChanged => "会话已变化，请重试",
+        SafeErrorKind::RestoreRequired => "需要确认恢复快照",
+        SafeErrorKind::Inactive => "库当前不可用",
+        SafeErrorKind::NoDocument => "尚未同步完成",
+        SafeErrorKind::State => "当前状态不允许修改，请稍后重试",
+        SafeErrorKind::Protocol => "条目数据不合法",
+        SafeErrorKind::RetryUnavailable => "待覆盖的草稿已失效，请刷新后重新操作",
+        SafeErrorKind::Client | SafeErrorKind::Sync | SafeErrorKind::Other => {
+            "网络或服务器错误，请稍后重试"
+        }
+    }
+}
+
+/// 立即从门面重装只读镜像并刷新界面(写入成功后用,不等 1s 轮询)。
+fn refresh_from_mirror_now(hwnd: HWND) {
+    crate::win::online::session::reload_mirror_now();
+    refresh_after_online_change(hwnd);
+}
+
+const ONLINE_LOGIN_TIMER: usize = 90;
+const ONLINE_LOGIN_POLL_MS: u32 = 50;
+const ONLINE_LOGIN_MAX_POLLS: u32 = 600; // 约 30 秒
+/// 在线就绪后周期拉取后台修订号的定时器(实时驱动把远端改动拉进引擎但不
+/// PostMessage,UI 靠它把后台进展转成界面刷新)。
+const ONLINE_REFRESH_TIMER: usize = 91;
+const ONLINE_REFRESH_PERIOD_MS: u32 = 1000;
+
+thread_local! {
+    /// 在线登录弹框后等待后台握手的轮询状态:剩余轮询次数。
+    static ONLINE_LOGIN_POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 登录失败/超时后停表并让「在线登录…」入口重新可用,以便重试或换服务器。
+///
+/// 只负责清 UI 轮询与登录进行中标记;后台在途标记(login_pending)由事件终态
+/// 或 session::lock 清理 —— 否则「UI 超时但后台仍在途」的窗口会被误当成可重试。
+fn online_login_failed(hwnd: HWND, message: &str) {
+    ONLINE_LOGIN_POLLS.set(0);
+    ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+    {
+        let state = app::state();
+        state.online_state.login_in_progress = false;
+        state.online_state.login_failed = false;
+    }
+    ui::set_text(st(hwnd).unlock_error, message);
+    apply_mode(hwnd);
+}
+
+/// 解锁页「在线登录…」:收集输入,交给后台桥,然后轮询事件直到终态。
+///
+/// 登录/同步全部在 `pnb-online` 线程执行;这里只发命令、设一个短周期定时器
+/// 轮询 `WM_ONLINE_NOTIFY`,绝不 `block_on`。
+fn online_login(hwnd: HWND) {
+    if app::state().vault.is_unlocked() {
+        return;
+    }
+    // 已有登录在途/正在等待事件:忽略连点(入口本应已隐藏)。
+    if crate::win::online::session::login_busy() {
+        return;
+    }
+    let default_server = crate::win::online::store::default_data_dir()
+        .ok()
+        .and_then(|dir| read_online_server(&dir))
+        .unwrap_or_default();
+    let Some(input) = dlg_online::show(hwnd, &default_server) else {
+        return;
+    };
+    // 先把地址拷出来,再交给 start_login(它会 move 掉 input)。
+    let server = input.server.clone();
+    let login = crate::win::online::session::LoginInput {
+        server: input.server,
+        username: input.username,
+        secret: input.secret,
+        recovery: input.recovery,
+    };
+    if let Err(error) = crate::win::online::session::start_login(hwnd, login) {
+        ui::error(
+            hwnd,
+            &format!("无法开始在线登录：{error}"),
+            "在线登录",
+        );
+        return;
+    }
+    // 桥成功建起来(且已绑定该地址)后再记默认服务器,避免把失败地址持久化。
+    if let Ok(dir) = crate::win::online::store::default_data_dir() {
+        let _ = write_online_server(&dir, &server);
+    }
+    // 反向切断交叉:取消可能挂起的 Hello 验证与它的轮询,避免指纹通过后
+    // 在在线登录途中打开本地库。
+    ui::kill_timer(hwnd, TIMER_HELLO);
+    hello::cancel();
+    st(hwnd).pending_hello_dek = None;
+    ONLINE_LOGIN_POLLS.set(ONLINE_LOGIN_MAX_POLLS);
+    ui::set_text(st(hwnd).unlock_error, "正在在线登录并同步，请稍候……");
+    ui::set_timer(hwnd, ONLINE_LOGIN_TIMER, ONLINE_LOGIN_POLL_MS);
+    // 登录已提交:立即按 login_in_progress 隐藏入口,防止连点叠出并发登录。
+    apply_mode(hwnd);
+}
+
+/// WM_ONLINE_NOTIFY:应用所有事件;登录进行中时推进轮询。
+pub fn on_online_notify(hwnd: HWND) {
+    let changed = crate::win::online::session::pump_events();
+    if changed {
+        refresh_after_online_change(hwnd);
+    }
+    sync_online_mode(hwnd);
+    handle_restore_required(hwnd);
+    advance_online_login(hwnd);
+    // 写入结果提示最后统一处理:它可能弹模态框,放在其它事件收口之后可避免
+    // 弹框期间再次触发这些路径。
+    handle_write_notices(hwnd);
+}
+
+/// WM_TIMER 分支:在线登录轮询。
+pub fn on_online_timer(hwnd: HWND) {
+    if ONLINE_LOGIN_POLLS.get() == 0 {
+        ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+        return;
+    }
+    let changed = crate::win::online::session::pump_events();
+    if changed {
+        refresh_after_online_change(hwnd);
+    }
+    sync_online_mode(hwnd);
+    handle_restore_required(hwnd);
+    advance_online_login(hwnd);
+    handle_write_notices(hwnd);
+}
+
+/// 在线就绪后的周期刷新:实时驱动把远端改动拉进引擎后,靠修订号变化重装镜像。
+pub fn on_online_refresh_timer(hwnd: HWND) {
+    if app::state().online.is_none() {
+        ui::kill_timer(hwnd, ONLINE_REFRESH_TIMER);
+        return;
+    }
+    let changed = crate::win::online::session::poll_realtime();
+    if changed {
+        refresh_after_online_change(hwnd);
+    } else {
+        update_online_status(hwnd);
+    }
+    sync_online_mode(hwnd);
+    handle_restore_required(hwnd);
+    // 后台已彻底锁定且没有待确认恢复:定时器没有存在意义,停掉避免空转。
+    let keep = crate::win::online::session::backend_unlocked()
+        || ONLINE_LOGIN_POLLS.get() > 0;
+    if !keep {
+        ui::kill_timer(hwnd, ONLINE_REFRESH_TIMER);
+    }
+    // 让路保留的写入提示(尤其是冲突/失败)不能只等新在线事件:实时拉取
+    // 本身不 PostMessage,这里每个 1s 周期重试一次。
+    handle_write_notices(hwnd);
+}
+
+/// 镜像已经装好但界面还停在解锁页时,推进到主界面。
+///
+/// 覆盖登录轮询结束后的非登录路径(典型是接受恢复快照后的 RestoreAccepted):
+/// 没有这一步就会留下「解锁页挂着一份已解锁镜像」的错乱态。
+fn sync_online_mode(hwnd: HWND) {
+    // 登录轮询期间由 advance_online_login 统一收口,避免重复 after_online_unlock。
+    if ONLINE_LOGIN_POLLS.get() > 0 {
+        return;
+    }
+    let state = app::state();
+    if state.mode == Mode::Unlock
+        && state.vault.is_unlocked()
+        && state.online_state.active
+        && !state.online_state.auto_unlock_blocked
+    {
+        after_online_unlock(hwnd);
+    }
+}
+
+thread_local! {
+    /// 恢复确认框是否正在弹出(防重入)。
+    ///
+    /// ui::confirm 是裸 MessageBoxW,不登记 MODAL_DEPTH 却自带消息泵;50ms 登录
+    /// 定时器与 WM_ONLINE_NOTIFY 会在它内部再次触发本函数,没有这个标志就会
+    /// 每 50ms 叠一层确认框。
+    static RESTORE_PROMPT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct RestorePromptGuard;
+
+impl Drop for RestorePromptGuard {
+    fn drop(&mut self) {
+        RESTORE_PROMPT_OPEN.with(|c| c.set(false));
+    }
+}
+
+/// 服务端要求确认恢复快照时弹一次确认框;同意就发 AcceptRestore。
+///
+/// 状态机在 RestoreRequired 里不会应用任何数据(旧文档已不可信),必须用户
+/// 显式确认才能继续。这里用 status 判断是否已处于该态,避免每个事件都重复弹。
+fn handle_restore_required(hwnd: HWND) {
+    let needs = {
+        let state = app::state();
+        if state.online.is_none() {
+            return;
+        }
+        matches!(
+            state.online_state.status,
+            pnb_client_core::ServiceStatus::RestoreRequired(_)
+        )
+    };
+    if !needs
+        || RESTORE_PROMPT_OPEN.with(std::cell::Cell::get)
+        || app::state().online_state.auto_unlock_blocked
+    {
+        return;
+    }
+    // 已经有本程序的模态在开着(登录对话框/设置窗)就不要叠一个确认框。
+    if dialog::is_modal_open() {
+        return;
+    }
+    RESTORE_PROMPT_OPEN.with(|c| c.set(true));
+    let _guard = RestorePromptGuard;
+    let confirmed = ui::confirm(
+        hwnd,
+        "服务器要求确认恢复到一份新的快照。\n\n确认后会以服务器当前快照为准重新全量同步；本地尚未同步的在线改动会丢失。\n是否继续？",
+        "确认恢复",
+    );
+    if !dialog::still_open(hwnd) {
+        return;
+    }
+    // 弹框期间用户可能锁屏/锁定或桥被关掉:此时不能再 accept,也不要再提示。
+    let still_waiting = {
+        let state = app::state();
+        state.online.is_some()
+            && matches!(
+                state.online_state.status,
+                pnb_client_core::ServiceStatus::RestoreRequired(_)
+            )
+            && crate::win::online::session::backend_unlocked()
+    };
+    if !still_waiting {
+        return;
+    }
+    if confirmed {
+        crate::win::online::session::accept_restore();
+    } else {
+        // 取消恢复必须显式把后台会话锁回:RestoreRequired 已清掉镜像,若只置
+        // active=false,屏幕空白而后台仍握着 DEK,空闲/锁屏还会因 vault 未解锁
+        // 而跳过锁定。
+        crate::win::online::session::lock();
+        online_login_failed(hwnd, "已取消恢复，在线会话已锁定。");
+    }
+}
+
+/// 根据登录终态推进:成功进入主界面,失败/超时给出提示并停表。
+///
+/// `ONLINE_LOGIN_POLLS > 0` 表示 UI 正在等待登录结果;没有等待时
+/// `WM_ONLINE_NOTIFY`(每次同步都会发)不得再次触发 `after_online_unlock`,
+/// 否则会在设置等模态对话框打开期间重排主界面。后台在途登录另由
+/// `login_pending` 跟踪,UI 30 秒超时会调 `session::lock()` 取消它。
+fn advance_online_login(hwnd: HWND) {
+    // 恢复确认框开着时不要动登录进度:MessageBoxW 自带消息泵会把这里重入。
+    if RESTORE_PROMPT_OPEN.with(std::cell::Cell::get) {
+        return;
+    }
+    let remaining = ONLINE_LOGIN_POLLS.get();
+    if remaining == 0 {
+        ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+        return;
+    }
+    // 先拷出两个布尔再结束 app::state() 借用:after_online_unlock 会再次取
+    // &mut AppState,持有 state 跨过去就是别名。
+    let (unlocked, active) = {
+        let state = app::state();
+        (state.vault.is_unlocked(), state.online_state.active)
+    };
+    if unlocked && active {
+        ONLINE_LOGIN_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+        ui::set_text(st(hwnd).unlock_error, "");
+        after_online_unlock(hwnd);
+        return;
+    }
+    // 后台已明确失败(OpenFailed/CachedUnlockFailed 写入 login_failed):
+    // 立即停表、放出重试按钮,不必空等满 30 秒。不要用 !active 反推 ——
+    // 复用同地址旧桥重登时 active 本来就是假的,会被误判成失败。
+    let failed = app::state().online_state.login_failed;
+    if failed && !unlocked {
+        online_login_failed(hwnd, "在线登录失败，请检查服务器地址、用户名与密码后重试。");
+        return;
+    }
+    // 否则继续等:登录刚发出时状态还是 Locked,真正的失败由后台事件负责,
+    // 这里只做轮询上限兜底。
+    ONLINE_LOGIN_POLLS.set(remaining - 1);
+    if remaining == 1 {
+        // 超时即取消在途登录:同步锁定后台并递增代次,让后台 Open 以
+        // SessionState 丢弃结果;同时清掉 pending,不占着本地解锁入口。
+        crate::win::online::session::lock();
+        online_login_failed(hwnd, "在线登录超时，请稍后重试。");
+    }
+}
+
+/// 在线解锁成功后进入主界面(与单机 `after_unlock` 对齐,但不碰本地缓存/设置落盘)。
+fn after_online_unlock(hwnd: HWND) {
+    ui::set_text(st(hwnd).unlock_error, "");
+    {
+        let state = app::state();
+        state.mode = Mode::Unlocked;
+        if let Some(settings) = state.vault.document().map(|d| d.settings.clone()) {
+            state.settings = settings;
+        }
+    }
+    let settings = app::state().settings.clone();
+    // 不在这里 apply_enabled:在线模式不读本地库的 log 设置,随便套用默认值会
+    // 覆盖注册表引导项(见 #10c 审核 M7)。在线模式日志路径的规范化留待后续。
+    crate::logging::info(format!(
+        "在线解锁：{} 条活跃条目",
+        app::state().vault.entry_count()
+    ));
+    // 进入主界面后开启实时通知:其它设备的改动经 WebSocket 推送后由后台拉取,
+    // UI 用修订号轮询把进展转成界面刷新。
+    crate::win::online::session::start_realtime();
+    crate::win::online::session::mark_mirror_baseline();
+    ui::set_checked(st(hwnd).fav_only_btn, settings.favorites_only);
+    refresh_all(hwnd);
+    apply_mode(hwnd);
+    // 起周期刷新定时器(幂等:重复 set 只是重置间隔)。
+    ui::set_timer(hwnd, ONLINE_REFRESH_TIMER, ONLINE_REFRESH_PERIOD_MS);
+}
+
+/// 在线事件改变了文档后,刷新列表/回收站与状态。
+pub fn refresh_after_online_change(hwnd: HWND) {
+    if app::state().vault.is_unlocked() {
+        if app::state().mode == Mode::Bin {
+            refresh_filters(hwnd);
+            refresh_bin(hwnd);
+        } else {
+            refresh_all(hwnd);
+        }
+        update_online_status(hwnd);
+        return;
+    }
+    // 镜像被清掉(会话撤销/登出/锁屏/恢复要求):回到解锁界面,别把「未解锁」
+    // 的库当成已解锁主界面继续展示。
+    if matches!(app::state().mode, Mode::Unlocked | Mode::Bin) {
+        if matches!(
+            app::state().online_state.status,
+            pnb_client_core::ServiceStatus::RestoreRequired(_)
+        ) {
+            // 恢复确认待定:做完整清场(关详情/编辑器等明文对话框、清列表与缓冲、
+            // 停在线定时器)但**保留后台会话**等用户选择(同意/取消)。
+            // 取消分支在 handle_restore_required 里显式 session::lock()。
+            ui_clear_to_unlock(hwnd);
+            ui::set_text(st(hwnd).unlock_error, "在线会话需要确认恢复快照。");
+        } else {
+            // 会话已结束/被撤销:统一走 lock_vault(完整清场 + 锁回后台会话)。
+            lock_vault(hwnd, false);
+            if app::state().online.is_some() {
+                ui::set_text(st(hwnd).unlock_error, "在线会话已结束，请重新登录。");
+            }
+        }
+        return;
+    }
+    update_online_status(hwnd);
+}
+
+/// 把在线状态摘要写进状态栏(仅在线模式)。
+pub fn update_online_status(hwnd: HWND) {
+    if app::state().online.is_none() {
+        return;
+    }
+    update_status(hwnd);
+}
+
+fn read_online_server(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("server.txt"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| {
+            text.get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        })
+}
+
+fn write_online_server(dir: &std::path::Path, server: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    crate::vaultfile::write_atomic_bytes(&dir.join("server.txt"), server.as_bytes())
+}
+
 fn create_vault(hwnd: HWND) {
+    if crate::win::online::session::login_busy() {
+        ui::set_text(st(hwnd).create_error, "在线登录正在进行，请稍候…");
+        return;
+    }
     let (password, confirm) = {
         let s = st(hwnd);
         (ui::get_secret(s.create_pw), ui::get_secret(s.create_pw2))
@@ -3330,22 +4183,53 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
         return;
     }
     crate::logging::info("锁定密码本");
-    ui::kill_timer(hwnd, TIMER_HELLO);
-    hello::cancel();
-    // 锁屏/空闲锁定时若正在拉选框,先取消拖拽并释放鼠标捕获。
-    {
-        let (list, bin_list) = {
-            let s = st(hwnd);
-            (s.list, s.bin_list)
-        };
-        listview_select::cancel_drag(list);
-        listview_select::cancel_drag(bin_list);
+    // 锁定是否针对本地库:只有本地库才需要失效本机免密缓存;在线镜像/在线
+    // 会话锁定不应顺手删本地 .pkk 的 DPAPI 缓存。
+    let was_local_vault =
+        app::state().vault.is_unlocked() && !app::state().vault.is_online_mirror();
+    // 先把内存密钥与后台会话锁回,再做界面清场与重排:顺序反过来会在
+    // 「界面已回到解锁页、库却还解锁」的窗口里派发消息。
+    app::state().vault.lock();
+    ui_clear_to_unlock(hwnd);
+    // 在线模式:停实时驱动并以 Manual 语义锁定后台桥(保留 DPAPI 快速解锁缓存)。
+    // 直接同步调用门面(fail-closed),不依赖命令队列。
+    if app::state().online.is_some() {
+        crate::win::online::session::lock();
+    } else {
+        crate::win::online::session::clear_login_state();
     }
+    // 要求 Hello 时保留缓存并打标记(下次用指纹进入);否则删掉缓存(下次输密码)。
+    if was_local_vault {
+        dpapi::invalidate_on_lock();
+    }
+    apply_mode(hwnd);
+    ui::set_focus(st(hwnd).unlock_pw);
+}
+
+/// 统一的「退回解锁页」清场(不碰保险库/在线会话状态)。
+///
+/// 锁定、会话被远端撤销、登录失败回退都走这里:停止在线/Hello 定时器、
+/// 取消拖拽、关闭仍握着明文快照的模态对话框、清理待自动清空的剪贴板、
+/// 清空列表与展示缓冲、重置解锁表单与搜索框,最后切到解锁形态。
+fn ui_clear_to_unlock(hwnd: HWND) {
+    ui::kill_timer(hwnd, TIMER_HELLO);
+    ui::kill_timer(hwnd, ONLINE_REFRESH_TIMER);
+    ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+    ONLINE_LOGIN_POLLS.set(0);
+    hello::cancel();
+    crate::win::online::session::clear_login_state();
+    crate::win::online::session::clear_write_notices();
+    // 锁屏/空闲锁定时若正在拉选框,先取消拖拽并释放鼠标捕获。
+    let (list, bin_list) = {
+        let s = st(hwnd);
+        (s.list, s.bin_list)
+    };
+    listview_select::cancel_drag(list);
+    listview_select::cancel_drag(bin_list);
     // 锁屏发生在模态对话框打开期间时,先关掉对话框:否则它仍握着明文快照,
     // 回到桌面后还能查看/复制密码,锁定形同虚设。
     dialog::close_all();
     // 立即清理尚在等待自动清空的敏感剪贴板内容(仅当内容仍是我们写入的那份)。
-    // 若此刻剪贴板被其他程序占用,保留截止时间并重新启动重试定时器。
     let pending_clip = {
         let s = st(hwnd);
         ui::kill_timer(hwnd, TIMER_CLIPBOARD);
@@ -3360,12 +4244,9 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
         s.clipboard_deadline = Some((Instant::now() + Duration::from_secs(1), expected));
         ui::set_timer(hwnd, TIMER_CLIPBOARD, 1000);
     }
-    app::state().vault.lock();
-    // 要求 Hello 时保留缓存并打标记(下次用指纹进入);否则删掉缓存(下次输密码)。
-    dpapi::invalidate_on_lock();
     app::state().mode = Mode::Unlock;
 
-    let (list, bin_list, search, status, unlock_pw) = {
+    let (search, status) = {
         let s = st(hwnd);
         s.pending_hello_dek = None;
         s.pending_activate_id = None;
@@ -3377,27 +4258,17 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
         for buf in &mut s.disp_buffers {
             buf.clear();
         }
-        // 分类页签与标签列表**不清**:`refresh_filters` 按名字恢复上次的选中,
-        // 清掉影子副本只会让解锁后退回「全部」,而「只看收藏」却照常恢复。
-        // 代价:锁定期间分类名与标签名仍留在隐藏控件的文本和进程内存里
-        // (页签控件本来就一直留着分类名,清副本并没有擦掉任何东西)。
-        // 需要「锁定即抹掉筛选上下文」的更强口径时,得改成只记选中名再清控件。
-        (s.list, s.bin_list, s.search, s.status, s.unlock_pw)
+        (s.search, s.status)
     };
-
     reset_unlock_form(hwnd);
-    // 搜索框是自由文本(用户可能顺手粘过敏感内容),锁定时清掉;
-    // 它清空后不会让列表看起来「莫名其妙少了一半」,因为本来就是空的。
+    // 搜索框是自由文本(用户可能顺手粘过敏感内容),锁定时清掉。
     ui::set_text(search, "");
     ui::listview_set_item_count(list, 0);
     ui::listview_set_item_count(bin_list, 0);
     ui::listview_clean_repaint(list);
     ui::listview_clean_repaint(bin_list);
-    // 空状态提示不必单独处理:紧接着的 apply_mode 会按新形态统一设置显隐。
     ui::set_text(status, "");
-
     apply_mode(hwnd);
-    ui::set_focus(unlock_pw);
 }
 
 // ---------- 条目操作 ----------
@@ -3479,13 +4350,30 @@ pub(crate) fn validate_new_password(noun: &str, pw1: &str, pw2: &str) -> Result<
 /// 新建条目。工具栏按钮与右键菜单共用这一条路径 ——
 /// 之前只有「右键列表下方空白处」一个入口,列表铺满视口后就再也点不到新建了。
 fn new_entry(hwnd: HWND) {
+    let online = app::state().vault.is_online_mirror();
+    if online && !online_write_ready(hwnd) {
+        return;
+    }
     let categories = app::state().vault.known_categories();
     let tags = app::state().vault.known_tags();
-    let Some(entry) = dlg_editor::show(hwnd, None, &categories, &tags) else {
+    let Some(mut entry) = dlg_editor::show(hwnd, None, &categories, &tags) else {
         return;
     };
     if !is_unlocked_mode() {
         apply_mode(hwnd);
+        return;
+    }
+    if online {
+        // 在线:分配新记录 ID 后交给后台草稿提交,界面在 WriteApplied 事件后刷新。
+        match Entry::new_id() {
+            Ok(id) => entry.id = id,
+            Err(e) => {
+                report_save_failed(hwnd, &e);
+                return;
+            }
+        }
+        let payload = crate::win::online::write::entry_to_payload(&entry);
+        submit_online_write(hwnd, crate::win::online::OnlineWrite::Create { payload }, "新建");
         return;
     }
     match app::state().vault.add_entry(entry) {
@@ -3501,6 +4389,10 @@ fn new_entry(hwnd: HWND) {
 }
 
 fn edit_selected(hwnd: HWND) {
+    let online = app::state().vault.is_online_mirror();
+    if online && !online_write_ready(hwnd) {
+        return;
+    }
     let Some(id) = selected_entry_id(hwnd) else {
         return;
     };
@@ -3513,6 +4405,11 @@ fn edit_selected(hwnd: HWND) {
     if let Some(updated) = dlg_editor::show(hwnd, Some(&existing), &categories, &tags) {
         if !is_unlocked_mode() {
             apply_mode(hwnd);
+            return;
+        }
+        if online {
+            let payload = crate::win::online::write::entry_to_payload(&updated);
+            submit_online_write(hwnd, crate::win::online::OnlineWrite::Replace { payload }, "修改");
             return;
         }
         match app::state().vault.update_entry(updated) {
@@ -3529,6 +4426,10 @@ fn edit_selected(hwnd: HWND) {
 }
 
 fn delete_selected(hwnd: HWND) {
+    let online = app::state().vault.is_online_mirror();
+    if online && !online_write_ready(hwnd) {
+        return;
+    }
     let ids = selected_entry_ids(hwnd);
     if ids.is_empty() {
         return;
@@ -3546,6 +4447,10 @@ fn delete_selected(hwnd: HWND) {
         apply_mode(hwnd);
         return;
     }
+    if online {
+        submit_online_write(hwnd, crate::win::online::OnlineWrite::MoveToBin { ids }, "删除");
+        return;
+    }
     if let Err(e) = app::state().vault.move_entries_to_bin(&ids) {
         report_save_failed(hwnd, &e);
     }
@@ -3553,12 +4458,27 @@ fn delete_selected(hwnd: HWND) {
 }
 
 fn toggle_favorite_selected(hwnd: HWND) {
+    let online = app::state().vault.is_online_mirror();
+    if online && !online_write_ready(hwnd) {
+        return;
+    }
     let ids = selected_entry_ids(hwnd);
     if ids.is_empty() {
         return;
     }
     let (all_fav, _) = summarize_selected(&ids);
     let target = !all_fav;
+    if online {
+        submit_online_write(
+            hwnd,
+            crate::win::online::OnlineWrite::SetFavorite {
+                ids,
+                favorite: target,
+            },
+            if target { "收藏" } else { "取消收藏" },
+        );
+        return;
+    }
     match app::state().vault.set_favorites(&ids, target) {
         Ok(changed) => {
             refresh_list(hwnd);
@@ -3781,5 +4701,7 @@ pub fn on_destroy(hwnd: HWND) {
     }
     ui::delete_brush(st(hwnd).grid_brush);
     ui::delete_brush(st(hwnd).header_brush);
+    // 退出:关闭在线后台桥(停实时、Manual 锁定、join 后台线程),再清本地状态。
+    crate::win::online::session::shutdown_bridge();
     app::state().vault.lock();
 }

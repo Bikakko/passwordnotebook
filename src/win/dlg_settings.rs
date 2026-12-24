@@ -334,7 +334,13 @@ fn save(hwnd: HWND) {
     // update_settings 是「先改内存再落盘」:写盘失败时库内存里已经是新值。
     // 运行时设置必须跟着同步(只有尚未解锁的 Locked 才会连内存都没改),
     // 否则本次会话行为、设置窗口显示与内存/之后落盘的值会三头不一致。
-    let settings_applied = !matches!(result, Err(crate::error::VaultError::Locked));
+    // Locked:连内存都没改到;ReadOnly(在线镜像):本地设置写路径整体不可用。
+    // 这两种都不能当成「已改内存、仅落盘失败」——否则会把 ReadOnly 当成成功,
+    // 覆盖 app::state().settings 甚至 dpapi::clear() 删掉本地免密缓存。
+    let settings_applied = !matches!(
+        result,
+        Err(crate::error::VaultError::Locked) | Err(crate::error::VaultError::ReadOnly)
+    );
     if settings_applied {
         app::state().settings = updated.clone();
     }

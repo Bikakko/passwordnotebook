@@ -10,6 +10,8 @@ pub mod generator;
 pub mod header;
 pub mod logging;
 pub mod model;
+pub mod online_sync;
+pub mod online_write;
 pub mod paths;
 pub mod recovery;
 pub mod search;

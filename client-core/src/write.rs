@@ -32,11 +32,15 @@ use crate::vault_keys::VaultKeys;
 pub enum ConflictKind {
     Version,
     Manifest,
+    /// The record was permanently deleted by another client. The server
+    /// reports this as a 409 `record_purged` before it compares versions, so
+    /// it is a terminal conflict: retrying the same edit can never succeed.
+    Purged,
 }
 
-/// Safe, normalized representation of a `version_conflict` or
-/// `manifest_conflict` response. It never contains ciphertext, tokens or the
-/// raw response body.
+/// Safe, normalized representation of a `version_conflict`,
+/// `manifest_conflict` or `record_purged` response. It never contains
+/// ciphertext, tokens or the raw response body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteConflict {
     kind: ConflictKind,
@@ -55,6 +59,7 @@ impl WriteConflict {
         let kind = match error.code.as_str() {
             codes::VERSION_CONFLICT => ConflictKind::Version,
             codes::MANIFEST_CONFLICT => ConflictKind::Manifest,
+            codes::RECORD_PURGED => ConflictKind::Purged,
             _ => return None,
         };
         let mut conflicts = Vec::new();
@@ -74,6 +79,7 @@ impl WriteConflict {
             code: match kind {
                 ConflictKind::Version => codes::VERSION_CONFLICT,
                 ConflictKind::Manifest => codes::MANIFEST_CONFLICT,
+                ConflictKind::Purged => codes::RECORD_PURGED,
             },
             message: error.message.clone(),
             request_id: error.request_id.clone(),
@@ -567,8 +573,9 @@ impl PreparedMutation {
     }
 }
 
-/// Maps an HTTP result into a typed write outcome; only 409
-/// `version_conflict` / `manifest_conflict` become `WriteOutcome::Conflict`.
+/// Maps an HTTP result into a typed write outcome; only the typed 409 codes
+/// (`version_conflict` / `manifest_conflict` / `record_purged`) become
+/// `WriteOutcome::Conflict`.
 pub(crate) fn classify_write_result<T>(
     result: Result<T, ClientError>,
 ) -> Result<WriteOutcome<T>, ClientError> {
@@ -1172,6 +1179,28 @@ mod tests {
         };
         assert_eq!(conflict.kind(), ConflictKind::Manifest);
         assert_eq!(conflict.conflicts(), &[detail_a]);
+
+        // record_purged is a distinct terminal conflict class, not a version
+        // conflict: the server checks the permanent tombstone before versions.
+        let purged_error = ClientError::Api(Box::new(ApiError {
+            status: 409,
+            code: codes::RECORD_PURGED.to_owned(),
+            message: "purged record is terminal".to_owned(),
+            retry_after_seconds: None,
+            retry_after_header: None,
+            conflict: None,
+            conflicts: None,
+            request_id: None,
+        }));
+        let outcome = classify_write_result::<PutRecordResponse>(Err(purged_error))
+            .expect("typed purged conflict");
+        let WriteOutcome::Conflict(conflict) = outcome else {
+            panic!("expected purged conflict");
+        };
+        assert_eq!(conflict.kind(), ConflictKind::Purged);
+        assert_eq!(conflict.status(), 409);
+        assert_eq!(conflict.code(), codes::RECORD_PURGED);
+        assert!(conflict.conflicts().is_empty());
 
         for error in [
             api_error(409, codes::IDEMPOTENCY_KEY_REUSED, "key reused"),

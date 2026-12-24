@@ -174,6 +174,8 @@ fn setup_state() {
         dpi: 96,
         main: HWND::default(),
         mode,
+        online: None,
+        online_state: super::online::OnlineUiState::default(),
     });
 }
 
@@ -277,6 +279,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             } else {
                 main_ui::on_timer(hwnd, wparam.0);
             }
+            LRESULT(0)
+        }
+        msg if msg == super::online::WM_ONLINE_NOTIFY => {
+            main_ui::on_online_notify(hwnd);
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE => {

@@ -9,6 +9,7 @@ pub mod api;
 pub mod error;
 pub mod flows;
 pub mod record_codec;
+pub mod remote_service;
 pub mod secret_store;
 pub mod session;
 pub mod sync;
@@ -26,6 +27,10 @@ pub use record_codec::{
     DecodedRecord, EntryPayload, ManifestPayload, PurgeTombstonePayload, RecordCodec,
     SharedSettings, open_record, read_current_record, seal_entry, seal_manifest,
     seal_purge_tombstone,
+};
+pub use remote_service::{
+    ConflictPayload, ConflictReport, Draft, ManifestDraft, OpenReport, RemoteVaultService,
+    SaveOutcome, ServiceError, ServiceStatus,
 };
 pub use write::{
     BatchChangeInput, ConflictKind, MutationResult, PreparedMutation, WriteConflict,

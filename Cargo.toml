@@ -29,6 +29,12 @@ serde_json = "1.0.157"
 zeroize = { version = "1.9.0", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
+# 在线模式后台运行时只在 Windows 上参与构建:pnb-client-core 会拉 reqwest/rustls,
+# 放进 cfg(windows) 以免污染 Linux 根包(根包测试不编译 win 模块)。
+pnb-client-core = { path = "client-core" }
+# `SlotType` 由协议 crate 定义、client-core 未再导出,命令面需要直接命名它。
+pnb-protocol = { path = "protocol" }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

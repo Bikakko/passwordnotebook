@@ -282,21 +282,24 @@ fn export_to_file(hwnd: HWND) {
         return;
     };
 
-    // 防止明文导出覆盖当前加密库或其备份文件。
+    // 防止明文导出覆盖本地加密库或其备份文件。
+    //
+    // 这里必须用**固定的本地库路径**而不是 app::state().vault.path():在线
+    // 镜像模式下 vault.path() 为 None,若据此跳过检查,新进程直接在线登录时
+    // 就能把含明文凭据的导出文件另存到 data.pkk / data.pkk.bak,毁掉本地库。
     let target = Path::new(&path);
     let same_path = |a: &Path, b: &Path| {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
     };
-    if let Some(vault_path) = app::state().vault.path() {
-        let backup_path = vault_path.with_extension(format!("{}.bak", crate::paths::VAULT_EXTENSION));
-        if same_path(target, vault_path) || same_path(target, &backup_path) {
-            ui::set_text(
-                st(hwnd).status,
-                "不能将明文导出覆盖到当前密码本文件或其备份文件，请另选路径。",
-            );
-            return;
-        }
+    let vault_path = crate::paths::vault_path();
+    let backup_path = vault_path.with_extension(format!("{}.bak", crate::paths::VAULT_EXTENSION));
+    if same_path(target, &vault_path) || same_path(target, &backup_path) {
+        ui::set_text(
+            st(hwnd).status,
+            "不能将明文导出覆盖到当前密码本文件或其备份文件，请另选路径。",
+        );
+        return;
     }
 
     // 之后再取状态,不要跨过它复用旧引用。
@@ -332,6 +335,16 @@ fn export_to_file(hwnd: HWND) {
 }
 
 fn import_from_file(hwnd: HWND) {
+    // 在线镜像模式下不能本地导入:导入会先备份、再成批改写本地库,而这些是
+    // 本地写路径。提前拒绝,避免用户选完文件、确认后才撞 ReadOnly,更避免
+    // 先覆盖 data.pkk.bak 再失败。
+    if app::state().vault.is_online_mirror() {
+        ui::set_text(
+            st(hwnd).status,
+            "在线模式下不能从文件导入，请切换到单机密码本或使用在线写入功能。",
+        );
+        return;
+    }
     let path = ui::pick_file(
         hwnd,
         false,
