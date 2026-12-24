@@ -26,15 +26,21 @@ struct CodeState {
     code: Zeroizing<String>,
     confirm: HWND,
     ok: HWND,
+    confirmed: bool,
 }
 
-pub fn show_code(owner: HWND, code: &str, initial: bool) {
+/// 展示一次性恢复码;返回用户是否在勾选「我已妥善保存恢复码」后关闭。
+///
+/// 未勾选时点「完成」不可用;点 X/按 ESC 会二次警告确认放弃,此时返回
+/// `false`,调用方不得把它当成已保存。
+pub fn show_code(owner: HWND, code: &str, initial: bool) -> bool {
     let state = Box::new(CodeState {
         code: Zeroizing::new(code.to_string()),
         confirm: HWND::default(),
         ok: HWND::default(),
+        confirmed: false,
     });
-    dialog::open(
+    let state = dialog::open(
         CLASS_CODE,
         if initial { "请保存恢复码" } else { "新的恢复码" },
         owner,
@@ -43,6 +49,7 @@ pub fn show_code(owner: HWND, code: &str, initial: bool) {
         560,
         312,
     );
+    state.confirmed
 }
 
 unsafe extern "system" fn code_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -114,7 +121,11 @@ unsafe extern "system" fn code_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     let s = st_code(hwnd);
                     ui::enable(s.ok, ui::is_checked(s.confirm));
                 }
-                (C_OK, BN_CLICKED) => ui::destroy_window(hwnd),
+                (C_OK, BN_CLICKED) => {
+                    let s = st_code(hwnd);
+                    s.confirmed = ui::is_checked(s.confirm);
+                    ui::destroy_window(hwnd);
+                }
                 (IDCANCEL, BN_CLICKED) => close_with_warning(hwnd),
                 _ => {}
             }
@@ -143,6 +154,8 @@ fn close_with_warning(hwnd: HWND) {
             return;
         }
     }
+    let s = st_code(hwnd);
+    s.confirmed = ui::is_checked(s.confirm);
     ui::destroy_window(hwnd);
 }
 

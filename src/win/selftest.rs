@@ -1,6 +1,6 @@
 //! 自检:验证核心加密逻辑与窗口退出路径。
 //!
-//! 用法:`pnb.exe --selftest`
+//! 用法:`pnb-online.exe --selftest`
 //! 其中「窗口生命周期」一项专门用来验收「关闭后进程彻底退出」:
 //! 创建真实主窗口 → 定时自动关闭 → 消息循环退出 → 进程结束。
 //!
@@ -84,7 +84,7 @@ pub fn refused_running_instance() -> i32 {
     println!("=== Password Notebook 自检 ===");
     println!("  FAIL  已有 PasswordNotebook 主程序正在运行。");
     println!("        自检会临时改写剪贴板与免密缓存测试环境;为避免干扰正在使用的窗口,");
-    println!("        请先关闭主程序再运行 `pnb.exe --selftest`。");
+    println!("        请先关闭主程序再运行 `pnb-online.exe --selftest`。");
     let _ = write_report();
     if console != super::ConsoleState::Ready {
         super::ui::info(
@@ -335,7 +335,7 @@ pub fn run() -> i32 {
     // 从终端运行时绝不弹框,免得打断脚本。
     if console != super::ConsoleState::Ready {
         let text = format!(
-            "{summary}\n\n完整报告已保存到:\n{location}\n\n(从终端运行 `pnb.exe --selftest` 可直接看到全部输出)"
+            "{summary}\n\n完整报告已保存到:\n{location}\n\n(从终端运行 `pnb-online.exe --selftest` 可直接看到全部输出)"
         );
         super::ui::info(
             windows::Win32::Foundation::HWND::default(),
@@ -1173,7 +1173,7 @@ pub fn preview_recovery() -> i32 {
 
     let host = preview_host(Some(app::Mode::Create), WS_OVERLAPPED, "", 200, 200);
 
-    super::dlg_recovery::show_code(host, "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567", true);
+    let _ = super::dlg_recovery::show_code(host, "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567", true);
 
     ui::destroy_window(host);
     0

@@ -7,12 +7,13 @@
 use std::fmt;
 
 use pnb_client_core::{
-    EntryPayload, LockReason, OpenReport, RestoreReason, RestoreRequirement, ServiceError,
-    ServiceStatus,
+    ClientError, EntryPayload, LockReason, OpenReport, RegisterNewAccountError, RestoreReason,
+    RestoreRequirement, ServiceError, ServiceStatus, codes,
 };
 use pnb_protocol::keyslot::SlotType;
 use zeroize::Zeroizing;
 
+use crate::online_sync::RegistrationFailureKind;
 use crate::online_write::WriteConflictKind;
 
 /// 一次在线写入的意图(条目级或 Manifest 级)。
@@ -92,6 +93,42 @@ impl fmt::Debug for OnlineWrite {
     }
 }
 
+#[must_use]
+pub(crate) fn registration_error_kind(error: &ClientError) -> RegistrationFailureKind {
+    if let Some(api) = error.api() {
+        match api.code.as_str() {
+            codes::USERNAME_TAKEN => return RegistrationFailureKind::UsernameTaken,
+            codes::INVALID_INPUT | codes::VAULT_ID_TAKEN => {
+                return RegistrationFailureKind::InvalidInput;
+            }
+            codes::RATE_LIMITED => return RegistrationFailureKind::RateLimited,
+            _ => {}
+        }
+        if api.status == 429 {
+            return RegistrationFailureKind::RateLimited;
+        }
+        if matches!(api.status, 408 | 500..=599) {
+            return RegistrationFailureKind::Network;
+        }
+        return RegistrationFailureKind::Other;
+    }
+    match error {
+        ClientError::Transport(_) => RegistrationFailureKind::Network,
+        ClientError::Protocol(_) | ClientError::InvalidResponse(_) => {
+            RegistrationFailureKind::Protocol
+        }
+        ClientError::InvalidInput(_)
+        | ClientError::InvalidEndpoint(_)
+        | ClientError::InsecureEndpoint => RegistrationFailureKind::InvalidInput,
+        _ => RegistrationFailureKind::Other,
+    }
+}
+
+#[must_use]
+pub(crate) fn registration_failure_kind(error: &RegisterNewAccountError) -> RegistrationFailureKind {
+    registration_error_kind(error.error())
+}
+
 /// 一条发往后台线程的命令。
 ///
 /// `secret` 用 [`Zeroizing`] 包裹,命令执行完(或任务被取消)即清零;
@@ -114,6 +151,15 @@ pub enum OnlineCommand {
     },
     /// 用本地 DPAPI 缓存在线解锁。
     UnlockCached,
+    /// 创建新的在线账号并激活空库(不改当前会话/文档，完成后由 UI 展示恢复码再自动登录)。
+    Register {
+        registration_id: u64,
+        start_generation: u64,
+        username: String,
+        master_password: Zeroizing<Vec<u8>>,
+        recovery_code: Zeroizing<Vec<u8>>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    },
     /// 执行一次同步(全量或增量由引擎状态决定)。
     SyncOnce,
     /// 启动实时通知驱动。
@@ -176,6 +222,19 @@ impl fmt::Debug for OnlineCommand {
                 .field("device_name", device_name)
                 .finish(),
             Self::UnlockCached => f.write_str("UnlockCached"),
+            Self::Register {
+                registration_id,
+                start_generation,
+                username,
+                ..
+            } => f
+                .debug_struct("Register")
+                .field("registration_id", registration_id)
+                .field("start_generation", start_generation)
+                .field("username", username)
+                .field("master_password", &"<redacted>")
+                .field("recovery_code", &"<redacted>")
+                .finish(),
             Self::SyncOnce => f.write_str("SyncOnce"),
             Self::StartRealtime => f.write_str("StartRealtime"),
             Self::StopRealtime => f.write_str("StopRealtime"),
@@ -217,6 +276,18 @@ pub enum OnlineEvent {
     OpenFailed { generation: u64, error: SafeError },
     /// 本地缓存在线解锁失败。
     CachedUnlockFailed { generation: u64, error: SafeError },
+    /// 在线注册已完成（服务端账号与空库已激活）。
+    Registered {
+        registration_id: u64,
+        generation: u64,
+    },
+    /// 在线注册失败（`account_may_exist` 为真时表示结果未能确认）。
+    RegistrationFailed {
+        registration_id: u64,
+        generation: u64,
+        kind: RegistrationFailureKind,
+        account_may_exist: bool,
+    },
     /// 一次同步成功。
     Synced {
         generation: u64,
@@ -297,7 +368,9 @@ impl OnlineEvent {
             | Self::RealtimeStopped { generation } => *generation,
             Self::WriteApplied { generation, .. }
             | Self::WriteFailed { generation, .. }
-            | Self::WriteConflict { generation, .. } => *generation,
+            | Self::WriteConflict { generation, .. }
+            | Self::Registered { generation, .. }
+            | Self::RegistrationFailed { generation, .. } => *generation,
         }
     }
 
@@ -322,6 +395,8 @@ impl OnlineEvent {
             Self::WriteApplied { .. } => K::WriteApplied,
             Self::WriteFailed { .. } => K::WriteFailed,
             Self::WriteConflict { .. } => K::WriteConflict,
+            Self::Registered { .. } => K::Registered,
+            Self::RegistrationFailed { .. } => K::RegistrationFailed,
         }
     }
 }
@@ -488,6 +563,21 @@ mod tests {
         };
         let rendered = format!("{recovery:?}");
         assert!(!rendered.contains("recovery-code-marker"), "{rendered}");
+
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let register = OnlineCommand::Register {
+            registration_id: 11,
+            start_generation: 3,
+            username: "bob".to_owned(),
+            master_password: Zeroizing::new(b"register-password-marker".to_vec()),
+            recovery_code: Zeroizing::new(b"register-recovery-marker".to_vec()),
+            cancel,
+        };
+        let rendered = format!("{register:?}");
+        assert!(rendered.contains("bob"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("register-password-marker"), "{rendered}");
+        assert!(!rendered.contains("register-recovery-marker"), "{rendered}");
     }
 
     /// 写入命令/负载的 Debug 不打印条目标题明文,覆盖重试不带冗余字段。

@@ -7,11 +7,15 @@
 //! 事件→状态的判定规则(代次过滤、清镜像/装镜像、状态文案)放在不依赖
 //! Windows 的 [`crate::online_sync`],这里只做 AppState 胶水。
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
 use pnb_client_core::{LockReason, ServiceStatus};
 use pnb_protocol::keyslot::SlotType;
 use zeroize::Zeroizing;
 
-use crate::online_sync::event_matches_generation;
+use crate::online_sync::{RegistrationFailureKind, event_matches_generation};
+use crate::recovery;
 use crate::win::app;
 use crate::win::online::events::{OnlineCommand, OnlineEvent, OnlineWrite};
 use crate::win::online::mirror::document_from_synced;
@@ -26,15 +30,146 @@ pub struct LoginInput {
     pub recovery: bool,
 }
 
+/// 一次注册流程的 UI 侧上下文(仅 UI 线程访问,凭据 Drop 时清零)。
+struct PendingRegistration {
+    id: u64,
+    server: String,
+    username: String,
+    password: Zeroizing<String>,
+    display_code: Option<Zeroizing<String>>,
+    registered: bool,
+}
+
+/// 注册失败后需在解锁页展示的固定提示信息。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistrationFailureNotice {
+    pub kind: RegistrationFailureKind,
+    pub account_may_exist: bool,
+}
+
+thread_local! {
+    static PENDING_REGISTRATION: RefCell<Option<PendingRegistration>> = const { RefCell::new(None) };
+    static REGISTRATION_NOTICES: RefCell<VecDeque<RegistrationFailureNotice>> =
+        const { RefCell::new(VecDeque::new()) };
+    static NEXT_REGISTRATION_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_registration_id() -> u64 {
+    NEXT_REGISTRATION_ID.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        let next = if next == 0 { 1 } else { next };
+        cell.set(next);
+        next
+    })
+}
+
+fn clear_registration_thread_state() {
+    PENDING_REGISTRATION.with(|slot| *slot.borrow_mut() = None);
+    REGISTRATION_NOTICES.with(|queue| queue.borrow_mut().clear());
+}
+
+fn reset_registration_flags() {
+    let state = app::state();
+    state.online_state.registration_in_progress = false;
+    state.online_state.registration_pending = false;
+}
+
+fn cancel_and_clear_registration() {
+    if let Some(bridge) = app::state().online.as_ref() {
+        bridge.cancel_registration();
+    }
+    clear_registration_thread_state();
+    reset_registration_flags();
+}
+
+/// 开始创建在线账号:生成恢复码并提交后台 OPAQUE setup 注册命令。
+///
+/// 恢复码显示值只保存在 UI 侧 pending 里,后台只拿到规范化 32 字符值。
+/// 成功后由 main_ui 等待事件;在后台确认前不会展示恢复码。
+pub fn begin_registration(
+    hwnd: windows::Win32::Foundation::HWND,
+    server: String,
+    username: String,
+    password: Zeroizing<String>,
+) -> Result<(), String> {
+    if login_busy() {
+        return Err("已有在线操作正在进行，请稍候。".to_string());
+    }
+    let display_code =
+        recovery::generate().map_err(|_| "无法生成恢复码，请重试。".to_string())?;
+    let normalized = recovery::normalize(&display_code)
+        .ok_or_else(|| "无法生成恢复码，请重试。".to_string())?;
+    ensure_bridge(hwnd, &server).map_err(|error| format!("无法连接在线服务：{error}"))?;
+    let (registration_id, cancel, start_generation) = {
+        let Some(bridge) = app::state().online.as_ref() else {
+            return Err("在线后台未启动。".to_string());
+        };
+        (
+            next_registration_id(),
+            bridge.new_registration_token(),
+            bridge.generation(),
+        )
+    };
+    let command = OnlineCommand::Register {
+        registration_id,
+        start_generation,
+        username: username.clone(),
+        master_password: Zeroizing::new(password.as_bytes().to_vec()),
+        recovery_code: Zeroizing::new(normalized.as_bytes().to_vec()),
+        cancel,
+    };
+    let send_result = {
+        let state = app::state();
+        match state.online.as_ref() {
+            Some(bridge) => bridge.send(command),
+            None => Err(BridgeError::Closed),
+        }
+    };
+    if let Err(error) = send_result {
+        if let Some(bridge) = app::state().online.as_ref() {
+            bridge.cancel_registration();
+        }
+        return Err(format!("无法开始创建在线账号：{error}"));
+    }
+    PENDING_REGISTRATION.with(|slot| {
+        *slot.borrow_mut() = Some(PendingRegistration {
+            id: registration_id,
+            server,
+            username,
+            password,
+            display_code: Some(display_code),
+            registered: false,
+        });
+    });
+    REGISTRATION_NOTICES.with(|queue| queue.borrow_mut().clear());
+    let state = app::state();
+    state.online_state.registration_in_progress = true;
+    state.online_state.registration_pending = true;
+    state.online_state.login_in_progress = false;
+    state.online_state.login_failed = false;
+    state.online_state.login_pending = false;
+    state.online_state.auto_unlock_blocked = false;
+    state.online_state.post_registration_login = false;
+    Ok(())
+}
+
 /// 起一个后台桥(若尚未创建/或地址变了)并提交登录命令。
 pub fn start_login(hwnd: windows::Win32::Foundation::HWND, input: LoginInput) -> Result<(), BridgeError> {
     ensure_bridge(hwnd, &input.server)?;
-    let slot = if input.recovery {
+    let mut login = input;
+    if login.recovery
+        && let Some(normalized) = recovery::normalize(&login.secret)
+    {
+        // 展示的恢复码带分组连字符且可能小写;注册时 OPAQUE 收到的是规范化
+        // 32 字符值,登录也必须用同一形式,否则服务端认证无法匹配。
+        login.secret = normalized;
+    }
+    let slot = if login.recovery {
         SlotType::Recovery
     } else {
         SlotType::Master
     };
-    submit_open(&input.username, slot, input.secret.as_str())?;
+    submit_open(&login.username, slot, login.secret.as_str())?;
     let state = app::state();
     state.online_state.login_in_progress = true;
     state.online_state.login_failed = false;
@@ -42,6 +177,7 @@ pub fn start_login(hwnd: windows::Win32::Foundation::HWND, input: LoginInput) ->
     state.online_state.login_pending = true;
     // 用户显式重新登录:解除「锁定期间禁止自动解锁」。
     state.online_state.auto_unlock_blocked = false;
+    state.online_state.post_registration_login = false;
     Ok(())
 }
 
@@ -85,6 +221,7 @@ pub fn shutdown_bridge() {
     if let Some(bridge) = app::state().online.take() {
         bridge.shutdown();
     }
+    clear_registration_thread_state();
     app::state().vault.clear_online_mirror();
     app::state().online_state = OnlineUiState::default();
     clear_write_notices();
@@ -123,6 +260,7 @@ pub fn submit_open(username: &str, slot: SlotType, secret: &str) -> Result<(), B
 /// `Arc` 句柄,从 UI 线程直接调用与后台线程操作同一份状态,可靠且幂等。
 pub fn lock() {
     if let Some(bridge) = app::state().online.as_ref() {
+        bridge.cancel_registration();
         let service = bridge.service();
         service.stop_realtime();
         // **无条件** lock:即使当前尚未解锁(登录在途),SessionManager 也会递增
@@ -132,6 +270,7 @@ pub fn lock() {
         // 同步丢弃待重试草稿(含条目明文),不等命令队列。
         bridge.clear_pending_writes();
     }
+    clear_registration_thread_state();
     app::state().vault.clear_online_mirror();
     let state = app::state();
     state.online_state.active = false;
@@ -139,6 +278,9 @@ pub fn lock() {
     state.online_state.login_in_progress = false;
     state.online_state.login_failed = false;
     state.online_state.login_pending = false;
+    state.online_state.registration_in_progress = false;
+    state.online_state.registration_pending = false;
+    state.online_state.post_registration_login = false;
     state.online_state.auto_unlock_blocked = true;
     clear_write_notices();
 }
@@ -315,6 +457,7 @@ fn apply_event(event: &OnlineEvent) -> bool {
             if let Some(bridge) = app::state().online.as_ref() {
                 bridge.clear_pending_writes();
             }
+            clear_registration_thread_state();
             clear_write_notices();
             app::state().online_state = OnlineUiState::default();
         }
@@ -337,6 +480,51 @@ fn apply_event(event: &OnlineEvent) -> bool {
                 state.online_state.active = true;
             }
             // 状态由随后的 StatusChanged(RestoreRequired) 刷新。
+        }
+        OnlineEvent::Registered { registration_id, .. } => {
+            let matched = PENDING_REGISTRATION.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                match slot.as_mut() {
+                    Some(pending) if pending.id == *registration_id => {
+                        pending.registered = true;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if matched && app::state().online_state.registration_in_progress {
+                app::state().online_state.registration_pending = false;
+            }
+        }
+        OnlineEvent::RegistrationFailed {
+            registration_id,
+            kind,
+            account_may_exist,
+            ..
+        } => {
+            let matched = PENDING_REGISTRATION.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == *registration_id)
+                {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if matched {
+                reset_registration_flags();
+                REGISTRATION_NOTICES.with(|queue| {
+                    let mut queue = queue.borrow_mut();
+                    queue.clear();
+                    queue.push_back(RegistrationFailureNotice {
+                        kind: *kind,
+                        account_may_exist: *account_may_exist,
+                    });
+                });
+            }
         }
         OnlineEvent::WriteApplied { label, .. } => {
             push_notice(WriteNotice::Applied { label });
@@ -391,6 +579,7 @@ fn install_opened() -> bool {
     state.online_state.login_in_progress = false;
     state.online_state.login_failed = false;
     state.online_state.login_pending = false;
+    state.online_state.post_registration_login = false;
     true
 }
 
@@ -566,26 +755,38 @@ pub fn backend_unlocked() -> bool {
 /// 同时清登录标记并阻止后续自动解锁。
 fn lock_online_backend_only() {
     if let Some(bridge) = app::state().online.as_ref() {
+        bridge.cancel_registration();
         let service = bridge.service();
         service.stop_realtime();
         service.lock(LockReason::Manual);
         bridge.clear_pending_writes();
     }
+    clear_registration_thread_state();
     clear_write_notices();
     let state = app::state();
     state.online_state.active = false;
     state.online_state.login_in_progress = false;
     state.online_state.login_failed = false;
     state.online_state.login_pending = false;
+    state.online_state.registration_in_progress = false;
+    state.online_state.registration_pending = false;
+    state.online_state.post_registration_login = false;
     state.online_state.auto_unlock_blocked = true;
 }
 
-/// 清掉登录进行中/失败标记(锁定等收尾路径调用)。
+/// 清掉登录/注册进行中与失败标记、取消在途注册(锁定等收尾路径调用)。
 pub fn clear_login_state() {
+    cancel_and_clear_registration();
     let state = app::state();
     state.online_state.login_in_progress = false;
     state.online_state.login_failed = false;
     state.online_state.login_pending = false;
+    state.online_state.post_registration_login = false;
+}
+
+/// 取消并清掉注册流程状态(锁定/清场路径调用)。
+pub fn clear_registration_state() {
+    cancel_and_clear_registration();
 }
 
 /// 后台登录命令是否仍在途(含 UI 轮询已超时的情况)。
@@ -593,13 +794,94 @@ pub fn login_pending() -> bool {
     app::state().online_state.login_pending
 }
 
-/// 在线登录是否占用着解锁入口(UI 正在等,或后台命令在途)。
+/// 注册流程是否仍在进行(含已成功但尚未展示恢复码/转入自动登录)。
+pub fn registration_in_progress() -> bool {
+    app::state().online_state.registration_in_progress
+}
+
+/// 后台注册命令是否仍在途。
+pub fn registration_pending() -> bool {
+    app::state().online_state.registration_pending
+}
+
+/// 注册流程是否占用解锁入口。
+pub fn registration_busy() -> bool {
+    let state = app::state();
+    state.online_state.registration_in_progress || state.online_state.registration_pending
+}
+
+/// 当前 pending 注册的编号(用于事件/弹窗后重入校验)。
+pub fn current_registration_id() -> Option<u64> {
+    PENDING_REGISTRATION.with(|slot| slot.borrow().as_ref().map(|pending| pending.id))
+}
+
+/// 后台是否已确认注册成功、等待 UI 展示恢复码。
+pub fn registration_display_ready() -> bool {
+    app::state().online_state.registration_in_progress
+        && PENDING_REGISTRATION.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|pending| pending.registered)
+        })
+}
+
+/// 取出一次性恢复码显示值(仅当前注册 id 且已注册成功时可取)。
+pub fn take_registration_display_code(registration_id: u64) -> Option<Zeroizing<String>> {
+    PENDING_REGISTRATION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some(pending) if pending.id == registration_id && pending.registered => {
+                pending.display_code.take()
+            }
+            _ => None,
+        }
+    })
+}
+
+/// 取出注册后的自动登录输入并清掉注册 pending/flags(恢复码展示结束后调用)。
+pub fn take_registration_for_login(registration_id: u64) -> Option<LoginInput> {
+    let pending = PENDING_REGISTRATION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let matches = slot
+            .as_ref()
+            .is_some_and(|pending| pending.id == registration_id && pending.registered);
+        if matches { slot.take() } else { None }
+    });
+    let pending = pending?;
+    reset_registration_flags();
+    Some(LoginInput {
+        server: pending.server,
+        username: pending.username,
+        secret: pending.password,
+        recovery: false,
+    })
+}
+
+/// 取出下一条注册失败提示(UI 线程在事件泵之后调用)。
+pub fn take_registration_failure_notice() -> Option<RegistrationFailureNotice> {
+    REGISTRATION_NOTICES.with(|queue| queue.borrow_mut().pop_front())
+}
+
+/// 标记/清除「当前登录是注册后的自动登录」。
+pub fn set_post_registration_login(value: bool) {
+    app::state().online_state.post_registration_login = value;
+}
+
+/// 当前登录是否为注册后的自动登录(用于专属失败/超时文案)。
+pub fn post_registration_login() -> bool {
+    app::state().online_state.post_registration_login
+}
+
+/// 在线登录或注册是否占用着解锁入口(UI 正在等,或后台命令在途)。
 ///
-/// 本地密码/Hello/新建/找回入口据此互斥:在线登录在途时若本地也解锁成功,
+/// 本地密码/Hello/新建/找回入口据此互斥:在线操作在途时若本地也解锁成功,
 /// 后到的后台 Opened 会把在线镜像覆盖上去,丢掉刚解锁的本地会话。
 pub fn login_busy() -> bool {
     let state = app::state();
-    state.online_state.login_in_progress || state.online_state.login_pending
+    state.online_state.login_in_progress
+        || state.online_state.login_pending
+        || state.online_state.registration_in_progress
+        || state.online_state.registration_pending
 }
 
 /// UI 定时器驱动的一次在线轮询(约每秒一次):

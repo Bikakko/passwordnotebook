@@ -9,6 +9,7 @@ pub mod api;
 pub mod error;
 pub mod flows;
 pub mod record_codec;
+pub mod register;
 pub mod remote_service;
 pub mod secret_store;
 pub mod session;
@@ -42,6 +43,9 @@ pub use error::{
 pub use flows::{
     PendingRotation, PreparedRotation, RotationCompleted, SetupCompleted, StagedSetup,
     UnlockedLogin, begin_rotation, begin_setup, login_and_unlock, reauth_with_secret,
+};
+pub use register::{
+    RegisterNewAccountError, RegisteredAccount, RegistrationOutcome, register_new_account,
 };
 pub use secret_store::{
     MAX_SECRET_CACHE_BYTES, MemorySecretStore, SECRET_CACHE_VERSION, SecretCache, SecretStore,

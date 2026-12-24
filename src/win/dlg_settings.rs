@@ -578,7 +578,7 @@ fn regenerate_recovery(hwnd: HWND) {
             };
             ui::set_text(st_security(hwnd).status, &status);
             crate::logging::info("恢复码已重新生成");
-            dlg_recovery::show_code(hwnd, &code, false);
+            let _ = dlg_recovery::show_code(hwnd, &code, false);
         }
         Err(e) => {
             crate::logging::warn(format!("重新生成恢复码失败：{e}"));

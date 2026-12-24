@@ -18,11 +18,37 @@ export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
 # 零掉时间戳,让同源码 = 同产物(便于比对「部署的那份到底是哪次构建」)。
 export RUSTFLAGS="${RUSTFLAGS-} -C link-arg=-Wl,--no-insert-timestamp"
 
-cargo build --release --target x86_64-pc-windows-gnu
+MODE="${1:-release}"
+case "$MODE" in
+  release | --release) ;;
+  --dev-loopback) ;;
+  *)
+    echo "用法: $0 [--dev-loopback]" >&2
+    exit 2
+    ;;
+esac
 
-EXE="target/x86_64-pc-windows-gnu/release/pnb.exe"
-echo
-echo "已生成:$EXE"
-ls -la "$EXE"
-echo
-echo "运行:把该 exe 拷到 Windows 盘符上的任意目录(UNC 路径下无法直接运行),双击即可。"
+EXE="target/x86_64-pc-windows-gnu/release/pnb-online.exe"
+DEV_EXE="target/x86_64-pc-windows-gnu/release/pnb-online-dev.exe"
+
+if [ "$MODE" = "--dev-loopback" ]; then
+  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook --features dev-loopback-http
+  cp -f "$EXE" "$DEV_EXE"
+  # 保持 pnb-online.exe 为严格 HTTPS 版,开发版单独落到 pnb-online-dev.exe。
+  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook
+  echo
+  echo "已生成(开发版·回环 HTTP):$DEV_EXE"
+  ls -la "$DEV_EXE"
+  echo "已生成(严格 HTTPS):$EXE"
+  ls -la "$EXE"
+  echo
+  echo "真机本地联调请运行 pnb-online-dev.exe,服务器地址填 http://127.0.0.1:8080(或 localhost/[::1])。"
+  echo "运行:把该 exe 拷到 Windows 盘符上的任意目录(UNC 路径下无法直接运行),双击即可。"
+else
+  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook
+  echo
+  echo "已生成:$EXE"
+  ls -la "$EXE"
+  echo
+  echo "运行:把该 exe 拷到 Windows 盘符上的任意目录(UNC 路径下无法直接运行),双击即可。"
+fi

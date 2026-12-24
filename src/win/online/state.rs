@@ -34,6 +34,12 @@ pub struct OnlineUiState {
     /// 但网络请求可能仍在跑。锁屏/空闲锁定必须看这个标志,否则「超时之后、
     /// 后台成功之前」的窗口里锁屏会漏掉,后台登录成功再把明文装回锁屏界面。
     pub login_pending: bool,
+    /// UI 注册流程已开始，直到恢复码确认并转入自动登录（或失败/锁屏清场）。
+    pub registration_in_progress: bool,
+    /// 后台注册命令仍在途。
+    pub registration_pending: bool,
+    /// 当前登录是注册成功后的自动登录（用于专属失败提示）。
+    pub post_registration_login: bool,
 }
 
 impl Default for OnlineUiState {
@@ -45,6 +51,9 @@ impl Default for OnlineUiState {
             login_failed: false,
             auto_unlock_blocked: false,
             login_pending: false,
+            registration_in_progress: false,
+            registration_pending: false,
+            post_registration_login: false,
         }
     }
 }

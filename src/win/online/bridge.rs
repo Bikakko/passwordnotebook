@@ -43,15 +43,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use pnb_client_core::{
-    LockReason, RemoteClient, RemoteVaultService, ServiceError, SyncEngineConfig, TransportConfig,
+    LockReason, RemoteClient, RemoteVaultService, ServiceError, SyncEngineConfig,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use windows::Win32::Foundation::HWND;
+use zeroize::Zeroizing;
 
 use super::events::{
-    OnlineCommand, OnlineEvent, OnlineWrite, OpenSummary, RestoreSummary, SafeError, SafeErrorKind,
+    OnlineCommand, OnlineEvent, OnlineWrite, OpenSummary, RestoreSummary, SafeError,
+    SafeErrorKind, registration_failure_kind,
 };
 use super::store::{DpapiSecretStore, DpapiSyncStateStore, StoreError, default_data_dir};
 use super::write::WriteState;
@@ -129,6 +132,42 @@ impl EventSink {
     }
 }
 
+/// 注册任务的取消令牌槽。UI/锁屏可同步取消当前注册，不在命令队列里等待。
+struct RegistrationControl {
+    sender: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl RegistrationControl {
+    fn new() -> Self {
+        Self {
+            sender: Mutex::new(None),
+        }
+    }
+
+    fn new_token(&self) -> watch::Receiver<bool> {
+        let mut sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = sender.as_ref() {
+            let _ = previous.send(true);
+        }
+        let (tx, rx) = watch::channel(false);
+        *sender = Some(tx);
+        rx
+    }
+
+    fn cancel(&self) {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = sender.as_ref() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
 /// 在线模式后台运行时句柄(由 UI 线程持有,自身不是 `Send`)。
 pub struct OnlineBridge {
     commands: Option<Sender<OnlineCommand>>,
@@ -147,6 +186,8 @@ pub struct OnlineBridge {
     /// 写路径共享状态。UI 侧保留一份句柄,以便锁定/关闭时**同步**丢弃待重试
     /// 草稿(其中含条目明文),不等命令队列。
     write: Arc<WriteState>,
+    /// 注册任务取消槽。锁定/登出/关闭可同步取消在途 OPAQUE 注册。
+    registration: Arc<RegistrationControl>,
     /// 下一条写入的 UI 序号(单调递增,只增不减)。
     next_write_op: u64,
 }
@@ -170,7 +211,7 @@ impl OnlineBridge {
         let secret_store = std::sync::Arc::new(DpapiSecretStore::new(&dir));
         let sync_store = std::sync::Arc::new(DpapiSyncStateStore::new(&dir));
 
-        let client = RemoteClient::from_url(endpoint, TransportConfig::default())
+        let client = RemoteClient::from_url(endpoint, super::transport_config())
             .map_err(|_| BridgeError::Config)?;
         let service = RemoteVaultService::new(
             client,
@@ -189,9 +230,11 @@ impl OnlineBridge {
         let closing = Arc::new(AtomicBool::new(false));
         // 写状态由后台线程独占持有:UI 侧只通过命令下发,不需要另存一份。
         let write = Arc::new(WriteState::new());
+        let registration = Arc::new(RegistrationControl::new());
         let background_service = service.clone();
         let background_closing = closing.clone();
         let background_write = write.clone();
+        let background_registration = registration.clone();
         let thread = std::thread::Builder::new()
             .name("pnb-online".to_owned())
             .spawn(move || {
@@ -201,6 +244,7 @@ impl OnlineBridge {
                     background_service,
                     background_closing,
                     background_write,
+                    background_registration,
                 );
             })
             .map_err(|_| BridgeError::Thread)?;
@@ -216,6 +260,7 @@ impl OnlineBridge {
             device_name: device_name.to_owned(),
             endpoint: endpoint.to_owned(),
             write,
+            registration,
             next_write_op: 0,
         })
     }
@@ -228,6 +273,16 @@ impl OnlineBridge {
     /// 同步丢弃指定写入序号对应的待重试草稿(用户放弃覆盖时调用)。
     pub(crate) fn discard_pending_write(&self, op: u64) {
         self.write.discard(op);
+    }
+
+    /// 创建新的注册取消令牌；旧令牌立即失效。
+    pub(crate) fn new_registration_token(&self) -> watch::Receiver<bool> {
+        self.registration.new_token()
+    }
+
+    /// 同步取消在途注册任务(锁定/关闭路径调用)。
+    pub(crate) fn cancel_registration(&self) {
+        self.registration.cancel();
     }
 
     /// 事件唤醒目标窗口。
@@ -336,6 +391,7 @@ impl OnlineBridge {
     fn stop(&mut self) {
         // 先置关闭标记:后台循环即便还有排队命令也会立刻走收尾,不再逐条执行。
         self.closing.store(true, Ordering::SeqCst);
+        self.registration.cancel();
         // 再丢弃事件接收端:后台线程若正卡在阻塞 send(UI 没消费导致队列满),
         // 会立刻拿到 Disconnected 而继续走到 Shutdown,避免 join 白等 5 秒。
         *self.events_lock() = None;
@@ -396,6 +452,7 @@ fn run_background(
     service: RemoteVaultService,
     closing: Arc<AtomicBool>,
     write: Arc<WriteState>,
+    registration: Arc<RegistrationControl>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -434,6 +491,7 @@ fn run_background(
                         // 三个生命周期命令在此同步处理,先于排队命令生效。
                         OnlineCommand::Shutdown => break,
                         OnlineCommand::Lock(reason) => {
+                            registration.cancel();
                             service.lock(reason);
                             write.clear();
                             let generation = service.session().generation();
@@ -446,11 +504,43 @@ fn run_background(
                         OnlineCommand::Logout => {
                             // 登出作为独立任务跑:网络部分最长 3 秒,不能卡住
                             // 命令循环(期间的 Lock/Shutdown/关桥检查都得让路)。
+                            registration.cancel();
                             write.clear();
                             let task_service = service.clone();
                             let task_sink = sink.clone();
                             tasks.spawn(async move {
                                 logout(&task_service, &task_sink).await;
+                            });
+                        }
+                        OnlineCommand::Register {
+                            registration_id,
+                            start_generation,
+                            username,
+                            master_password,
+                            recovery_code,
+                            cancel,
+                        } => {
+                            // 注册在未登录状态下执行；旧代次、已解锁或已取消时直接丢弃。
+                            if service.session().generation() != start_generation
+                                || service.session().is_unlocked()
+                                || *cancel.borrow()
+                            {
+                                continue;
+                            }
+                            let task_service = service.clone();
+                            let task_sink = sink.clone();
+                            tasks.spawn(async move {
+                                run_registration(
+                                    task_service,
+                                    task_sink,
+                                    registration_id,
+                                    start_generation,
+                                    username,
+                                    master_password,
+                                    recovery_code,
+                                    cancel,
+                                )
+                                .await;
                             });
                         }
                         OnlineCommand::Write {
@@ -537,6 +627,7 @@ fn run_background(
         // 关闭:取消在途任务(它们持有的代次随之失效),再幂等收尾。
         // 注意 `abort_all` 只能打断 await 点;卡在阻塞 `emit` 里的任务要靠
         // `stop()` 丢弃事件接收端才会返回 —— 那条路径总是先于 Shutdown 发生。
+        registration.cancel();
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         write.clear();
@@ -548,6 +639,68 @@ fn run_background(
     });
 
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+}
+
+/// 后台注册任务:与取消信号竞速,完成时再核对会话代次/取消状态。
+///
+/// 注册不触碰 SessionManager；失败结果带 `account_may_exist` 供 UI 提示
+/// 用户改用登录确认，而不是盲目重试注册。
+#[allow(clippy::too_many_arguments)]
+async fn run_registration(
+    service: RemoteVaultService,
+    sink: EventSink,
+    registration_id: u64,
+    start_generation: u64,
+    username: String,
+    master_password: Zeroizing<Vec<u8>>,
+    recovery_code: Zeroizing<Vec<u8>>,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let client = service.session().client().clone();
+    let result = tokio::select! {
+        biased;
+        _ = wait_registration_cancelled(&mut cancel) => return,
+        result = pnb_client_core::register_new_account(
+            &client,
+            &username,
+            &master_password,
+            &recovery_code,
+        ) => result,
+    };
+    if service.session().generation() != start_generation
+        || service.session().is_unlocked()
+        || *cancel.borrow()
+    {
+        return;
+    }
+    match result {
+        Ok(_account) => sink.emit(OnlineEvent::Registered {
+            registration_id,
+            generation: start_generation,
+        }),
+        Err(error) => {
+            let kind = registration_failure_kind(&error);
+            let account_may_exist =
+                error.outcome() == pnb_client_core::RegistrationOutcome::Unknown;
+            sink.emit(OnlineEvent::RegistrationFailed {
+                registration_id,
+                generation: start_generation,
+                kind,
+                account_may_exist,
+            });
+        }
+    }
+}
+
+async fn wait_registration_cancelled(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// 退出登录:网络部分带超时(本地清理已在 `logout()` 入口完成)。
@@ -656,12 +809,13 @@ async fn dispatch(
             service.stop_realtime();
             sink.emit(OnlineEvent::RealtimeStopped { generation });
         }
-        // 生命周期命令与写命令在命令循环里单独分派,不会走到这里。
+        // 生命周期命令、写命令与注册命令在命令循环里单独分派,不会走到这里。
         OnlineCommand::Lock(_)
         | OnlineCommand::Logout
         | OnlineCommand::Shutdown
         | OnlineCommand::Write { .. }
-        | OnlineCommand::RetryWrite { .. } => {}
+        | OnlineCommand::RetryWrite { .. }
+        | OnlineCommand::Register { .. } => {}
     }
 
     // 每条命令都补一条状态快照,UI 不必自己推断状态机。状态在命令结束后采样,

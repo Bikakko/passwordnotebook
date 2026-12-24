@@ -779,13 +779,17 @@ Ready / Reconnecting / SnapshotRequired / RestoreRequired / Inactive / Error
 1. **骨架层（只读）**：
    - `dlg_online.rs` 提供服务器地址、用户名、主密码/恢复码输入（恢复码复选框切换，密码与恢复码均默认遮蔽），设备名取 `COMPUTERNAME`（非输入项）；提交 `OpenPassword`/`OpenRecovery` 后关闭输入框，由主窗口 50ms 定时器轮询事件直到 `Opened`/`OpenFailed`（不在阻塞的模态消息循环里等待）。密码/恢复码输入复用 `ui::block_sensitive_copy` + `ui::disable_ime`。
    - `AppState` 增加 `online: Option<OnlineBridge>`；桥绑定服务端地址（`OnlineBridge::endpoint`），地址变化时先关旧桥再新建，绝不把凭据发给旧服务器。服务器地址暂存 `%LOCALAPPDATA%\PasswordNotebook\server.txt`（不存凭据；`client-settings.json` 属 §11.4 后续工作）。
+   - 在线注册闭环：解锁页「在线登录…」旁提供「创建在线账号…」（`dlg_online_register.rs`，两个按钮并排并适配 320 逻辑宽最小面板；在线操作进行中隐藏，同时互斥本地密码/Windows Hello/找回/新建入口）。对话框收集服务器地址、用户名与两次登录密码，校验 `https://` 前缀、用户名去空白后 1–64 字节且无空白/控制字符、登录密码与确认一致；两个密码框默认遮蔽、拦复制并禁用输入法。提交后调用 `pnb_client_core::register_new_account`：客户端本地生成 `vault_id`、随机 DEK 与空 Manifest（`ManifestPayload::new(vec![], vec![], SharedSettings::default())` 序列化后以 `ManifestUpdate` 封为 v1 Manifest），复用 `begin_setup`/`StagedSetup::finish(Empty)` 创建 master/recovery 两套 OPAQUE 凭据与密钥槽。`setup/finish` 响应丢失时必须经 `GET /v1/setup/{id}` 对账：已提交且 summary 校验通过才算成功；可重试的未提交错误最多尝试 3 次（首次 + 最多 2 次重试）；明确的 4xx/已中止结果尝试 `abort` 并判为未创建；状态查询失败或完成摘要不匹配等无法确认的情形判为 `Unknown`（不 abort、不报告成功），UI 固定提示「注册结果未能确认，账号可能已创建；请用该用户名和主密码尝试在线登录」，禁止盲目重试注册。
+   - 注册恢复码在客户端本地生成（20 字节随机、Base32 分组显示；OPAQUE 使用规范化 32 字符值），**仅在 `setup/finish` 成功确认后**由 `dlg_recovery::show_code(..., true)` 一次性展示：「完成」按钮需先勾选「我已妥善保存恢复码」，未勾选直接关闭/按 ESC 会二次警告确认放弃；`show_code` 返回是否已确认保存。未确认放弃时账号保持已创建，但不自动登录，并在解锁页提示改用刚设置的用户名和主密码登录（在线版暂未提供重生成恢复码入口）；仅在确认保存后弹窗结束才转入自动登录（复用 `start_login`/`OpenPassword` 路径），因此自动登录失败/超时不会丢失恢复码。自动登录失败/超时使用「账号已创建，但自动登录失败/超时；请用刚才的用户名和主密码登录」专属文案；注册超时（独立 50ms × 3600 约 180 秒，不能复用 30 秒登录超时）调用 `session::lock()` 取消在途任务并提示「无法确认账号是否已创建；请检查网络后用该用户名和主密码尝试登录」，不自动重试。恢复码登录提交 OPAQUE 前也按 `recovery::normalize` 规范化为同一 32 字符形式（分组连字符/小写输入同样匹配注册凭据）；主密码不做转换。
+   - 开发版回环 HTTP（仅本地联调）：根包编译期 feature `dev-loopback-http` 默认关闭；启用时在线桥设置 `TransportConfig.allow_loopback_http=true`，登录/注册对话框与 `server.txt` 读取统一经 `RemoteEndpoint::parse` 校验，除 `https://` 外只额外接受精确回环 `http://127.0.0.1[:port]`/`http://[::1][:port]`/`http://localhost[:port]`（WebSocket 派生为同源 `ws://`），其它 `http://` 仍拒绝。默认/正式构建不启用该 feature，保持严格 HTTPS（只信 WebPKI 根）；该路径仅用于 WSL 本机 PG+server 联调，不验证 TLS/WSS。`build.sh` 默认构建严格版 `pnb-online.exe`；`bash ./build.sh --dev-loopback` 额外产出 `pnb-online-dev.exe`，并随后重建严格版 `pnb-online.exe`。
+   - 注册命令/事件：`OnlineCommand::Register { registration_id, start_generation, username, master_password, recovery_code, cancel }`（手写 Debug 对两个凭据字段输出 `<redacted>`）；`OnlineEvent::Registered { registration_id, generation }` 与 `OnlineEvent::RegistrationFailed { registration_id, generation, kind, account_may_exist }` 只更新注册 UI，不安装/清除在线镜像、不刷新在线状态栏。后台 `run_registration` 与 `watch` 取消信号竞速，完成时再次核对会话代次、未解锁与未取消才发事件；`Lock`/`Logout`/`shutdown`/`session::lock()`/`clear_login_state()`/切换桥都取消注册令牌并清除 UI 侧 pending 凭据（Drop 零化）与提示队列。`OnlineUiState` 增加 `registration_in_progress`/`registration_pending`/`post_registration_login`；恢复码弹窗用 `REGISTRATION_PROMPT_OPEN` 防重入，锁屏/空闲/手动锁定先取消注册、清 pending 与弹窗状态；恢复码展示后仍复核同一注册 id、`Mode::Unlock` 且本地未解锁，才取走用户名/密码启动自动登录。固定错误文案（含账号可能已创建的优先提示、超时与自动登录失败文案）放在可移植的 `src/online_sync.rs`，Linux 测试覆盖。
    - `main_window` 在 `WM_ONLINE_NOTIFY` 里循环 `try_recv` 直到空，丢弃 `generation` 不匹配的旧事件。登录态用显式字段跟踪，**不得用 `!active` 反推失败**（复用同地址旧桥重登会被误判）：
      - `login_in_progress`：UI 50ms 轮询进行中；UI 侧 30 秒超时后归零。
      - `login_pending`：后台 Open 命令已发出、尚未收到终态；**跨 UI 超时存活**，锁屏/空闲的锁判据必须同时包含它和 `backend_unlocked()`，不能只看 `vault.is_unlocked()`。
      - UI 30 秒超时即调 `session::lock()` 取消在途后台登录并递增代次；不允许超时后迟到的成功自动进入主界面。
      - 状态指示映射 `ServiceStatus` → 状态栏文案（规则在 `src/online_sync.rs`，Linux 可测）。
    - 锁定期间（含登录在途被锁屏/空闲/手动锁定）用 `auto_unlock_blocked` 阻止后台成功结果自动装回界面：`session::lock()` 无条件锁定后台并递增代次，`start_login`/`accept_restore` 才解除；锁定期间迟到的 `Opened` 只锁后台、不装镜像。
-   - 本地/在线解锁互斥：`login_busy()`（`login_in_progress || login_pending`）期间禁用并拦截本地密码解锁、Windows Hello、静默免密、找回与新建；`install_mirror` 不得覆盖已解锁的本地库；`clear_online_mirror` 仅在在线镜像态生效（否则迟到的在线失败事件会清掉本地已解锁文档与 DEK）；本地库已解锁时收到在线成功事件只锁后台会话（`lock_online_backend_only`），不动本地会话。
+   - 本地/在线解锁互斥：`login_busy()`（`login_in_progress || login_pending` 或 `registration_in_progress || registration_pending`）期间禁用并拦截本地密码解锁、Windows Hello、静默免密、找回与新建；`install_mirror` 不得覆盖已解锁的本地库；`clear_online_mirror` 仅在在线镜像态生效（否则迟到的在线失败事件会清掉本地已解锁文档与 DEK）；本地库已解锁时收到在线成功事件只锁后台会话（`lock_online_backend_only`），不动本地会话。
    - 恢复确认框不得在 50ms 定时器/WM_ONLINE_NOTIFY 泵里重入堆叠（`ui::confirm` 是裸 MessageBoxW，不登记 `MODAL_DEPTH`）：用 `RESTORE_PROMPT_OPEN` 防重入；取消恢复必须显式 `session::lock()` 并提示「在线会话已锁定」。
    - 列表/回收站/详情/搜索/排序从 `RemoteVaultService::with_document()` 的 `SyncedVault` 映射为只读 `Entry` 视图（复用 `search.rs`）。骨架阶段本层是只读基线；开启写入层后条目新建/编辑/删除（移入回收站）/收藏/恢复/彻底删除与分类/标签新增走后台草稿，分类/标签重命名与删除、批量移动及导出/导入仍拦截（设置保存识别 `ReadOnly` 不覆盖运行时设置、不动 DPAPI 缓存）。
    - 实时驱动把远端改动拉进引擎但不 `PostMessage`：UI 用 1s 定时器比对门面修订号（`session::poll_realtime`），变化即重装镜像；`RestoreRequired` 时弹确认框并经 `AcceptRestore` 继续。会话撤销/登出/锁定（含 `StatusChanged(Locked|SignedOut)`）立即清镜像并退回解锁界面。
@@ -1012,6 +1016,7 @@ PasswordNotebook-rs/
 │   ├── search.rs
 │   ├── vault.rs               # 单机版核心；在线适配逐步拆分
 │   └── win/                   # 保留 Win32 UI
+│       └── dlg_online_register.rs  # 在线注册对话框
 ├── protocol/                  # pnb-protocol：共享协议、HTTP DTO 与加密信封
 │   ├── src/{lib,api,base64_serde,envelope,keyslot,opaque}.rs
 │   └── tests/{rfc9807_vectors.rs,fixtures/rfc9807_ristretto255.json}
@@ -1022,7 +1027,8 @@ PasswordNotebook-rs/
 │   └── migrations/0001_init.sql  # PostgreSQL 迁移
 ├── client-core/               # pnb-client-core：OPAQUE 客户端 helper
 │   ├── src/lib.rs
-│   ├── tests/{vertical_slice,stage2,http,postgres,websocket}.rs
+│   ├── src/register.rs        # 空库注册 helper 与 setup 对账
+│   ├── tests/{vertical_slice,stage2,http,postgres,websocket,register}.rs
 │   ├── tests/common/mod.rs    # 原始 WebSocket/测试服务辅助
 │   └── examples/vertical_slice.rs
 ├── tests/
@@ -1047,7 +1053,7 @@ PasswordNotebook-rs/
 
 原则：
 
-- 先让根包继续构建 `pnb.exe`，不要为“目录漂亮”一次性移动全部现有文件。
+- 先让根包在 `client-server` 分支构建在线版 `pnb-online.exe`（单机版 `pnb.exe` 留在 `main`，两者产物名区分，避免混淆），不要为“目录漂亮”一次性移动全部现有文件。
 - `protocol` 只共享密文信封、版本、分页和错误码，不把服务端数据库实体直接暴露给客户端。
 - 服务端可以复用常量或格式定义，但不得因此获得任何解密能力。
 - 本地 `.pkk` 导入导出与在线远程实现可以共存，迁移完成后再决定是否长期保留本地-only 模式。
@@ -1059,8 +1065,9 @@ PasswordNotebook-rs/
 
 ### 13.2 Workspace、协议基线与依赖约束
 
-- 根 `Cargo.toml` 使用 `members = [".", "protocol", "server", "client-core"]`、`default-members = ["."]`、`resolver = "3"`；全部 crate 使用 `edition = "2024"`。根包 `password-notebook` 继续构建 `pnb.exe`；新 crate 为 `pnb-protocol`、`pnb-server`、`pnb-client-core`。
+- 根 `Cargo.toml` 使用 `members = [".", "protocol", "server", "client-core"]`、`default-members = ["."]`、`resolver = "3"`；全部 crate 使用 `edition = "2024"`。根包 `password-notebook` 在 `client-server` 分支构建在线版 `pnb-online.exe`（单机版 `pnb.exe` 保留在 `main`）；新 crate 为 `pnb-protocol`、`pnb-server`、`pnb-client-core`。
 - 开发期设置 `[profile.dev.package.argon2] opt-level = 3`，避免 OPAQUE/Argon2id 单元测试在 debug 下过慢；客户端 `[profile.release]` 保持原体积优化配置不变。
+- 根包 feature `dev-loopback-http` 默认关闭，仅供本地回环 HTTP 联调，正式发布构建不得启用；`build.sh` 默认构建严格 HTTPS 的 `pnb-online.exe`，`bash ./build.sh --dev-loopback` 生成开发版 `pnb-online-dev.exe` 并重建严格版。
 - 固定协议参数：`PROTOCOL_VERSION=1`、`SCHEMA_VERSION=1`、`SUITE_ID=1`、`OPRF_KEY_ID=1`；记录明文上限 192 KiB、密文上限 256 KiB；记录 AAD 域标签为 `PNBS/1`。
 - 固定 OPAQUE 套件为 `Ristretto255 + TripleDh<Ristretto255, Sha512> + PnbKsf`，协议标识符为 `pnb-client/0.0.0` / `pnb-server/0.0.0`，凭据标识符前缀为协议常量 `CREDENTIAL_IDENTIFIER_PREFIX = b"pnb-cred/0.0.0:"`（协议升级必须同步提升版本）；`PnbKsf` 使用 Argon2id V0x13，参数固定为 `m=65536 KiB`、`t=3`、`p=4`，使用 16 字节零盐。
 - 密钥槽固定参数：HKDF-SHA256 的 KEK info 使用 `PNBS/1` + `key-slot-kek` + 完整元数据；密钥槽 AAD 使用 `PNBS/1` + `key-slot` + 元数据 + salt + nonce。元数据包含 `schema_version`、`suite_id`、`oprf_key_id`、`vault_id`、`slot_type`、`credential_generation`、`key_version`、`slot_generation`、`ksf_params`、`hkdf_params`；`credential_generation`、`key_version`、`slot_generation` 均不得为 0；默认 KSF/HKDF 参数固定，客户端必须拒绝未知或篡改的参数。
@@ -1205,6 +1212,7 @@ PasswordNotebook-rs/
 5. 批量收藏、回收站、彻底删除、分类标签和冲突后重新读取均保持多端一致。
 6. 迁移中断续传、激活后新恢复码展示、旧 `.pkk` 备份可打开；在线导出的独立 `.pkk` 可离线解锁。
 7. DPI、窗口锁定、剪贴板清空和 Windows Hello 无回归；Hello 在会话失效时会要求重新 OPAQUE。
+8. 在线注册闭环：解锁页可完成 OPAQUE 注册创建空库；成功后一次性展示恢复码，未确认关闭有警告且放弃保存时不自动登录而提示手动登录，确认后自动登录进入空主界面；主密码与恢复码两种登录均可解锁同一在线库（恢复码分组/小写输入可匹配）；重名、非法输入、限流/服务器错误、断网、finish 响应丢失分别给出固定分类提示，无法确认结果时不诱导重复注册；注册中锁屏/空闲/手动锁定会取消在途任务、清除凭据与恢复码弹窗且不会自动进入主界面；注册超时与注册后自动登录失败提示账号可能/已创建并引导改用在线登录核对；互斥锁定与剪贴板/Hello 设置无回归。
 
 ### 16.4 一期上线门槛
 

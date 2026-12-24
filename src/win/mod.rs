@@ -24,6 +24,7 @@ mod dlg_editor;
 mod dlg_generator;
 mod dlg_input;
 mod dlg_online;
+mod dlg_online_register;
 mod dlg_recovery;
 mod dlg_settings;
 mod dlg_taxonomy;
@@ -148,7 +149,7 @@ pub enum ConsoleState {
 }
 
 /// 程序是 GUI 子系统,默认没有控制台。自检模式把输出接回终端,
-/// 让 `pnb.exe --selftest` 能在 cmd / PowerShell 里正常显示。
+/// 让 `pnb-online.exe --selftest` 能在 cmd / PowerShell 里正常显示。
 ///
 /// 必须在任何 `println!` **之前**调用 —— Rust 会缓存标准输出的句柄。
 ///

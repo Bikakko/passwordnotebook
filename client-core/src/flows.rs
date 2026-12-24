@@ -842,7 +842,7 @@ fn validate_setup_id(setup_id: &str) -> Result<(), ClientError> {
         .map_err(|_| ClientError::InvalidResponse("setup response contains an invalid identifier"))
 }
 
-fn validate_setup_summary(
+pub(crate) fn validate_setup_summary(
     summary: &VaultSummary,
     mode: SetupMode,
     vault_id: [u8; ID_LEN],

@@ -33,6 +33,8 @@ pub enum OnlineEventKind {
     WriteApplied,
     WriteFailed,
     WriteConflict,
+    Registered,
+    RegistrationFailed,
 }
 
 impl OnlineEventKind {
@@ -96,6 +98,51 @@ impl OnlineEventKind {
 #[must_use]
 pub fn event_matches_generation(event: u64, current: u64) -> bool {
     event == current
+}
+
+/// 在线注册失败的安全分类(UI 按固定中文文案展示，不暴露底层错误文本)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationFailureKind {
+    UsernameTaken,
+    InvalidInput,
+    RateLimited,
+    Network,
+    Protocol,
+    Other,
+}
+
+/// 注册失败提示文案。`account_may_exist` 为真时优先强调「可能已创建」，
+/// 引导用户改用登录确认，而不是盲目重试注册。
+#[must_use]
+pub fn registration_failure_text(
+    kind: RegistrationFailureKind,
+    account_may_exist: bool,
+) -> &'static str {
+    if account_may_exist {
+        return "注册结果未能确认，账号可能已创建；请用该用户名和主密码尝试在线登录。";
+    }
+    match kind {
+        RegistrationFailureKind::UsernameTaken => "用户名已被占用，请换一个用户名。",
+        RegistrationFailureKind::InvalidInput => "用户名或密码不符合要求，请检查后重试。",
+        RegistrationFailureKind::RateLimited => "操作过于频繁，请稍后再试。",
+        RegistrationFailureKind::Network => "网络连接失败或服务器暂时不可用，请稍后重试。",
+        RegistrationFailureKind::Protocol => "服务器响应异常，请稍后重试。",
+        RegistrationFailureKind::Other => "创建在线账号失败，请稍后重试。",
+    }
+}
+
+/// 注册超时提示:结果无法确认时不能自动重试注册。
+pub const REGISTRATION_TIMEOUT_TEXT: &str =
+    "创建账号超时，无法确认账号是否已创建；请检查网络后用该用户名和主密码尝试登录（若提示用户名被占用则账号已创建）。";
+
+/// 注册成功后的自动登录失败/超时提示(恢复码已在登录前展示)。
+#[must_use]
+pub fn post_registration_login_failure_text(timed_out: bool) -> &'static str {
+    if timed_out {
+        "账号已创建，但自动登录超时；请用刚才的用户名和主密码登录。"
+    } else {
+        "账号已创建，但自动登录失败；请用刚才的用户名和主密码登录。"
+    }
 }
 
 /// 状态栏在线指示文案。`None` 表示在线模式未激活(返回空串)。
@@ -185,6 +232,12 @@ mod tests {
         assert!(!OnlineEventKind::WriteConflict.clears_mirror());
         assert!(OnlineEventKind::WriteFailed.refreshes_status());
         assert!(OnlineEventKind::WriteConflict.refreshes_status());
+        // 注册结果只更新 UI 注册流程，不安装/清除在线镜像。
+        for kind in [OnlineEventKind::Registered, OnlineEventKind::RegistrationFailed] {
+            assert!(!kind.clears_mirror(), "{kind:?} 不应清镜像");
+            assert!(!kind.refreshes_mirror(), "{kind:?} 不应装镜像");
+            assert!(!kind.refreshes_status(), "{kind:?} 不应刷新在线状态栏");
+        }
     }
 
     /// 状态栏文案只在其激活时出现。
@@ -196,5 +249,41 @@ mod tests {
             status_label(true, OnlineStatusKind::Reconnecting),
             "在线：重连中（只读）"
         );
+    }
+
+    /// 注册失败固定文案:未确认结果优先提醒账号可能已创建，其余按分类区分。
+    #[test]
+    fn registration_failure_text_is_fixed_and_prioritizes_unknown() {
+        for kind in [
+            RegistrationFailureKind::UsernameTaken,
+            RegistrationFailureKind::InvalidInput,
+            RegistrationFailureKind::RateLimited,
+            RegistrationFailureKind::Network,
+            RegistrationFailureKind::Protocol,
+            RegistrationFailureKind::Other,
+        ] {
+            let text = registration_failure_text(kind, false);
+            assert!(!text.is_empty());
+            assert_eq!(
+                registration_failure_text(kind, true),
+                "注册结果未能确认，账号可能已创建；请用该用户名和主密码尝试在线登录。"
+            );
+        }
+        assert!(registration_failure_text(RegistrationFailureKind::UsernameTaken, false)
+            .contains("用户名已被占用"));
+        assert!(registration_failure_text(RegistrationFailureKind::InvalidInput, false)
+            .contains("不符合要求"));
+        assert!(registration_failure_text(RegistrationFailureKind::RateLimited, false)
+            .contains("稍后再试"));
+    }
+
+    /// 注册超时与注册后自动登录失败均明确提示「账号可能/已创建」，不诱导重复注册。
+    #[test]
+    fn registration_timeout_and_post_login_texts_are_actionable() {
+        assert!(REGISTRATION_TIMEOUT_TEXT.contains("无法确认账号是否已创建"));
+        assert!(REGISTRATION_TIMEOUT_TEXT.contains("尝试登录"));
+        assert!(!post_registration_login_failure_text(false).is_empty());
+        assert!(post_registration_login_failure_text(false).contains("账号已创建"));
+        assert!(post_registration_login_failure_text(true).contains("自动登录超时"));
     }
 }

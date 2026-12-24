@@ -9,12 +9,17 @@ version = "0.4.0"
 edition = "2024"
 description = "本地密码本 —— 原生 Win32 界面"
 
+[features]
+# 仅本地开发/联调:允许客户端连接回环 HTTP(http://127.0.0.1、[::1]、localhost)。
+# 正式构建不得启用;默认关闭,保持严格 https://。
+dev-loopback-http = []
+
 [lib]
 name = "password_notebook"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pnb"
+name = "pnb-online"
 path = "src/main.rs"
 
 [dependencies]

@@ -25,8 +25,9 @@ use super::tokens::*;
 use super::ui;
 use super::ui::{scale, unscale};
 use super::{
-    clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_online, dlg_recovery,
-    dlg_settings, dlg_taxonomy, dlg_transfer, dpapi, hello, idle, listview_select,
+    clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_online,
+    dlg_online_register, dlg_recovery, dlg_settings, dlg_taxonomy, dlg_transfer, dpapi, hello,
+    idle, listview_select,
 };
 
 /// 列表列定义:(列标题, 96 DPI 基准逻辑像素宽度, 默认百分比分配)
@@ -67,6 +68,8 @@ pub const ID_GOTO_CREATE_BTN: usize = 2012;
 const ID_UNLOCK_ERROR: usize = 2013;
 /// 解锁页「在线登录…」入口。
 const ID_ONLINE_BTN: usize = 2014;
+/// 解锁页「创建在线账号…」入口。
+const ID_ONLINE_REGISTER_BTN: usize = 2015;
 
 const ID_CREATE_TITLE: usize = 2101;
 const ID_CREATE_HINT: usize = 2102;
@@ -174,6 +177,8 @@ pub struct MainUi {
     pub goto_create_btn: HWND,
     /// 解锁页「在线登录…」:走后台桥登录自建服务端。
     pub online_btn: HWND,
+    /// 解锁页「创建在线账号…」:走后台桥注册并自动登录。
+    pub online_register_btn: HWND,
     pub unlock_error: HWND,
 
     pub create_title: HWND,
@@ -283,6 +288,7 @@ impl MainUi {
             forgot_btn: zero,
             goto_create_btn: zero,
             online_btn: zero,
+            online_register_btn: zero,
             unlock_error: zero,
             create_title: zero,
             create_hint: zero,
@@ -352,7 +358,7 @@ fn st(hwnd: HWND) -> &'static mut MainUi {
 const ALL_CONTROL_IDS: &[usize] = &[
     ID_UNLOCK_TITLE, ID_UNLOCK_HINT, ID_UNLOCK_PATH_LABEL, ID_UNLOCK_PATH, ID_UNLOCK_PW_LABEL,
     ID_UNLOCK_PW, ID_UNLOCK_SHOW, ID_UNLOCK_BTN, ID_HELLO_BTN, ID_FORGOT_BTN, ID_GOTO_CREATE_BTN,
-    ID_ONLINE_BTN, ID_UNLOCK_ERROR,
+    ID_ONLINE_BTN, ID_ONLINE_REGISTER_BTN, ID_UNLOCK_ERROR,
     ID_CREATE_TITLE, ID_CREATE_HINT, ID_CREATE_PATH_LABEL, ID_CREATE_PATH, ID_CREATE_PW_LABEL,
     ID_CREATE_PW, ID_CREATE_SHOW, ID_CREATE_PW2_LABEL, ID_CREATE_PW2, ID_CREATE_STRENGTH,
     ID_CREATE_BTN, ID_CREATE_ERROR,
@@ -537,6 +543,7 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.forgot_btn = button(hwnd, "忘记登录密码？", BS_PUSHBUTTON, ID_FORGOT_BTN);
     s.goto_create_btn = button(hwnd, "创建新密码本", BS_PUSHBUTTON, ID_GOTO_CREATE_BTN);
     s.online_btn = button(hwnd, "在线登录…", BS_PUSHBUTTON, ID_ONLINE_BTN);
+    s.online_register_btn = button(hwnd, "创建在线账号…", BS_PUSHBUTTON, ID_ONLINE_REGISTER_BTN);
     s.unlock_error = text(hwnd, "", ID_UNLOCK_ERROR);
 
     s.create_title = text(hwnd, "创建新密码本", ID_CREATE_TITLE);
@@ -693,6 +700,7 @@ pub fn apply_mode(hwnd: HWND) {
         bin_rows_empty,
         hello_btn,
         online_btn,
+        online_register_btn,
         unlock_btn,
         forgot_btn,
         create_btn,
@@ -735,6 +743,7 @@ pub fn apply_mode(hwnd: HWND) {
             s.bin_rows.is_empty(),
             s.hello_btn,
             s.online_btn,
+            s.online_register_btn,
             s.unlock_btn,
             s.forgot_btn,
             s.create_btn,
@@ -794,16 +803,12 @@ pub fn apply_mode(hwnd: HWND) {
         st(hwnd).pending_hello_dek = None;
     }
 
-    // 在线登录入口只在解锁界面出现,且登录进行中/已登录时隐藏:
-    // 没有桥、上一次登录失败或已锁定(login_in_progress 与 active 均为假)时放出来,
-    // 让用户能重试或换服务器。
-    let online_entry = unlock && {
-        let state = app::state();
-        !state.online_state.login_in_progress
-            && !state.online_state.login_pending
-            && !state.online_state.active
-    };
+    // 在线登录/注册入口只在解锁界面出现,且在线操作进行中/已登录时隐藏:
+    // 没有桥、上一次操作失败或已锁定(busy 与 active 均为假)时放出来,
+    // 让用户能重试、注册或换服务器。
+    let online_entry = unlock && !online_busy && !app::state().online_state.active;
     ui::set_visible(online_btn, online_entry);
+    ui::set_visible(online_register_btn, online_entry);
 
     // 数据库位置只读显示。正常情况下只给文件名,避免界面上出现绝对路径。
     let display = crate::paths::vault_display_path();
@@ -847,6 +852,7 @@ struct FormControls {
     forgot_btn: HWND,
     goto_create_btn: HWND,
     online_btn: HWND,
+    online_register_btn: HWND,
     strength: HWND,
     pw2_label: HWND,
     pw2: HWND,
@@ -888,6 +894,7 @@ fn layout_inner(hwnd: HWND) {
                     forgot_btn: HWND::default(),
                     goto_create_btn: HWND::default(),
                     online_btn: HWND::default(),
+                    online_register_btn: HWND::default(),
                     strength: s.create_strength,
                     pw2_label: s.create_pw2_label,
                     pw2: s.create_pw2,
@@ -907,6 +914,7 @@ fn layout_inner(hwnd: HWND) {
                     forgot_btn: s.forgot_btn,
                     goto_create_btn: s.goto_create_btn,
                     online_btn: s.online_btn,
+                    online_register_btn: s.online_register_btn,
                     strength: HWND::default(),
                     pw2_label: HWND::default(),
                     pw2: HWND::default(),
@@ -1161,10 +1169,11 @@ fn layout_form(s: &FormControls, x: i32, mut y: i32, w: i32, create: bool) {
         y += scale(50);
         ui::move_to(s.forgot_btn, x, y, scale(150), scale(30));
         ui::move_to(s.goto_create_btn, x + scale(166), y, scale(160), scale(30));
-        // 面板最窄可到 320:在线登录入口放在第三行左起,与上面两行同宽,
-        // 不再外推到 x+342(会超出窄面板右缘)。
+        // 面板最窄可到 320:在线登录与创建账号并排,各 150 宽 + 8 间隔,
+        // 放在第三行左起(不再外推到 x+342,会超出窄面板右缘)。
         y += scale(36);
-        ui::move_to(s.online_btn, x, y, scale(160), scale(30));
+        ui::move_to(s.online_btn, x, y, scale(150), scale(30));
+        ui::move_to(s.online_register_btn, x + scale(158), y, scale(150), scale(30));
         y += scale(44);
         ui::move_to(s.error, x, y, w, scale(48));
     } else {
@@ -1825,7 +1834,7 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
         ID_HELLO_BTN if code == BN_CLICKED => unlock_with_hello(hwnd),
         ID_FORGOT_BTN if code == BN_CLICKED => {
             if crate::win::online::session::login_busy() {
-                set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+                set_unlock_error(hwnd, "在线操作正在进行，请稍候…");
                 return;
             }
             let path = vault_path();
@@ -1834,9 +1843,10 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_ONLINE_BTN if code == BN_CLICKED => online_login(hwnd),
+        ID_ONLINE_REGISTER_BTN if code == BN_CLICKED => online_register(hwnd),
         ID_GOTO_CREATE_BTN if code == BN_CLICKED => {
             if crate::win::online::session::login_busy() {
-                set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+                set_unlock_error(hwnd, "在线操作正在进行，请稍候…");
                 return;
             }
             {
@@ -3002,6 +3012,9 @@ pub fn on_timer(hwnd: HWND, id: usize) {
         ONLINE_REFRESH_TIMER => {
             on_online_refresh_timer(hwnd);
         }
+        ONLINE_REGISTER_TIMER => {
+            on_online_register_timer(hwnd);
+        }
         TIMER_CLIPBOARD => {
             let s = st(hwnd);
 
@@ -3059,7 +3072,9 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             }
             // 同锁屏:在线登录在途/后台已解锁时,即使镜像尚未安装也要能锁。
             let online_pending = ONLINE_LOGIN_POLLS.get() > 0
+                || ONLINE_REGISTER_POLLS.get() > 0
                 || crate::win::online::session::login_pending()
+                || crate::win::online::session::registration_busy()
                 || crate::win::online::session::backend_unlocked();
             if !app::state().vault.is_unlocked() && !online_pending {
                 return;
@@ -3141,7 +3156,9 @@ pub fn on_session_locked(hwnd: HWND) {
     // 已清镜像时 vault 未解锁,但后台会话可能已经/即将解锁。锁屏必须 fail-closed,
     // 否则后台登录成功后会把明文装进锁屏状态的界面。
     let online_pending = ONLINE_LOGIN_POLLS.get() > 0
+        || ONLINE_REGISTER_POLLS.get() > 0
         || crate::win::online::session::login_pending()
+        || crate::win::online::session::registration_busy()
         || crate::win::online::session::backend_unlocked();
     if app::state().vault.is_unlocked() || online_pending {
         // 锁屏是系统事件,不能弹窗 —— 未落盘的改动会随这次锁定丢失。
@@ -3227,7 +3244,7 @@ fn unlock_with_password(hwnd: HWND) {
     // 在线登录在途时不允许同时本地解锁:两边都成功时,后到的在线镜像会覆盖
     // 本地会话。等在线登录成功/失败后再操作。
     if crate::win::online::session::login_busy() {
-        set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+        set_unlock_error(hwnd, "在线操作正在进行，请稍候…");
         return;
     }
     let path = vault_path();
@@ -3255,7 +3272,7 @@ fn unlock_with_password(hwnd: HWND) {
 
 fn unlock_with_hello(hwnd: HWND) {
     if crate::win::online::session::login_busy() {
-        set_unlock_error(hwnd, "在线登录正在进行，请稍候…");
+        set_unlock_error(hwnd, "在线操作正在进行，请稍候…");
         return;
     }
     let path = vault_path();
@@ -3750,10 +3767,25 @@ const ONLINE_LOGIN_MAX_POLLS: u32 = 600; // 约 30 秒
 /// PostMessage,UI 靠它把后台进展转成界面刷新)。
 const ONLINE_REFRESH_TIMER: usize = 91;
 const ONLINE_REFRESH_PERIOD_MS: u32 = 1000;
+const ONLINE_REGISTER_TIMER: usize = 92;
+const ONLINE_REGISTER_POLL_MS: u32 = 50;
+const ONLINE_REGISTER_MAX_POLLS: u32 = 3600; // 约 180 秒
 
 thread_local! {
     /// 在线登录弹框后等待后台握手的轮询状态:剩余轮询次数。
     static ONLINE_LOGIN_POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 在线注册等待后台确认的轮询状态:剩余轮询次数(独立于登录的 30 秒上限)。
+    static ONLINE_REGISTER_POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 恢复码展示弹窗是否开着(防注册事件/定时器重入叠框)。
+    static REGISTRATION_PROMPT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct RegistrationPromptGuard;
+
+impl Drop for RegistrationPromptGuard {
+    fn drop(&mut self) {
+        REGISTRATION_PROMPT_OPEN.with(|flag| flag.set(false));
+    }
 }
 
 /// 登录失败/超时后停表并让「在线登录…」入口重新可用,以便重试或换服务器。
@@ -3767,6 +3799,7 @@ fn online_login_failed(hwnd: HWND, message: &str) {
         let state = app::state();
         state.online_state.login_in_progress = false;
         state.online_state.login_failed = false;
+        state.online_state.post_registration_login = false;
     }
     ui::set_text(st(hwnd).unlock_error, message);
     apply_mode(hwnd);
@@ -3823,7 +3856,61 @@ fn online_login(hwnd: HWND) {
     apply_mode(hwnd);
 }
 
-/// WM_ONLINE_NOTIFY:应用所有事件;登录进行中时推进轮询。
+/// 解锁页「创建在线账号…」:收集输入,生成恢复码并交给后台桥注册。
+///
+/// 成功后先等待后台确认,再由 advance_online_registration 展示一次性恢复码
+/// 并转入自动登录;整个网络流程在 pnb-online 线程执行。
+fn online_register(hwnd: HWND) {
+    {
+        let state = app::state();
+        if state.mode != Mode::Unlock || state.vault.is_unlocked() {
+            return;
+        }
+    }
+    if crate::win::online::session::login_busy() {
+        return;
+    }
+    let default_server = crate::win::online::store::default_data_dir()
+        .ok()
+        .and_then(|dir| read_online_server(&dir))
+        .unwrap_or_default();
+    let Some(input) = dlg_online_register::show(hwnd, &default_server) else {
+        return;
+    };
+    {
+        let state = app::state();
+        if state.mode != Mode::Unlock
+            || state.vault.is_unlocked()
+            || crate::win::online::session::login_busy()
+        {
+            return;
+        }
+    }
+    let server = input.server.clone();
+    if let Err(error) = crate::win::online::session::begin_registration(
+        hwnd,
+        input.server,
+        input.username,
+        input.password,
+    ) {
+        ui::error(hwnd, &error, "创建在线账号");
+        apply_mode(hwnd);
+        return;
+    }
+    // 桥成功建起来(且已绑定该地址)后再记默认服务器,避免把失败地址持久化。
+    if let Ok(dir) = crate::win::online::store::default_data_dir() {
+        let _ = write_online_server(&dir, &server);
+    }
+    ui::kill_timer(hwnd, TIMER_HELLO);
+    hello::cancel();
+    st(hwnd).pending_hello_dek = None;
+    ONLINE_REGISTER_POLLS.set(ONLINE_REGISTER_MAX_POLLS);
+    ui::set_text(st(hwnd).unlock_error, "正在创建在线账号，请稍候……");
+    ui::set_timer(hwnd, ONLINE_REGISTER_TIMER, ONLINE_REGISTER_POLL_MS);
+    apply_mode(hwnd);
+}
+
+/// WM_ONLINE_NOTIFY:应用所有事件;登录/注册进行中时推进轮询。
 pub fn on_online_notify(hwnd: HWND) {
     let changed = crate::win::online::session::pump_events();
     if changed {
@@ -3832,6 +3919,7 @@ pub fn on_online_notify(hwnd: HWND) {
     sync_online_mode(hwnd);
     handle_restore_required(hwnd);
     advance_online_login(hwnd);
+    advance_online_registration(hwnd);
     // 写入结果提示最后统一处理:它可能弹模态框,放在其它事件收口之后可避免
     // 弹框期间再次触发这些路径。
     handle_write_notices(hwnd);
@@ -3850,7 +3938,24 @@ pub fn on_online_timer(hwnd: HWND) {
     sync_online_mode(hwnd);
     handle_restore_required(hwnd);
     advance_online_login(hwnd);
+    advance_online_registration(hwnd);
     handle_write_notices(hwnd);
+}
+
+/// WM_TIMER 分支:在线注册等待确认。
+pub fn on_online_register_timer(hwnd: HWND) {
+    if ONLINE_REGISTER_POLLS.get() == 0
+        && !crate::win::online::session::registration_in_progress()
+        && !crate::win::online::session::registration_pending()
+    {
+        ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+        return;
+    }
+    let changed = crate::win::online::session::pump_events();
+    if changed {
+        refresh_after_online_change(hwnd);
+    }
+    advance_online_registration(hwnd);
 }
 
 /// 在线就绪后的周期刷新:实时驱动把远端改动拉进引擎后,靠修订号变化重装镜像。
@@ -3973,6 +4078,118 @@ fn handle_restore_required(hwnd: HWND) {
     }
 }
 
+/// 推进在线注册流程:失败提示、已确认后展示恢复码、再转入自动登录、超时取消。
+///
+/// 所有模态框都在事件泵之后由这里弹出,且用 REGISTRATION_PROMPT_OPEN 防重入。
+fn advance_online_registration(hwnd: HWND) {
+    if REGISTRATION_PROMPT_OPEN.with(std::cell::Cell::get) {
+        return;
+    }
+    // 其它模态开着时先不推进(定时器继续跳,关掉后再处理),避免叠框/抢焦点。
+    if dialog::is_modal_open() {
+        return;
+    }
+    use crate::win::online::session;
+    if let Some(notice) = session::take_registration_failure_notice() {
+        ONLINE_REGISTER_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+        let text =
+            crate::online_sync::registration_failure_text(notice.kind, notice.account_may_exist);
+        ui::set_text(st(hwnd).unlock_error, text);
+        apply_mode(hwnd);
+        return;
+    }
+    if session::registration_display_ready() {
+        // 后台已确认注册:先停注册超时,再一次性展示恢复码(必须在自动登录前)。
+        ONLINE_REGISTER_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+        let Some(registration_id) = session::current_registration_id() else {
+            return;
+        };
+        let Some(code) = session::take_registration_display_code(registration_id) else {
+            session::clear_registration_state();
+            ui::set_text(
+                st(hwnd).unlock_error,
+                "账号已创建，但未能取得恢复码；请稍后尝试登录。",
+            );
+            apply_mode(hwnd);
+            return;
+        };
+        REGISTRATION_PROMPT_OPEN.with(|flag| flag.set(true));
+        let _guard = RegistrationPromptGuard;
+        let confirmed = dlg_recovery::show_code(hwnd, code.as_str(), true);
+        drop(code);
+        if !ui::is_window_alive(hwnd) {
+            return;
+        }
+        // 弹窗期间可能发生锁屏/手动锁定:必须重新确认同一注册仍有效且仍在解锁页。
+        let still_valid = {
+            let state = app::state();
+            session::current_registration_id() == Some(registration_id)
+                && state.mode == Mode::Unlock
+                && !state.vault.is_unlocked()
+        };
+        if !still_valid {
+            apply_mode(hwnd);
+            return;
+        }
+        if !confirmed {
+            // 用户知情放弃保存恢复码:账号保持已创建,但不自动登录;转手动登录。
+            session::clear_registration_state();
+            ui::set_text(
+                st(hwnd).unlock_error,
+                "账号已创建，但恢复码未确认保存；请用刚才的用户名和主密码登录。",
+            );
+            apply_mode(hwnd);
+            return;
+        }
+        let Some(login) = session::take_registration_for_login(registration_id) else {
+            apply_mode(hwnd);
+            return;
+        };
+        if let Err(error) = session::start_login(hwnd, login) {
+            ui::set_text(
+                st(hwnd).unlock_error,
+                &format!(
+                    "账号已创建，但自动登录未能开始：{error}；请用刚才的用户名和主密码登录。"
+                ),
+            );
+            apply_mode(hwnd);
+            return;
+        }
+        session::set_post_registration_login(true);
+        ui::kill_timer(hwnd, TIMER_HELLO);
+        hello::cancel();
+        st(hwnd).pending_hello_dek = None;
+        ONLINE_LOGIN_POLLS.set(ONLINE_LOGIN_MAX_POLLS);
+        ui::set_text(st(hwnd).unlock_error, "账号已创建，正在自动登录并同步，请稍候……");
+        ui::set_timer(hwnd, ONLINE_LOGIN_TIMER, ONLINE_LOGIN_POLL_MS);
+        apply_mode(hwnd);
+        return;
+    }
+    if !session::registration_in_progress() && !session::registration_pending() {
+        ONLINE_REGISTER_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+        return;
+    }
+    let remaining = ONLINE_REGISTER_POLLS.get();
+    if remaining == 0 {
+        ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+        return;
+    }
+    if remaining == 1 {
+        // 超时即取消在途注册(session::lock 会取消令牌并清 pending/flags),
+        // 不自动重试登记,提示用户改用登录确认结果。
+        session::lock();
+        ONLINE_REGISTER_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+        ui::set_text(st(hwnd).unlock_error, crate::online_sync::REGISTRATION_TIMEOUT_TEXT);
+        apply_mode(hwnd);
+        return;
+    }
+    ONLINE_REGISTER_POLLS.set(remaining - 1);
+}
+
 /// 根据登录终态推进:成功进入主界面,失败/超时给出提示并停表。
 ///
 /// `ONLINE_LOGIN_POLLS > 0` 表示 UI 正在等待登录结果;没有等待时
@@ -4007,7 +4224,12 @@ fn advance_online_login(hwnd: HWND) {
     // 复用同地址旧桥重登时 active 本来就是假的,会被误判成失败。
     let failed = app::state().online_state.login_failed;
     if failed && !unlocked {
-        online_login_failed(hwnd, "在线登录失败，请检查服务器地址、用户名与密码后重试。");
+        let message = if crate::win::online::session::post_registration_login() {
+            crate::online_sync::post_registration_login_failure_text(false)
+        } else {
+            "在线登录失败，请检查服务器地址、用户名与密码后重试。"
+        };
+        online_login_failed(hwnd, message);
         return;
     }
     // 否则继续等:登录刚发出时状态还是 Locked,真正的失败由后台事件负责,
@@ -4016,8 +4238,14 @@ fn advance_online_login(hwnd: HWND) {
     if remaining == 1 {
         // 超时即取消在途登录:同步锁定后台并递增代次,让后台 Open 以
         // SessionState 丢弃结果;同时清掉 pending,不占着本地解锁入口。
+        let post_registration = crate::win::online::session::post_registration_login();
         crate::win::online::session::lock();
-        online_login_failed(hwnd, "在线登录超时，请稍后重试。");
+        let message = if post_registration {
+            crate::online_sync::post_registration_login_failure_text(true)
+        } else {
+            "在线登录超时，请稍后重试。"
+        };
+        online_login_failed(hwnd, message);
     }
 }
 
@@ -4027,6 +4255,7 @@ fn after_online_unlock(hwnd: HWND) {
     {
         let state = app::state();
         state.mode = Mode::Unlocked;
+        state.online_state.post_registration_login = false;
         if let Some(settings) = state.vault.document().map(|d| d.settings.clone()) {
             state.settings = settings;
         }
@@ -4097,10 +4326,7 @@ fn read_online_server(dir: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(dir.join("server.txt"))
         .ok()
         .map(|text| text.trim().to_string())
-        .filter(|text| {
-            text.get(..8)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        })
+        .filter(|text| super::online::server_url_allowed(text))
 }
 
 fn write_online_server(dir: &std::path::Path, server: &str) -> std::io::Result<()> {
@@ -4110,7 +4336,7 @@ fn write_online_server(dir: &std::path::Path, server: &str) -> std::io::Result<(
 
 fn create_vault(hwnd: HWND) {
     if crate::win::online::session::login_busy() {
-        ui::set_text(st(hwnd).create_error, "在线登录正在进行，请稍候…");
+        ui::set_text(st(hwnd).create_error, "在线操作正在进行，请稍候…");
         return;
     }
     let (password, confirm) = {
@@ -4148,12 +4374,12 @@ fn create_vault(hwnd: HWND) {
     if let Err(e) = app::state().vault.open(&target, &password) {
         crate::logging::error(format!("创建后打开密码本失败：{e}"));
         // 文件已经创建成功,一次性恢复码必须仍展示给用户,不能直接丢弃。
-        dlg_recovery::show_code(hwnd, &recovery_code, true);
+        let _ = dlg_recovery::show_code(hwnd, &recovery_code, true);
         fail(&format!("创建后打开失败（{e}）"));
         return;
     }
 
-    dlg_recovery::show_code(hwnd, &recovery_code, true);
+    let _ = dlg_recovery::show_code(hwnd, &recovery_code, true);
     if app::state().vault.is_unlocked() {
         after_unlock(hwnd);
     } else {
@@ -4215,9 +4441,12 @@ fn ui_clear_to_unlock(hwnd: HWND) {
     ui::kill_timer(hwnd, TIMER_HELLO);
     ui::kill_timer(hwnd, ONLINE_REFRESH_TIMER);
     ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+    ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
     ONLINE_LOGIN_POLLS.set(0);
+    ONLINE_REGISTER_POLLS.set(0);
     hello::cancel();
     crate::win::online::session::clear_login_state();
+    crate::win::online::session::clear_registration_state();
     crate::win::online::session::clear_write_notices();
     // 锁屏/空闲锁定时若正在拉选框,先取消拖拽并释放鼠标捕获。
     let (list, bin_list) = {
@@ -4679,6 +4908,8 @@ pub fn confirm_exit(hwnd: HWND) -> bool {
 pub fn on_destroy(hwnd: HWND) {
     crate::logging::info("程序退出");
     ui::kill_timer(hwnd, TIMER_HELLO);
+    ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+    ONLINE_REGISTER_POLLS.set(0);
     hello::cancel();
     st(hwnd).pending_hello_dek = None;
     // 退出前把没到期的自动清空补上:进程一走 TIMER_CLIPBOARD 就没了,

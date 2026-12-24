@@ -212,13 +212,10 @@ fn accept(hwnd: HWND) {
             s.recovery_mode,
         )
     };
-    // 协议前缀按 ASCII 大小写不敏感判:HTTPS:// 也应接受。真正的 URL 校验交给
-    // 建桥时的 RemoteClient::from_url,这里只挡明显缺失的前缀。
-    if !server
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    {
-        ui::set_text(st(hwnd).error, "服务器地址必须是 https:// 开头的完整 URL。");
+    // 与建桥共用 RemoteEndpoint::parse 规则:默认仅 https;开发版回环 http 由
+    // dev-loopback-http feature 编译期开启。
+    if !super::online::server_url_allowed(&server) {
+        ui::set_text(st(hwnd).error, super::online::server_url_hint());
         return;
     }
     if username.is_empty() {
