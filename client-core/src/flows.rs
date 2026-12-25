@@ -310,6 +310,79 @@ pub async fn begin_setup(
     }
 }
 
+/// Authenticates the account with OPAQUE and returns the login session plus
+/// the export key needed to unwrap the vault key slots later.
+///
+/// Unlike [`login_and_unlock`], this does not fetch key slots or derive the
+/// DEK; the online UI uses it as stage one before the device-local vault
+/// unlock. Callers must keep `export_key` zeroized and never log it.
+pub async fn login_account(
+    client: &RemoteClient,
+    username: &str,
+    slot_type: SlotType,
+    secret: &[u8],
+    device_id: &str,
+    device_name: &str,
+) -> Result<AccountLogin, ClientError> {
+    let (pending, request) = login_start(secret).map_err(ClientError::Protocol)?;
+    let started = client
+        .login_start(&LoginStartRequest {
+            username: username.to_owned(),
+            slot_type,
+            request,
+        })
+        .await?;
+    let crate::LoginFinished {
+        finalization,
+        export_key,
+    } = login_finish(pending, secret, &started.message).map_err(ClientError::Protocol)?;
+    let session = client
+        .login_finish(&LoginFinishRequest {
+            login_id: started.login_id,
+            finalization,
+            device_id: Some(device_id.to_owned()),
+            device_name: Some(device_name.to_owned()),
+        })
+        .await?;
+    Ok(AccountLogin {
+        session,
+        export_key,
+    })
+}
+
+/// Stage-one account authentication result. `Debug` never prints the export
+/// key; `export_key` is zeroized on drop.
+pub struct AccountLogin {
+    session: LoginSession,
+    export_key: Zeroizing<Vec<u8>>,
+}
+
+impl AccountLogin {
+    #[must_use]
+    pub fn session(&self) -> &LoginSession {
+        &self.session
+    }
+
+    #[must_use]
+    pub fn export_key(&self) -> &[u8] {
+        self.export_key.as_slice()
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (LoginSession, Zeroizing<Vec<u8>>) {
+        (self.session, self.export_key)
+    }
+}
+
+impl fmt::Debug for AccountLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountLogin")
+            .field("session", &self.session)
+            .field("export_key", &REDACTED)
+            .finish()
+    }
+}
+
 /// Logs in with OPAQUE and immediately unlocks the vault key material.
 ///
 /// If any step after a successful `login/finish` fails, the fresh access token

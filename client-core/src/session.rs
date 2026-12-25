@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use pnb_protocol::ID_LEN;
 use pnb_protocol::KEY_LEN;
-use pnb_protocol::api::{DeleteAccountRequest, RefreshRequest, VaultState};
+use pnb_protocol::api::{DeleteAccountRequest, KeySlotsResponse, RefreshRequest, VaultState, VaultSummary};
 use pnb_protocol::keyslot::SlotType;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -31,6 +31,10 @@ pub enum SessionStatus {
     SignedOut,
     /// No in-memory session is unlocked; a protected cache may still be used.
     Locked,
+    /// Account OPAQUE authentication succeeded, but the device-local vault
+    /// unlock has not happened yet. Tokens/summary are held; DEK accessors
+    /// stay unavailable and the sync engine cannot use the session.
+    VaultLocked,
     /// Tokens and vault key material are available in memory.
     Unlocked,
 }
@@ -195,6 +199,10 @@ struct State {
     generation: u64,
     session: Option<LoginSession>,
     keys: Option<VaultKeys>,
+    summary: Option<VaultSummary>,
+    export_key: Option<Zeroizing<Vec<u8>>>,
+    slot_type: Option<SlotType>,
+    persist_cache: bool,
     last_lock_reason: Option<LockReason>,
 }
 
@@ -205,6 +213,10 @@ impl State {
             generation: 0,
             session: None,
             keys: None,
+            summary: None,
+            export_key: None,
+            slot_type: None,
+            persist_cache: true,
             last_lock_reason: None,
         }
     }
@@ -309,6 +321,31 @@ impl SessionManager {
     #[must_use]
     pub fn is_unlocked(&self) -> bool {
         self.lock_state().status == SessionStatus::Unlocked
+    }
+
+    /// Whether the account is authenticated but the local vault unlock has
+    /// not happened yet.
+    #[must_use]
+    pub fn is_vault_locked(&self) -> bool {
+        self.lock_state().status == SessionStatus::VaultLocked
+    }
+
+    /// Non-secret vault summary held while the vault is locally locked.
+    #[must_use]
+    pub fn pending_vault_summary(&self) -> Option<VaultSummary> {
+        let state = self.lock_state();
+        if state.status != SessionStatus::VaultLocked {
+            return None;
+        }
+        state.summary.clone()
+    }
+
+    /// Whether a fresh account login left an export key available for
+    /// setting up this device's vault-key file.
+    #[must_use]
+    pub fn has_pending_export_key(&self) -> bool {
+        let state = self.lock_state();
+        state.status == SessionStatus::VaultLocked && state.export_key.is_some()
     }
 
     /// Monotonic session generation. It changes on install/unlock, lock,
@@ -492,6 +529,499 @@ impl SessionManager {
             return Err(ClientError::SessionState("session changed during login"));
         }
         Ok(())
+    }
+
+    /// Stage one of the online login: authenticate the account with OPAQUE
+    /// and keep the session in `VaultLocked` without exposing any DEK.
+    ///
+    /// `persist_cache` controls whether the auto-login session cache should
+    /// be written once the vault is actually unlocked. Any previous cached
+    /// session is cleared so a cancelled login cannot leave an older account's
+    /// auto-login cache behind.
+    pub async fn authenticate_with_password(
+        &self,
+        username: &str,
+        slot_type: SlotType,
+        secret: &[u8],
+        device_id: &str,
+        device_name: &str,
+        persist_cache: bool,
+    ) -> Result<(), ClientError> {
+        {
+            let state = self.lock_state();
+            if matches!(state.status, SessionStatus::VaultLocked | SessionStatus::Unlocked) {
+                return Err(ClientError::SessionState("account is already authenticated"));
+            }
+        }
+        let (start_generation, _flight) = self.begin_auth_operation();
+        let _auth_gate = self.inner.auth_gate.lock().await;
+        {
+            let state = self.lock_state();
+            if matches!(state.status, SessionStatus::VaultLocked | SessionStatus::Unlocked) {
+                return Err(ClientError::SessionState("account is already authenticated"));
+            }
+            if state.generation != start_generation {
+                return Err(ClientError::SessionState(
+                    "session changed while waiting to authenticate",
+                ));
+            }
+        }
+
+        let account = flows::login_account(
+            &self.inner.client,
+            username,
+            slot_type,
+            secret,
+            device_id,
+            device_name,
+        )
+        .await?;
+        let (session, export_key) = account.into_parts();
+        let fresh_access_token = SecretString::new(session.access_token().to_owned());
+        let summary = match self.inner.client.get_current_vault(session.access_token()).await {
+            Ok(summary) => summary,
+            Err(error) => {
+                let _ = self
+                    .inner
+                    .client
+                    .logout(fresh_access_token.expose_secret())
+                    .await;
+                return Err(error);
+            }
+        };
+        if summary.state != VaultState::Active {
+            let _ = self
+                .inner
+                .client
+                .logout(fresh_access_token.expose_secret())
+                .await;
+            return Err(ClientError::InvalidResponse("vault is not active"));
+        }
+
+        let mut session = Some(session);
+        let mut export_key = Some(export_key);
+        let stale = {
+            let mut state = self.lock_state();
+            if state.generation != start_generation
+                || matches!(state.status, SessionStatus::VaultLocked | SessionStatus::Unlocked)
+            {
+                true
+            } else {
+                state.session = session.take();
+                state.keys = None;
+                state.summary = Some(summary);
+                state.export_key = export_key.take();
+                state.slot_type = Some(slot_type);
+                state.persist_cache = persist_cache;
+                state.status = SessionStatus::VaultLocked;
+                state.last_lock_reason = None;
+                state.generation = state.generation.saturating_add(1);
+                self.clear_cache_locked(&state);
+                false
+            }
+        };
+        drop(session);
+        drop(export_key);
+        if stale {
+            let _ = self
+                .inner
+                .client
+                .logout(fresh_access_token.expose_secret())
+                .await;
+            return Err(ClientError::SessionState(
+                "session changed during account authentication",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restores the account session from the protected cache without
+    /// installing vault keys. The caller must still complete the device-local
+    /// vault unlock before the engine can read or write the vault.
+    pub async fn restore_account_from_cache(&self) -> Result<(), ClientError> {
+        {
+            let state = self.lock_state();
+            if !matches!(state.status, SessionStatus::SignedOut | SessionStatus::Locked) {
+                return Err(ClientError::SessionState(
+                    "an account session is already present",
+                ));
+            }
+        }
+        let store = self
+            .inner
+            .secret_store
+            .as_ref()
+            .ok_or(ClientError::CacheUnavailable(
+                "no protected secret store is configured",
+            ))?
+            .clone();
+        let (start_generation, _flight) = self.begin_auth_operation();
+        let _auth_gate = self.inner.auth_gate.lock().await;
+
+        let payload = {
+            let state = self.lock_state();
+            if !matches!(state.status, SessionStatus::SignedOut | SessionStatus::Locked) {
+                return Err(ClientError::SessionState(
+                    "an account session is already present",
+                ));
+            }
+            if state.generation != start_generation {
+                return Err(ClientError::SessionState(
+                    "session changed while waiting to restore the account",
+                ));
+            }
+            match store.load() {
+                Ok(Some(payload)) => payload,
+                Ok(None) => {
+                    return Err(ClientError::CacheUnavailable(
+                        "no cached session is stored",
+                    ));
+                }
+                Err(_) => {
+                    return Err(ClientError::CacheUnavailable(
+                        "failed to load the protected session cache",
+                    ));
+                }
+            }
+        };
+
+        let cache = match SecretCache::decode(&payload) {
+            Ok(cache) => cache,
+            Err(error) => {
+                let _ = self.fail_cached_unlock(start_generation, LockReason::InvalidCache);
+                return Err(error);
+            }
+        };
+        drop(payload);
+        if cache.origin() != self.inner.client.endpoint().origin() {
+            let error = ClientError::InvalidCache(
+                "cached origin does not match the configured endpoint",
+            );
+            let _ = self.fail_cached_unlock(start_generation, LockReason::InvalidCache);
+            return Err(error);
+        }
+        {
+            let state = self.lock_state();
+            if state.generation != start_generation {
+                return Err(ClientError::SessionState(
+                    "session changed before online cache restore",
+                ));
+            }
+        }
+
+        let mut request = RefreshRequest {
+            refresh_token: cache.refresh_token().to_owned(),
+        };
+        let refresh_result = self.inner.client.refresh(&request).await;
+        request.refresh_token.zeroize();
+        let tokens = match refresh_result {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                if self.fail_cached_unlock(start_generation, LockReason::RefreshFailure) {
+                    return Err(error);
+                }
+                return Err(ClientError::SessionState(
+                    "session changed during cached account restore",
+                ));
+            }
+        };
+
+        let stale_after_refresh = {
+            let state = self.lock_state();
+            if state.generation != start_generation {
+                if state.session.is_none() {
+                    self.clear_cache_locked(&state);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if stale_after_refresh {
+            let _ = self.inner.client.logout(tokens.access_token()).await;
+            drop(tokens);
+            return Err(ClientError::SessionState(
+                "session changed during cached account restore",
+            ));
+        }
+
+        let summary = {
+            let restored = async {
+                let summary = self
+                    .inner
+                    .client
+                    .get_current_vault(tokens.access_token())
+                    .await?;
+                if summary.state != VaultState::Active {
+                    return Err(ClientError::InvalidResponse("vault is not active"));
+                }
+                let key_slots = self
+                    .inner
+                    .client
+                    .get_key_slots(tokens.access_token(), summary.vault_id)
+                    .await?;
+                let _metadata = VaultKeys::validate_cached(
+                    &summary,
+                    &key_slots,
+                    cache.slot_type(),
+                    &cache.expected_key_slot(),
+                )?;
+                Ok::<VaultSummary, ClientError>(summary)
+            }
+            .await;
+            match restored {
+                Ok(summary) => summary,
+                Err(error) => {
+                    let reason = cached_unlock_failure_reason(&error);
+                    let same_generation = {
+                        let mut state = self.lock_state();
+                        if state.generation == start_generation {
+                            self.invalidate_locked(
+                                &mut state,
+                                reason,
+                                SessionStatus::Locked,
+                                true,
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let _ = self.inner.client.logout(tokens.access_token()).await;
+                    drop(tokens);
+                    if same_generation {
+                        return Err(error);
+                    }
+                    return Err(ClientError::SessionState(
+                        "session changed during cached account restore",
+                    ));
+                }
+            }
+        };
+
+        let session = LoginSession::from_cached_identity(
+            cache.account_id(),
+            cache.session_id(),
+            cache.device_id().to_owned(),
+            tokens,
+        );
+        let fresh_access_token = SecretString::new(session.access_token().to_owned());
+        let mut session = Some(session);
+        let stale = {
+            let mut state = self.lock_state();
+            if state.generation != start_generation
+                || !matches!(state.status, SessionStatus::SignedOut | SessionStatus::Locked)
+            {
+                true
+            } else {
+                state.session = session.take();
+                state.keys = None;
+                state.summary = Some(summary);
+                state.export_key = None;
+                state.slot_type = Some(cache.slot_type());
+                state.persist_cache = true;
+                state.status = SessionStatus::VaultLocked;
+                state.last_lock_reason = None;
+                state.generation = state.generation.saturating_add(1);
+                self.write_cache_best_effort_locked(&state);
+                false
+            }
+        };
+        drop(session);
+        drop(cache);
+        if stale {
+            let _ = self
+                .inner
+                .client
+                .logout(fresh_access_token.expose_secret())
+                .await;
+            return Err(ClientError::SessionState(
+                "session changed during cached account restore",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Derives the vault keys from the export key retained by a fresh account
+    /// login. Used only when this device has no local vault-key file yet.
+    pub async fn derive_pending_vault_keys(&self) -> Result<VaultKeys, ClientError> {
+        let start_generation = {
+            let state = self.lock_state();
+            if state.status != SessionStatus::VaultLocked {
+                return Err(ClientError::SessionState("vault is not awaiting local unlock"));
+            }
+            state.generation
+        };
+        let (summary, key_slots) = self.fetch_vault_metadata(start_generation).await?;
+        let (export_key, slot_type) = {
+            let state = self.lock_state();
+            if state.status != SessionStatus::VaultLocked || state.generation != start_generation {
+                return Err(ClientError::SessionState(
+                    "session changed during vault key derivation",
+                ));
+            }
+            let export_key = state.export_key.as_ref().ok_or(ClientError::SessionState(
+                "account export key is unavailable; log in again",
+            ))?;
+            (
+                Zeroizing::new(export_key.to_vec()),
+                state.slot_type.unwrap_or(SlotType::Master),
+            )
+        };
+        VaultKeys::unlock(&summary, &key_slots, slot_type, &export_key)
+    }
+
+    /// Promotes a `VaultLocked` session to `Unlocked` after the device-local
+    /// vault-key file or quick-unlock cache has been verified.
+    pub fn install_unlocked_keys(
+        &self,
+        keys: VaultKeys,
+        expected_generation: u64,
+    ) -> Result<(), ClientError> {
+        let mut state = self.lock_state();
+        if state.status != SessionStatus::VaultLocked || state.generation != expected_generation {
+            return Err(ClientError::SessionState(
+                "session changed while unlocking the vault",
+            ));
+        }
+        state.summary = Some(keys.vault_summary());
+        state.keys = Some(keys);
+        state.export_key = None;
+        state.slot_type = None;
+        state.status = SessionStatus::Unlocked;
+        state.last_lock_reason = None;
+        state.generation = state.generation.saturating_add(1);
+        self.write_cache_best_effort_locked(&state);
+        Ok(())
+    }
+
+    /// Fetches current server metadata, binds the locally decrypted DEK to
+    /// that validated metadata and installs the unlocked vault keys.
+    pub async fn unlock_vault_with_dek(
+        &self,
+        dek: Zeroizing<[u8; KEY_LEN]>,
+        expected_vault_id: [u8; ID_LEN],
+        expected_key_version: u64,
+    ) -> Result<(), ClientError> {
+        let start_generation = {
+            let state = self.lock_state();
+            if state.status != SessionStatus::VaultLocked {
+                return Err(ClientError::SessionState("vault is not awaiting local unlock"));
+            }
+            state.generation
+        };
+        let (summary, key_slots) = self.fetch_vault_metadata(start_generation).await?;
+        if summary.vault_id != expected_vault_id || summary.key_version != expected_key_version {
+            return Err(ClientError::InvalidCache(
+                "local vault key does not match the current vault metadata",
+            ));
+        }
+        let slot_type = {
+            let state = self.lock_state();
+            if state.status != SessionStatus::VaultLocked || state.generation != start_generation {
+                return Err(ClientError::SessionState(
+                    "session changed during vault unlock",
+                ));
+            }
+            state.slot_type.unwrap_or(SlotType::Master)
+        };
+        let keys = VaultKeys::from_local_dek(&summary, &key_slots, slot_type, dek)?;
+        self.install_unlocked_keys(keys, start_generation)
+    }
+
+    /// Locks the vault but keeps the authenticated account session so the UI
+    /// can require the device-local unlock password / Windows Hello again.
+    pub fn lock_vault(&self, reason: LockReason) {
+        if !reason.allows_cache_preservation() {
+            self.lock(reason);
+            return;
+        }
+        let mut state = self.lock_state();
+        match state.status {
+            SessionStatus::Unlocked => {
+                let summary = state.keys.as_ref().map(VaultKeys::vault_summary);
+                let slot_type = state.keys.as_ref().map(VaultKeys::slot_type);
+                state.keys = None;
+                state.export_key = None;
+                state.summary = summary;
+                state.slot_type = slot_type;
+                state.status = SessionStatus::VaultLocked;
+                state.last_lock_reason = Some(reason);
+                state.generation = state.generation.saturating_add(1);
+            }
+            SessionStatus::VaultLocked => {
+                state.keys = None;
+                state.last_lock_reason = Some(reason);
+                state.generation = state.generation.saturating_add(1);
+            }
+            SessionStatus::Locked | SessionStatus::SignedOut => {
+                drop(state);
+                self.lock(reason);
+            }
+        }
+    }
+
+    async fn fetch_vault_metadata(
+        &self,
+        start_generation: u64,
+    ) -> Result<(VaultSummary, KeySlotsResponse), ClientError> {
+        let (token, generation) = self
+            .session_access_token_with_generation(true)
+            .ok_or(ClientError::SessionLocked)?;
+        if generation != start_generation {
+            return Err(ClientError::SessionState(
+                "session changed before vault metadata request",
+            ));
+        }
+        match fetch_vault_metadata_with_token(&self.inner.client, token.expose_secret()).await {
+            Ok(result) => {
+                self.check_vault_locked_generation(start_generation)?;
+                Ok(result)
+            }
+            Err(error) if error.is_token_expired() => {
+                let refreshed = self
+                    .refresh_access_token(token.expose_secret(), true)
+                    .await?;
+                let result = fetch_vault_metadata_with_token(
+                    &self.inner.client,
+                    refreshed.expose_secret(),
+                )
+                .await?;
+                self.check_vault_locked_generation(start_generation)?;
+                Ok(result)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn check_vault_locked_generation(&self, expected: u64) -> Result<(), ClientError> {
+        let state = self.lock_state();
+        if state.status != SessionStatus::VaultLocked {
+            return Err(ClientError::SessionLocked);
+        }
+        if state.generation != expected {
+            return Err(ClientError::SessionState(
+                "session changed during vault metadata request",
+            ));
+        }
+        Ok(())
+    }
+
+    fn session_access_token_with_generation(
+        &self,
+        allow_vault_locked: bool,
+    ) -> Option<(SecretString, u64)> {
+        let state = self.lock_state();
+        let allowed = state.status == SessionStatus::Unlocked
+            || (allow_vault_locked && state.status == SessionStatus::VaultLocked);
+        if !allowed {
+            return None;
+        }
+        let session = state.session.as_ref()?;
+        Some((
+            SecretString::new(session.access_token().to_owned()),
+            state.generation,
+        ))
     }
 
     /// Restores an unlocked session from the protected cache using an online
@@ -699,9 +1229,21 @@ impl SessionManager {
         &self,
         failed_access_token: &str,
     ) -> Result<SecretString, ClientError> {
+        self.refresh_access_token(failed_access_token, false).await
+    }
+
+    async fn refresh_access_token(
+        &self,
+        failed_access_token: &str,
+        allow_vault_locked: bool,
+    ) -> Result<SecretString, ClientError> {
+        let status_allowed = |status: SessionStatus| {
+            status == SessionStatus::Unlocked
+                || (allow_vault_locked && status == SessionStatus::VaultLocked)
+        };
         {
             let state = self.lock_state();
-            if state.status != SessionStatus::Unlocked {
+            if !status_allowed(state.status) {
                 return Err(ClientError::SessionLocked);
             }
             let session = state.session.as_ref().ok_or(ClientError::SessionLocked)?;
@@ -713,7 +1255,7 @@ impl SessionManager {
         let _refresh_gate = self.inner.refresh_gate.lock().await;
         let (start_generation, used_refresh_token, _flight) = {
             let state = self.lock_state();
-            if state.status != SessionStatus::Unlocked {
+            if !status_allowed(state.status) {
                 return Err(ClientError::SessionLocked);
             }
             let session = state.session.as_ref().ok_or(ClientError::SessionLocked)?;
@@ -742,7 +1284,7 @@ impl SessionManager {
                 let handled = {
                     let mut state = self.lock_state();
                     let same_generation = state.generation == start_generation;
-                    let same_old_session = state.status == SessionStatus::Unlocked
+                    let same_old_session = status_allowed(state.status)
                         && state.session.as_ref().is_some_and(|session| {
                             session.refresh_token() == used_refresh_token.expose_secret()
                         });
@@ -769,7 +1311,7 @@ impl SessionManager {
         let stale = {
             let mut state = self.lock_state();
             let stale = state.generation != start_generation
-                || state.status != SessionStatus::Unlocked
+                || !status_allowed(state.status)
                 || state
                     .session
                     .as_ref()
@@ -1044,6 +1586,10 @@ impl SessionManager {
     ) {
         state.session = None;
         state.keys = None;
+        state.summary = None;
+        state.export_key = None;
+        state.slot_type = None;
+        state.persist_cache = true;
         state.status = status;
         state.last_lock_reason = Some(reason);
         state.generation = state.generation.saturating_add(1);
@@ -1094,8 +1640,46 @@ impl SessionManager {
     }
 
     fn write_cache_best_effort_locked(&self, state: &State) {
-        if self.inner.secret_store.is_some() && self.store_cache_locked(state).is_err() {
-            self.clear_cache_locked(state);
+        let Some(store) = &self.inner.secret_store else {
+            return;
+        };
+        if !state.persist_cache {
+            let _ = store.clear();
+            return;
+        }
+        if state.status == SessionStatus::Unlocked && state.keys.is_some() {
+            if self.store_cache_locked(state).is_err() {
+                self.clear_cache_locked(state);
+            }
+            return;
+        }
+        if state.status != SessionStatus::VaultLocked {
+            return;
+        }
+        // VaultLocked has no DEK in memory; only refresh the tokens of an
+        // existing auto-login cache so a rotated refresh token is not lost.
+        let Some(session) = state.session.as_ref() else {
+            return;
+        };
+        let updated = (|| -> Result<(), ClientError> {
+            let Some(payload) = store.load().map_err(|_| {
+                ClientError::CacheUnavailable("failed to load the protected session cache")
+            })?
+            else {
+                return Ok(());
+            };
+            let cache = SecretCache::decode(&payload)?;
+            let refreshed = cache.with_refreshed_tokens(
+                session.refresh_token(),
+                session.refresh_expires_at(),
+            )?;
+            let encoded = refreshed.encode()?;
+            store.store(&encoded).map_err(|_| {
+                ClientError::CacheUnavailable("failed to store the protected session cache")
+            })
+        })();
+        if updated.is_err() {
+            let _ = store.clear();
         }
     }
 
@@ -1104,6 +1688,18 @@ impl SessionManager {
             let _ = store.clear();
         }
     }
+}
+
+async fn fetch_vault_metadata_with_token(
+    client: &RemoteClient,
+    access_token: &str,
+) -> Result<(VaultSummary, KeySlotsResponse), ClientError> {
+    let summary = client.get_current_vault(access_token).await?;
+    if summary.state != VaultState::Active {
+        return Err(ClientError::InvalidResponse("vault is not active"));
+    }
+    let key_slots = client.get_key_slots(access_token, summary.vault_id).await?;
+    Ok((summary, key_slots))
 }
 
 fn session_info_locked(state: &State) -> Option<SessionInfo> {

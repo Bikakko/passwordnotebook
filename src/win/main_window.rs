@@ -122,7 +122,10 @@ pub fn run_main_inner(auto_close_ms: Option<u32>) -> i32 {
 
     if let Some(ms) = auto_close_ms {
         ui::set_timer(hwnd, TIMER_AUTOCLOSE, ms);
-    } else if !super::ONLINE_CLIENT {
+    } else if super::ONLINE_CLIENT {
+        // 在线版按本地设置自动恢复账号会话，停在密码库解锁页。
+        main_ui::try_auto_login(hwnd);
+    } else {
         // 正常启动时尝试静默免密解锁(仅本地版;在线版不读取本地 data.pkk)。
         main_ui::try_auto_unlock(hwnd);
     }

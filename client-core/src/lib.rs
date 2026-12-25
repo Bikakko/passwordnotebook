@@ -9,6 +9,7 @@ pub mod api;
 pub mod error;
 pub mod flows;
 pub mod record_codec;
+pub mod recovery_reset;
 pub mod register;
 pub mod remote_service;
 pub mod secret_store;
@@ -41,9 +42,10 @@ pub use error::{
     ApiError, ClientError, TransportError, TransportErrorKind, WsCloseReason, WsError, codes,
 };
 pub use flows::{
-    PendingRotation, PreparedRotation, RotationCompleted, SetupCompleted, StagedSetup,
-    UnlockedLogin, begin_rotation, begin_setup, login_and_unlock, reauth_with_secret,
+    AccountLogin, PendingRotation, PreparedRotation, RotationCompleted, SetupCompleted, StagedSetup,
+    UnlockedLogin, begin_rotation, begin_setup, login_account, login_and_unlock, reauth_with_secret,
 };
+pub use recovery_reset::{RecoveryResetOutcome, reset_account_password_with_recovery};
 pub use register::{
     RegisterNewAccountError, RegisteredAccount, RegistrationOutcome, register_new_account,
 };

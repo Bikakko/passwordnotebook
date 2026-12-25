@@ -39,6 +39,13 @@ pub(crate) fn server_url_allowed(server: &str) -> bool {
     pnb_client_core::RemoteEndpoint::parse(server, DEV_LOOPBACK_HTTP).is_ok()
 }
 
+/// 规范化服务器 origin(与后台会话绑定/DPAPI 记住密码使用同一拼写)。
+pub(crate) fn server_origin(server: &str) -> Option<String> {
+    pnb_client_core::RemoteEndpoint::parse(server, DEV_LOOPBACK_HTTP)
+        .ok()
+        .map(|endpoint| endpoint.origin().to_owned())
+}
+
 /// 对话框显示的服务器地址校验提示。
 pub(crate) fn server_url_hint() -> &'static str {
     if DEV_LOOPBACK_HTTP {

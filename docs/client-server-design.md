@@ -754,7 +754,8 @@ Ready / Reconnecting / SnapshotRequired / RestoreRequired / Inactive / Error
 | Access/Refresh Token、DEK 免密材料 | DPAPI 或等效系统安全存储，不写明文配置 |
 
 - 模型层拆分为 `SharedSettings { bin_retention_days }`（进入加密 Manifest）与 `LocalSettings`（其余字段本地）；同步修改 `dlg_settings.rs` 等逐字段拷贝/设置对话框和迁移映射，并补拆分回归测试。
-- 仅非安全本地偏好保存到 `%LOCALAPPDATA%\PasswordNotebook\client-settings.json`；文件损坏时回退默认值，不影响服务端保险库。本地安全策略另存 DPAPI 认证/加密的本地配置，校验失败或缺失时回退到更保守默认值（要求主密码/恢复码解锁），不能通过改写明文 JSON 关闭 Windows Hello 要求。
+- 仅非安全本地偏好保存到 `%LOCALAPPDATA%\PasswordNotebook\client-settings.json`（在线版当前包含账号历史 `accounts` 最多 12 条按最近登录排序、`last_server`、`last_username` 与 `auto_login`，不含密码/令牌）；文件损坏时回退默认值，不影响服务端保险库。本地安全策略另存 DPAPI 认证/加密的本地配置，校验失败或缺失时回退到更保守默认值（要求主密码/恢复码解锁），不能通过改写明文 JSON 关闭 Windows Hello 要求。
+- 在线版本机敏感材料使用独立 DPAPI `CurrentUser` entropy 的受保护文件：`online-remembered.bin` 保存勾选「记住密码」的账号登录密码（最多 16 条，按 origin+username 绑定，未勾选/重置成功后清除）；`online-vault-key-<vaultid>.bin` 保存用本机二级解锁密码（Argon2id+AES-256-GCM，AAD 绑定 origin/username/vault_id/key_version，单文件上限 1024 字节）包裹的 DEK；`online-quickunlock-<vaultid>.dat` 保存供 Windows Hello 验证后读取的 DEK 快速解锁缓存（绑定 origin/username/vault_id/key_version，单文件上限 512 字节）。三者均不得包含令牌/恢复码/条目明文，损坏或绑定不符时按缺失/失效处理。
 - DPAPI `CurrentUser` 只防其它 Windows 账户与离线篡改，不防同一账户下的恶意进程；缓存同时保存 DEK 与 refresh token 时按同一威胁边界说明，见 §5.2。
 - 默认不在本地保存明文条目数据库或持久密文缓存；高水位、revision/记录版本映射、绑定信息、凭据/密钥世代与 `restore_epoch` 以严格二进制同步检查点保存到受保护存储（生产实现须认证加密并原子替换，如 DPAPI 或等效系统保护），不包含 DEK、令牌、条目明文、密文或负载。
 - 搜索、排序和列表展示使用解密后的内存数据。
@@ -777,24 +778,26 @@ Ready / Reconnecting / SnapshotRequired / RestoreRequired / Inactive / Error
 在线模式接入拆成两层，避免一次改动同时触碰状态机与写入路径：
 
 1. **骨架层（只读）**：
-   - 在线版与本地版产品隔离（Win32 保留）：根包 feature `online-client` 默认启用（见 §13.2）。在线构建启动时固定进入在线登录/注册页（`setup_state` 不检查 `vault_exists()`），不读取、不创建、不自动解锁本地 `data.pkk`，也不探测本地 Windows Hello 免密缓存；解锁页只显示「在线登录…」「创建在线账号…」与在线错误提示，本地密码解锁、Windows Hello、忘记密码、创建新密码本和本地路径展示均隐藏，命令层同时拦截这些入口。在线登录后的主界面保留在线条目/回收站/搜索/排序/分类标签新增等在线能力，但隐藏并拦截本地专属的分类与标签管理按钮、导入/导出与设置入口（在线分类/标签新增仍可通过页签与标签列表右键菜单完成；在线设置与在线导入导出待后续实现）；分类/标签重命名、删除与批量移动仍按在线写边界拦截。在线版的窗口类 `PasswordNotebookOnlineMainWindow`、单实例互斥量 `PasswordNotebook.Online.SingleInstance.v1`、窗口位置与日志引导注册表键 `HKCU\Software\PasswordNotebookOnline`、窗口标题（`PasswordNotebook 在线版`）均与本地版分开，可与本地 `pnb.exe` 并行运行；`--selftest` 在线分支在主窗口完成 `WM_CREATE`/显示后才采样，验证启动页只出现在线入口，超时未观测到窗口或控件未就绪一律计 FAIL（fail-closed）。
-   - `dlg_online.rs` 提供服务器地址、用户名、主密码/恢复码输入（恢复码复选框切换，密码与恢复码均默认遮蔽），设备名取 `COMPUTERNAME`（非输入项）；提交 `OpenPassword`/`OpenRecovery` 后关闭输入框，由主窗口 50ms 定时器轮询事件直到 `Opened`/`OpenFailed`（不在阻塞的模态消息循环里等待）。密码/恢复码输入复用 `ui::block_sensitive_copy` + `ui::disable_ime`。
-   - `AppState` 增加 `online: Option<OnlineBridge>`；桥绑定服务端地址（`OnlineBridge::endpoint`），地址变化时先关旧桥再新建，绝不把凭据发给旧服务器。服务器地址暂存 `%LOCALAPPDATA%\PasswordNotebook\server.txt`（不存凭据；`client-settings.json` 属 §11.4 后续工作）。
-   - 在线注册闭环：解锁页「在线登录…」旁提供「创建在线账号…」（`dlg_online_register.rs`，两个按钮并排并适配 320 逻辑宽最小面板；在线操作进行中隐藏，同时互斥本地密码/Windows Hello/找回/新建入口）。对话框收集服务器地址、用户名与两次登录密码，校验 `https://` 前缀、用户名去空白后 1–64 字节且无空白/控制字符、登录密码与确认一致；两个密码框默认遮蔽、拦复制并禁用输入法。提交后调用 `pnb_client_core::register_new_account`：客户端本地生成 `vault_id`、随机 DEK 与空 Manifest（`ManifestPayload::new(vec![], vec![], SharedSettings::default())` 序列化后以 `ManifestUpdate` 封为 v1 Manifest），复用 `begin_setup`/`StagedSetup::finish(Empty)` 创建 master/recovery 两套 OPAQUE 凭据与密钥槽。`setup/finish` 响应丢失时必须经 `GET /v1/setup/{id}` 对账：已提交且 summary 校验通过才算成功；可重试的未提交错误最多尝试 3 次（首次 + 最多 2 次重试）；明确的 4xx/已中止结果尝试 `abort` 并判为未创建；状态查询失败或完成摘要不匹配等无法确认的情形判为 `Unknown`（不 abort、不报告成功），UI 固定提示「注册结果未能确认，账号可能已创建；请用该用户名和主密码尝试在线登录」，禁止盲目重试注册。
-   - 注册恢复码在客户端本地生成（20 字节随机、Base32 分组显示；OPAQUE 使用规范化 32 字符值），**仅在 `setup/finish` 成功确认后**由 `dlg_recovery::show_code(..., true)` 一次性展示：「完成」按钮需先勾选「我已妥善保存恢复码」，未勾选直接关闭/按 ESC 会二次警告确认放弃；`show_code` 返回是否已确认保存。未确认放弃时账号保持已创建，但不自动登录，并在解锁页提示改用刚设置的用户名和主密码登录（在线版暂未提供重生成恢复码入口）；仅在确认保存后弹窗结束才转入自动登录（复用 `start_login`/`OpenPassword` 路径），因此自动登录失败/超时不会丢失恢复码。自动登录失败/超时使用「账号已创建，但自动登录失败/超时；请用刚才的用户名和主密码登录」专属文案；注册超时（独立 50ms × 3600 约 180 秒，不能复用 30 秒登录超时）调用 `session::lock()` 取消在途任务并提示「无法确认账号是否已创建；请检查网络后用该用户名和主密码尝试登录」，不自动重试。恢复码登录提交 OPAQUE 前也按 `recovery::normalize` 规范化为同一 32 字符形式（分组连字符/小写输入同样匹配注册凭据）；主密码不做转换。
-   - 开发版回环 HTTP（仅本地联调）：根包编译期 feature `dev-loopback-http` 默认关闭；启用时在线桥设置 `TransportConfig.allow_loopback_http=true`，登录/注册对话框与 `server.txt` 读取统一经 `RemoteEndpoint::parse` 校验，除 `https://` 外只额外接受精确回环 `http://127.0.0.1[:port]`/`http://[::1][:port]`/`http://localhost[:port]`（WebSocket 派生为同源 `ws://`），其它 `http://` 仍拒绝。默认/正式构建不启用该 feature，保持严格 HTTPS（只信 WebPKI 根）；该路径仅用于 WSL 本机 PG+server 联调，不验证 TLS/WSS。`build.sh` 默认构建严格版 `pnb-online.exe`；`bash ./build.sh --dev-loopback` 额外产出 `pnb-online-dev.exe`，并随后重建严格版 `pnb-online.exe`。
+   - 在线版与本地版产品隔离（Win32 保留）：根包 feature `online-client` 默认启用（见 §13.2）。在线构建启动时固定进入在线登录页（`setup_state` 不检查 `vault_exists()`），不读取、不创建、不自动解锁本地 `data.pkk`，也不探测本地 Windows Hello 免密缓存；登录页采用 QQ 风格内联表单（可编辑账号历史下拉、登录密码、显示密码、记住密码、自动登录、服务器地址、登录/创建在线账号/使用恢复码重置），本地密码解锁、本地 Windows Hello、忘记密码、创建新密码本和本地路径展示均隐藏，命令层同时拦截这些入口。账号认证后进入二级密码库解锁/新设备设置页，之后主界面保留在线条目/回收站/搜索/排序/分类标签新增等在线能力，但隐藏并拦截本地专属的分类与标签管理按钮、导入/导出与设置入口（在线分类/标签新增仍可通过页签与标签列表右键菜单完成；在线设置与在线导入导出待后续实现）；分类/标签重命名、删除与批量移动仍按在线写边界拦截。主界面在线模式提供「登出」（保留账号历史/记住密码、清自动登录），「锁定」只锁密码库并保留账号会话回到二级解锁页。在线版的窗口类 `PasswordNotebookOnlineMainWindow`、单实例互斥量 `PasswordNotebook.Online.SingleInstance.v1`、窗口位置与日志引导注册表键 `HKCU\Software\PasswordNotebookOnline`、窗口标题（`PasswordNotebook 在线版`）均与本地版分开，可与本地 `pnb.exe` 并行运行；`--selftest` 在线分支在主窗口完成 `WM_CREATE`/显示后才采样，验证启动页只出现在线入口，超时未观测到窗口或控件未就绪一律计 FAIL（fail-closed）。
+   - 在线账号登录与两阶段认证（方案 C）：登录页提交 `start_login` 发送 `OnlineCommand::OpenAccount`，后台复用 `flows::login_account` 与 `SessionManager::authenticate_with_password(..., persist_cache)`，OPAQUE 成功后停在 `SessionStatus::VaultLocked`（只保留账号令牌、`VaultSummary` 与 export key，不安装 DEK/不装镜像），事件 `AccountOpened { vault_id, key_version }`/`AccountOpenFailed` 驱动 UI `OnlineStage::{Login, VaultLocked, VaultSetup}`。登录密码不参与二级解锁；账号登录密码仍是唯一 OPAQUE 主凭据，二级密码只保护本机 `online-vault-key-<vaultid>.bin` 中的 DEK（`src/online_vault_key.rs`，默认 Argon2id 参数并带 KDF 上下界校验、AES-256-GCM、AAD 绑定完整头部与盐/nonce，原子替换，文件上限 1024 字节，DEK 用 `Zeroizing` 且 Debug 脱敏）。本机无可用 key 文件（不存在、损坏、绑定或 `key_version` 不匹配）时强制进入 `VaultSetup`：用第一阶段保留的 export key 经 `derive_pending_vault_keys` 派生 `VaultKeys`，先写本机 key 文件再 `install_pending_vault_keys` 安装并首次全量同步，成功后才发 `Opened`；若首次同步失败自动锁回 `VaultLocked`，UI 按本机 key 是否可用与 export key 是否仍存在收口：key 已写出则切回二级解锁页并提示直接用刚设密码解锁，key 缺失且 export key 不可用则标为不可用页（只允许登出重新登录），key 缺失但 export key 仍在才保留设置页重试。自动登录恢复的会话缺少 key 文件且无 export key 时显示不可用页，只允许登出重新登录或恢复码重置。`start_vault_unlock_password`/`start_vault_cached`/`start_vault_setup` 命令与 `VaultUnlockFailed { kind, setup }` 事件、固定中文分类文案集中在 `online_sync.rs`；所有后台 vault 操作核对命令起始代次，锁定/超时后不会安装镜像、写快速解锁缓存或发出可被 UI 接受的迟到 `Opened`。
+   - 本机快速解锁与自动登录：密码解锁/设置成功后写 DPAPI 快速解锁缓存 `online-quickunlock-<vaultid>.dat`（独立 entropy，绑定 origin/username/vault_id/key_version），仅在 Windows Hello 可用且缓存存在时显示 Hello 按钮；Hello 验证通过后发 `UnlockVaultCached`，由后台读取并校验缓存后 `unlock_vault_with_dek`，缓存失效/不匹配即清除缓存并提示改输二级密码。登录页账号历史/上次账号/自动登录设置存 `client-settings.json`（`online_settings.rs`，最多 12 条最近优先，损坏回退默认）；「记住密码」在账号认证成功后用独立 entropy DPAPI 文件 `online-remembered.bin` 保存（最多 16 条，按 origin+username 绑定），取消勾选或重置后清除；「自动登录」开关只在密码库成功解锁后持久化（账号认证成功时先清旧会话缓存并把自动登录标记置为未开启，待密码库解锁成功后再按本次勾选写入）。启动时 `try_auto_login` 读取设置与 `online-session.bin` 缓存，经 `restore_account_from_cache` 只恢复账号会话并停在 `VaultLocked`（缓存缺失/失效则清自动登录并提示重新登录）；若本机 key 可用、Windows Hello 可用且快速解锁缓存存在，则自动弹出一次 Hello 验证，否则停在二级解锁页等待密码。登出 `session::logout()` 发送 `Logout`、清会话缓存与自动登录设置，但保留账号历史、记住密码、本机 key 文件与快速解锁缓存，并回到登录页预填上次账号/记住的密码；锁定按钮、空闲与锁屏在已认证账号下走 `session::lock_vault()` 保留账号会话回二级解锁页，未认证/登出/取消恢复/超时走 `session::lock()` 完全锁回。
+   - 恢复码重置：登录页与二级解锁页的「使用恢复码重置…」打开 `dlg_online_recovery.rs`（服务器、用户名、恢复码、新登录密码与确认、新密码库解锁密码与确认；恢复码与密码框均默认遮蔽、拦复制、禁用输入法，显示复选框统一切换）；校验服务器地址、用户名与两次新密码后，`start_recovery_reset` 规范化恢复码并发送 `ResetAccountWithRecovery { ..., cancel }`。`client-core/src/recovery_reset.rs::reset_account_password_with_recovery` 用恢复码完成 OPAQUE 登录、重认证并轮换 master 槽，返回不变的 DEK 与新世代元数据；后台用新二级密码重写本机 key 文件并清除该库快速解锁缓存。成功/失败事件 `RecoveryResetDone`/`RecoveryResetFailed { kind, account_password_changed }` 驱动登录页提示；若登录密码已改变则同步清除记住密码与自动登录并记录账号历史，失败文案固定且明确区分「仅重置失败」与「登录密码已重置但解锁密码保存失败」。恢复任务使用独立 watch 取消令牌：UI 60 秒超时、锁屏、空闲、手动锁定、登出、切换桥或关闭桥都会取消任务并清 pending 凭据（Drop 零化），取消后不再写快速解锁缓存/不发事件（若在密钥文件写入期间被取消，文件可能已落盘但不会发出成功事件）；超时锁回并保守清除该账号记住密码/自动登录，提示结果未知需用原或新登录密码尝试。
+   - `AppState` 增加 `online: Option<OnlineBridge>`；桥绑定服务端地址（`OnlineBridge::endpoint`），地址变化时先关旧桥再新建，绝不把凭据发给旧服务器。服务器地址暂存 `%LOCALAPPDATA%\PasswordNotebook\server.txt`（不存凭据）；账号历史与自动登录开关存 `client-settings.json`（§11.4），记住的密码、本机 vault-key 与快速解锁缓存按 §11.4 的 DPAPI/加密文件保存。
+   - 在线注册闭环：登录页「登录」旁提供「创建在线账号…」（`dlg_online_register.rs`，两个按钮并排并适配 320 逻辑宽最小面板；在线操作进行中禁用/拦截，同时互斥本地密码/Windows Hello/找回/新建入口）。对话框收集服务器地址、用户名与两次登录密码，校验 `https://` 前缀、用户名去空白后 1–64 字节且无空白/控制字符、登录密码与确认一致；两个密码框默认遮蔽、拦复制并禁用输入法。提交后调用 `pnb_client_core::register_new_account`：客户端本地生成 `vault_id`、随机 DEK 与空 Manifest（`ManifestPayload::new(vec![], vec![], SharedSettings::default())` 序列化后以 `ManifestUpdate` 封为 v1 Manifest），复用 `begin_setup`/`StagedSetup::finish(Empty)` 创建 master/recovery 两套 OPAQUE 凭据与密钥槽。`setup/finish` 响应丢失时必须经 `GET /v1/setup/{id}` 对账：已提交且 summary 校验通过才算成功；可重试的未提交错误最多尝试 3 次（首次 + 最多 2 次重试）；明确的 4xx/已中止结果尝试 `abort` 并判为未创建；状态查询失败或完成摘要不匹配等无法确认的情形判为 `Unknown`（不 abort、不报告成功），UI 固定提示「注册结果未能确认，账号可能已创建；请用该用户名和主密码尝试在线登录」，禁止盲目重试注册。
+   - 注册恢复码在客户端本地生成（20 字节随机、Base32 分组显示；OPAQUE 使用规范化 32 字符值），**仅在 `setup/finish` 成功确认后**由 `dlg_recovery::show_code(..., true)` 一次性展示：「完成」按钮需先勾选「我已妥善保存恢复码」，未勾选直接关闭/按 ESC 会二次警告确认放弃；`show_code` 返回是否已确认保存。未确认放弃时账号保持已创建，但不自动登录，并在登录页提示改用刚设置的用户名和主密码登录（在线版暂未提供重生成恢复码入口）；仅在确认保存后弹窗结束才转入在线登录第一阶段（`start_login`/`OpenAccount`，成功后进入 `VaultSetup` 强制设置本机二级密码），因此自动登录失败/超时不会丢失恢复码。自动登录失败/超时使用「账号已创建，但自动登录失败/超时；请用刚才的用户名和主密码登录」专属文案；注册超时（独立 50ms × 3600 约 180 秒，不能复用 30 秒登录超时）调用 `session::lock()` 取消在途任务并提示「无法确认账号是否已创建；请检查网络后用该用户名和主密码尝试登录」，不自动重试。恢复码重置提交 OPAQUE 前也按 `recovery::normalize` 规范化为同一 32 字符形式（分组连字符/小写输入同样匹配恢复凭据）；主密码不做转换。
+   - 开发版回环 HTTP（仅本地联调）：根包编译期 feature `dev-loopback-http` 默认关闭；启用时在线桥设置 `TransportConfig.allow_loopback_http=true`，登录页、注册与恢复码重置对话框及 `server.txt` 读取统一经 `RemoteEndpoint::parse` 校验，除 `https://` 外只额外接受精确回环 `http://127.0.0.1[:port]`/`http://[::1][:port]`/`http://localhost[:port]`（WebSocket 派生为同源 `ws://`），其它 `http://` 仍拒绝。默认/正式构建不启用该 feature，保持严格 HTTPS（只信 WebPKI 根）；该路径仅用于 WSL 本机 PG+server 联调，不验证 TLS/WSS。`build.sh` 默认构建严格版 `pnb-online.exe`；`bash ./build.sh --dev-loopback` 额外产出 `pnb-online-dev.exe`，并随后重建严格版 `pnb-online.exe`。
    - 注册命令/事件：`OnlineCommand::Register { registration_id, start_generation, username, master_password, recovery_code, cancel }`（手写 Debug 对两个凭据字段输出 `<redacted>`）；`OnlineEvent::Registered { registration_id, generation }` 与 `OnlineEvent::RegistrationFailed { registration_id, generation, kind, account_may_exist }` 只更新注册 UI，不安装/清除在线镜像、不刷新在线状态栏。后台 `run_registration` 与 `watch` 取消信号竞速，完成时再次核对会话代次、未解锁与未取消才发事件；`Lock`/`Logout`/`shutdown`/`session::lock()`/`clear_login_state()`/切换桥都取消注册令牌并清除 UI 侧 pending 凭据（Drop 零化）与提示队列。`OnlineUiState` 增加 `registration_in_progress`/`registration_pending`/`post_registration_login`；恢复码弹窗用 `REGISTRATION_PROMPT_OPEN` 防重入，锁屏/空闲/手动锁定先取消注册、清 pending 与弹窗状态；恢复码展示后仍复核同一注册 id、`Mode::Unlock` 且本地未解锁，才取走用户名/密码启动自动登录。固定错误文案（含账号可能已创建的优先提示、超时与自动登录失败文案）放在可移植的 `src/online_sync.rs`，Linux 测试覆盖。
    - `main_window` 在 `WM_ONLINE_NOTIFY` 里循环 `try_recv` 直到空，丢弃 `generation` 不匹配的旧事件。登录态用显式字段跟踪，**不得用 `!active` 反推失败**（复用同地址旧桥重登会被误判）：
      - `login_in_progress`：UI 50ms 轮询进行中；UI 侧 30 秒超时后归零。
      - `login_pending`：后台 Open 命令已发出、尚未收到终态；**跨 UI 超时存活**，锁屏/空闲的锁判据必须同时包含它和 `backend_unlocked()`，不能只看 `vault.is_unlocked()`。
      - UI 30 秒超时即调 `session::lock()` 取消在途后台登录并递增代次；不允许超时后迟到的成功自动进入主界面。
      - 状态指示映射 `ServiceStatus` → 状态栏文案（规则在 `src/online_sync.rs`，Linux 可测）。
-   - 锁定期间（含登录在途被锁屏/空闲/手动锁定）用 `auto_unlock_blocked` 阻止后台成功结果自动装回界面：`session::lock()` 无条件锁定后台并递增代次，`start_login`/`accept_restore` 才解除；锁定期间迟到的 `Opened` 只锁后台、不装镜像。
-   - 本地/在线解锁互斥：`login_busy()`（`login_in_progress || login_pending` 或 `registration_in_progress || registration_pending`）期间禁用并拦截本地密码解锁、Windows Hello、静默免密、找回与新建；`install_mirror` 不得覆盖已解锁的本地库；`clear_online_mirror` 仅在在线镜像态生效（否则迟到的在线失败事件会清掉本地已解锁文档与 DEK）；本地库已解锁时收到在线成功事件只锁后台会话（`lock_online_backend_only`），不动本地会话。
+   - 锁定期间（含登录在途被锁屏/空闲/手动锁定）用 `auto_unlock_blocked` 阻止后台成功结果自动装回界面：`session::lock()` 无条件锁定后台并递增代次，`start_login`/`start_auto_login`/`accept_restore` 才解除；锁定期间迟到的 `Opened` 只锁后台、不装镜像。
+   - 本地/在线解锁互斥：`login_busy()`（登录、注册、密码库解锁/设置、恢复码重置任一进行中或后台在途）期间禁用并拦截本地密码解锁、Windows Hello、静默免密、找回与新建；`install_mirror` 不得覆盖已解锁的本地库；`clear_online_mirror` 仅在在线镜像态生效（否则迟到的在线失败事件会清掉本地已解锁文档与 DEK）；本地库已解锁时收到在线成功事件只锁后台会话（`lock_online_backend_only`），不动本地会话。
    - 恢复确认框不得在 50ms 定时器/WM_ONLINE_NOTIFY 泵里重入堆叠（`ui::confirm` 是裸 MessageBoxW，不登记 `MODAL_DEPTH`）：用 `RESTORE_PROMPT_OPEN` 防重入；取消恢复必须显式 `session::lock()` 并提示「在线会话已锁定」。
    - 列表/回收站/详情/搜索/排序从 `RemoteVaultService::with_document()` 的 `SyncedVault` 映射为只读 `Entry` 视图（复用 `search.rs`）。骨架阶段本层是只读基线；开启写入层后条目新建/编辑/删除（移入回收站）/收藏/恢复/彻底删除与分类/标签新增走后台草稿，分类/标签重命名与删除、批量移动及导出/导入仍拦截（设置保存识别 `ReadOnly` 不覆盖运行时设置、不动 DPAPI 缓存）。
    - 实时驱动把远端改动拉进引擎但不 `PostMessage`：UI 用 1s 定时器比对门面修订号（`session::poll_realtime`），变化即重装镜像；`RestoreRequired` 时弹确认框并经 `AcceptRestore` 继续。会话撤销/登出/锁定（含 `StatusChanged(Locked|SignedOut)`）立即清镜像并退回解锁界面。
-   - 锁屏、空闲、手动锁定走 `session::lock()`：直接同步 `service.stop_realtime()` + `service.lock(Manual)`（fail-closed，不依赖可能失败的命令队列）；窗口销毁走 `OnlineBridge::shutdown`。两者都保留 DPAPI 快速解锁缓存，显式登出才清缓存。
+   - 锁屏、空闲、手动锁定在已认证账号下走 `session::lock_vault()`（同步停实时并保留账号会话回到 `VaultLocked`，fail-closed，不依赖可能失败的命令队列），未认证/登出/取消恢复/登录超时走 `session::lock()` 完全锁回并递增代次；窗口销毁走 `OnlineBridge::shutdown`。这些路径保留本机 DPAPI 快速解锁缓存，显式登出才清会话缓存；空闲/锁屏判据包含所有登录/注册/密码库解锁/恢复码重置的在途标记与 `backend_unlocked()`。
 2. **写入层（草稿/冲突）**：
    - 所有写操作先构造 `Draft`/`ManifestDraft`，命令提交后事件回传 `Applied` 或 `ConflictReport`；内存文档只在成功后由引擎增量刷新，不得先乐观更新。
    - 在线写路径规则集中在可移植的 `online_write.rs`（Linux 可测）：`EntryIntent` 区分「新建 / 整条替换 / 收藏 / 移入回收站 / 恢复 / 彻底删除」——**只有彻底删除写终态墓碑**，回收站与恢复都是普通 `Entry/Upsert`（只改密文内的 `deleted`）；`should_stage_retry` 仅允许「非创建的记录版本冲突」暂存草稿，`conflict_advice`/`conflict_message` 把冲突映射为「覆盖重试（仅确有暂存草稿）/ 创建阻断 / 重新载入 Manifest / 墓碑终态 / 刷新后重做」及对应提示——收藏、回收站、恢复、彻底删除、批量与 Manifest 冲突绝不承诺覆盖；`merge_names` 把本地意图叠加到服务器最新分类/标签集合。
@@ -1015,9 +1018,12 @@ PasswordNotebook-rs/
 │   ├── crypto.rs
 │   ├── model.rs
 │   ├── search.rs
+│   ├── online_settings.rs     # 在线账号历史/自动登录非敏感设置
+│   ├── online_vault_key.rs    # 在线二级解锁本机 vault-key 文件
 │   ├── vault.rs               # 单机版核心；在线适配逐步拆分
 │   └── win/                   # 保留 Win32 UI
-│       └── dlg_online_register.rs  # 在线注册对话框
+│       ├── dlg_online_register.rs  # 在线注册对话框
+│       └── dlg_online_recovery.rs  # 恢复码重置登录/解锁密码对话框
 ├── protocol/                  # pnb-protocol：共享协议、HTTP DTO 与加密信封
 │   ├── src/{lib,api,base64_serde,envelope,keyslot,opaque}.rs
 │   └── tests/{rfc9807_vectors.rs,fixtures/rfc9807_ristretto255.json}
@@ -1029,7 +1035,8 @@ PasswordNotebook-rs/
 ├── client-core/               # pnb-client-core：OPAQUE 客户端 helper
 │   ├── src/lib.rs
 │   ├── src/register.rs        # 空库注册 helper 与 setup 对账
-│   ├── tests/{vertical_slice,stage2,http,postgres,websocket,register}.rs
+│   ├── src/recovery_reset.rs  # 恢复码重置登录密码并返回不变 DEK
+│   ├── tests/{vertical_slice,stage2,http,postgres,websocket,register,two_stage}.rs
 │   ├── tests/common/mod.rs    # 原始 WebSocket/测试服务辅助
 │   └── examples/vertical_slice.rs
 ├── tests/
@@ -1212,9 +1219,11 @@ PasswordNotebook-rs/
 4. A 修改不同条目时 B 的当前编辑不被刷新打断；旧后台任务不能填回已锁定界面。
 5. 批量收藏、回收站、彻底删除、分类标签和冲突后重新读取均保持多端一致。
 6. 迁移中断续传、激活后新恢复码展示、旧 `.pkk` 备份可打开；在线导出的独立 `.pkk` 可离线解锁。
-7. DPI、窗口锁定、剪贴板清空和 Windows Hello 无回归；Hello 在会话失效时会要求重新 OPAQUE。
-8. 在线版产品隔离：首次启动（无本地 `data.pkk`）不出现创建/解锁本地密码本页面，只显示在线登录/创建账号入口；主界面不显示导入/导出与设置入口；本地 `pnb.exe` 与在线版可同时运行且窗口位置/单实例互不干扰；`--selftest` 在线启动页检查通过。
-9. 在线注册闭环：解锁页可完成 OPAQUE 注册创建空库；成功后一次性展示恢复码，未确认关闭有警告且放弃保存时不自动登录而提示手动登录，确认后自动登录进入空主界面；主密码与恢复码两种登录均可解锁同一在线库（恢复码分组/小写输入可匹配）；重名、非法输入、限流/服务器错误、断网、finish 响应丢失分别给出固定分类提示，无法确认结果时不诱导重复注册；注册中锁屏/空闲/手动锁定会取消在途任务、清除凭据与恢复码弹窗且不会自动进入主界面；注册超时与注册后自动登录失败提示账号可能/已创建并引导改用在线登录核对；互斥锁定与剪贴板/Hello 设置无回归。
+7. DPI、窗口锁定、剪贴板清空与本地版 Windows Hello 无回归；在线版 Windows Hello 仅用于二级密码库解锁，账号会话失效或重新登录仍需 OPAQUE 认证。
+8. 在线版产品隔离：首次启动（无本地 `data.pkk`）不出现创建/解锁本地密码本页面，只显示 QQ 风格在线登录页；主界面不显示导入/导出与设置入口；本地 `pnb.exe` 与在线版可同时运行且窗口位置/单实例互不干扰；`--selftest` 在线启动页检查通过。
+9. 在线注册闭环：登录页可完成 OPAQUE 注册创建空库；成功后一次性展示恢复码，未确认关闭有警告且放弃保存时不自动登录而提示手动登录，确认后自动登录先完成账号认证，再因新设备强制设置二级密码后进入空主界面；重名、非法输入、限流/服务器错误、断网、finish 响应丢失分别给出固定分类提示，无法确认结果时不诱导重复注册；注册中锁屏/空闲/手动锁定会取消在途任务、清除凭据与恢复码弹窗且不会自动进入主界面；注册超时与注册后自动登录失败提示账号可能/已创建并引导改用在线登录核对；互斥锁定与剪贴板/Hello 设置无回归。
+10. 两阶段登录与 QQ 登录页：账号历史下拉可带出服务器/记住的密码，记住密码与自动登录勾选生效；登录后停在二级解锁/设置页，新设备首次登录必须设置二级密码；错误二级密码、本机 key 缺失/不匹配/密钥版本变化均有固定分类提示；Windows Hello 仅在 Hello 可用且快速解锁缓存存在时显示并可进入主界面；主界面「锁定」、空闲与锁屏保留账号会话回到二级解锁页，登出保留账号历史与记住密码、清除自动登录并回到预填的登录页；所有超时/锁屏/手动锁定取消在途任务、清除凭据且不会自动进入主界面。
+11. 自动登录与恢复码重置：勾选自动登录并完成密码库解锁后重启，账号会话自动恢复但停在二级解锁页；Hello 可用且快速缓存存在时自动弹出一次验证，否则等待二级密码；会话缓存失效会清除自动登录并提示重新登录；恢复码可同时重置登录密码与本机二级解锁密码，旧登录密码失效、新登录密码与新的二级密码均可使用，记住密码/自动登录/快速解锁缓存被清除；恢复码无效、重置失败、登录密码已重置但解锁密码保存失败均有固定提示；重置超时/锁屏/登出取消后不会产生迟到成功。
 
 ### 16.4 一期上线门槛
 

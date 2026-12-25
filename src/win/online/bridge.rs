@@ -35,6 +35,7 @@
 //! 关闭不是登出:用户只是关程序,下次启动仍应能用 DPAPI/Windows Hello 快速解锁;
 //! 真正的登出走 [`OnlineCommand::Logout`],由 `SessionManager` 无条件清缓存。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -43,7 +44,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use pnb_client_core::{
-    LockReason, RemoteClient, RemoteVaultService, ServiceError, SyncEngineConfig,
+    LockReason, RemoteClient, RemoteVaultService, ServiceError, SessionStatus, SyncEngineConfig,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Sender, channel};
@@ -54,11 +55,16 @@ use zeroize::Zeroizing;
 
 use super::events::{
     OnlineCommand, OnlineEvent, OnlineWrite, OpenSummary, RestoreSummary, SafeError,
-    SafeErrorKind, registration_failure_kind,
+    SafeErrorKind, recovery_reset_failure_kind, registration_failure_kind, vault_failure_kind,
 };
-use super::store::{DpapiSecretStore, DpapiSyncStateStore, StoreError, default_data_dir};
+use super::store::{
+    DpapiSecretStore, DpapiSyncStateStore, StoreError, clear_quick_unlock, default_data_dir,
+    load_quick_unlock, store_quick_unlock,
+};
 use super::write::WriteState;
 use super::WM_ONLINE_NOTIFY;
+use crate::online_sync::{RecoveryResetFailureKind, VaultFailureKind};
+use crate::online_vault_key::{self, VaultKeyError, VaultKeyHeader};
 
 /// 命令队列容量。UI 只会串行地把用户操作变成命令,16 足够且能尽早暴露滥用。
 const COMMAND_QUEUE: usize = 16;
@@ -132,12 +138,13 @@ impl EventSink {
     }
 }
 
-/// 注册任务的取消令牌槽。UI/锁屏可同步取消当前注册，不在命令队列里等待。
-struct RegistrationControl {
+/// 可取消后台任务的令牌槽(注册与恢复码重置共用)。UI/锁屏可同步取消，
+/// 不在命令队列里等待。
+struct CancellationControl {
     sender: Mutex<Option<watch::Sender<bool>>>,
 }
 
-impl RegistrationControl {
+impl CancellationControl {
     fn new() -> Self {
         Self {
             sender: Mutex::new(None),
@@ -187,7 +194,9 @@ pub struct OnlineBridge {
     /// 草稿(其中含条目明文),不等命令队列。
     write: Arc<WriteState>,
     /// 注册任务取消槽。锁定/登出/关闭可同步取消在途 OPAQUE 注册。
-    registration: Arc<RegistrationControl>,
+    registration: Arc<CancellationControl>,
+    /// 恢复码重置任务取消槽。超时/锁定/登出/关闭可同步取消在途重置。
+    recovery: Arc<CancellationControl>,
     /// 下一条写入的 UI 序号(单调递增,只增不减)。
     next_write_op: u64,
 }
@@ -208,6 +217,7 @@ impl OnlineBridge {
         }
 
         let dir = default_data_dir().map_err(BridgeError::Store)?;
+        let data_dir = dir.clone();
         let secret_store = std::sync::Arc::new(DpapiSecretStore::new(&dir));
         let sync_store = std::sync::Arc::new(DpapiSyncStateStore::new(&dir));
 
@@ -230,11 +240,13 @@ impl OnlineBridge {
         let closing = Arc::new(AtomicBool::new(false));
         // 写状态由后台线程独占持有:UI 侧只通过命令下发,不需要另存一份。
         let write = Arc::new(WriteState::new());
-        let registration = Arc::new(RegistrationControl::new());
+        let registration = Arc::new(CancellationControl::new());
+        let recovery = Arc::new(CancellationControl::new());
         let background_service = service.clone();
         let background_closing = closing.clone();
         let background_write = write.clone();
         let background_registration = registration.clone();
+        let background_recovery = recovery.clone();
         let thread = std::thread::Builder::new()
             .name("pnb-online".to_owned())
             .spawn(move || {
@@ -245,6 +257,8 @@ impl OnlineBridge {
                     background_closing,
                     background_write,
                     background_registration,
+                    background_recovery,
+                    data_dir,
                 );
             })
             .map_err(|_| BridgeError::Thread)?;
@@ -261,6 +275,7 @@ impl OnlineBridge {
             endpoint: endpoint.to_owned(),
             write,
             registration,
+            recovery,
             next_write_op: 0,
         })
     }
@@ -283,6 +298,16 @@ impl OnlineBridge {
     /// 同步取消在途注册任务(锁定/关闭路径调用)。
     pub(crate) fn cancel_registration(&self) {
         self.registration.cancel();
+    }
+
+    /// 创建新的恢复码重置取消令牌；旧令牌立即失效。
+    pub(crate) fn new_recovery_token(&self) -> watch::Receiver<bool> {
+        self.recovery.new_token()
+    }
+
+    /// 同步取消在途恢复码重置任务(超时/锁定/关闭路径调用)。
+    pub(crate) fn cancel_recovery(&self) {
+        self.recovery.cancel();
     }
 
     /// 事件唤醒目标窗口。
@@ -392,6 +417,7 @@ impl OnlineBridge {
         // 先置关闭标记:后台循环即便还有排队命令也会立刻走收尾,不再逐条执行。
         self.closing.store(true, Ordering::SeqCst);
         self.registration.cancel();
+        self.recovery.cancel();
         // 再丢弃事件接收端:后台线程若正卡在阻塞 send(UI 没消费导致队列满),
         // 会立刻拿到 Disconnected 而继续走到 Shutdown,避免 join 白等 5 秒。
         *self.events_lock() = None;
@@ -446,13 +472,16 @@ fn is_lifecycle(command: &OnlineCommand) -> bool {
 }
 
 /// 后台线程主体:建运行时、跑命令循环、退出时收尾。
+#[allow(clippy::too_many_arguments)]
 fn run_background(
     mut commands: tokio::sync::mpsc::Receiver<OnlineCommand>,
     sink: EventSink,
     service: RemoteVaultService,
     closing: Arc<AtomicBool>,
     write: Arc<WriteState>,
-    registration: Arc<RegistrationControl>,
+    registration: Arc<CancellationControl>,
+    recovery: Arc<CancellationControl>,
+    data_dir: PathBuf,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -492,10 +521,24 @@ fn run_background(
                         OnlineCommand::Shutdown => break,
                         OnlineCommand::Lock(reason) => {
                             registration.cancel();
-                            service.lock(reason);
+                            recovery.cancel();
+                            let keeps_account = reason.allows_cache_preservation()
+                                && matches!(
+                                    service.session().status(),
+                                    SessionStatus::VaultLocked | SessionStatus::Unlocked
+                                );
+                            if keeps_account {
+                                service.lock_vault(reason);
+                            } else {
+                                service.lock(reason);
+                            }
                             write.clear();
                             let generation = service.session().generation();
-                            sink.emit(OnlineEvent::Locked { generation, reason });
+                            if keeps_account {
+                                sink.emit(OnlineEvent::VaultLocked { generation });
+                            } else {
+                                sink.emit(OnlineEvent::Locked { generation, reason });
+                            }
                             sink.emit(OnlineEvent::StatusChanged {
                                 generation,
                                 status: service.status(),
@@ -505,12 +548,16 @@ fn run_background(
                             // 登出作为独立任务跑:网络部分最长 3 秒,不能卡住
                             // 命令循环(期间的 Lock/Shutdown/关桥检查都得让路)。
                             registration.cancel();
+                            recovery.cancel();
                             write.clear();
                             let task_service = service.clone();
                             let task_sink = sink.clone();
                             tasks.spawn(async move {
                                 logout(&task_service, &task_sink).await;
                             });
+                            // 让登出任务先完成本地会话清理，避免紧随其后的登录命令
+                            // 看到旧会话仍在内存中而被拒绝。
+                            tokio::task::yield_now().await;
                         }
                         OnlineCommand::Register {
                             registration_id,
@@ -612,8 +659,9 @@ fn run_background(
                             let generation = service.session().generation();
                             let task_service = service.clone();
                             let task_sink = sink.clone();
+                            let task_dir = data_dir.clone();
                             tasks.spawn(async move {
-                                dispatch(task_service, task_sink, other, generation).await;
+                                dispatch(task_service, task_sink, other, generation, task_dir).await;
                             });
                         }
                     }
@@ -628,6 +676,7 @@ fn run_background(
         // 注意 `abort_all` 只能打断 await 点;卡在阻塞 `emit` 里的任务要靠
         // `stop()` 丢弃事件接收端才会返回 —— 那条路径总是先于 Shutdown 发生。
         registration.cancel();
+        recovery.cancel();
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         write.clear();
@@ -659,7 +708,7 @@ async fn run_registration(
     let client = service.session().client().clone();
     let result = tokio::select! {
         biased;
-        _ = wait_registration_cancelled(&mut cancel) => return,
+        _ = wait_cancelled(&mut cancel) => return,
         result = pnb_client_core::register_new_account(
             &client,
             &username,
@@ -692,7 +741,7 @@ async fn run_registration(
     }
 }
 
-async fn wait_registration_cancelled(cancel: &mut watch::Receiver<bool>) {
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     loop {
         if *cancel.borrow() {
             return;
@@ -705,8 +754,15 @@ async fn wait_registration_cancelled(cancel: &mut watch::Receiver<bool>) {
 
 /// 退出登录:网络部分带超时(本地清理已在 `logout()` 入口完成)。
 async fn logout(service: &RemoteVaultService, sink: &EventSink) {
+    let start_generation = service.session().generation();
     let result = tokio::time::timeout(LOGOUT_NETWORK_TIMEOUT, service.logout()).await;
-    let generation = service.session().generation();
+    // session.logout() 在发网络请求前同步把本地会话作废并递增代次。
+    let generation = start_generation.saturating_add(1);
+    // 网络期间若已开始新的登录/锁定,代次已前进:这次登出的迟到结果
+    // 不得再清掉新会话的界面状态。
+    if service.session().generation() != generation {
+        return;
+    }
     match result {
         Ok(Ok(())) => sink.emit(OnlineEvent::LoggedOut { generation }),
         Ok(Err(error)) => sink.emit(OnlineEvent::LogoutFailed {
@@ -735,8 +791,32 @@ async fn dispatch(
     sink: EventSink,
     command: OnlineCommand,
     generation: u64,
+    data_dir: PathBuf,
 ) {
     match command {
+        OnlineCommand::OpenAccount {
+            username,
+            slot,
+            secret,
+            device_id,
+            device_name,
+            persist_cache,
+        } => {
+            let result = service
+                .authenticate_account(
+                    &username,
+                    slot,
+                    &secret,
+                    &device_id,
+                    &device_name,
+                    persist_cache,
+                )
+                .await;
+            match result {
+                Ok(()) => emit_account_opened(&service, &sink),
+                Err(error) => emit_account_failure(&service, &sink, &error),
+            }
+        }
         OnlineCommand::OpenPassword {
             username,
             slot,
@@ -760,22 +840,50 @@ async fn dispatch(
                 .await;
             finish_open(&service, &sink, result);
         }
-        OnlineCommand::UnlockCached => {
-            let result = service.unlock_cached().await;
-            match result {
-                Ok(report) => sink.emit(OnlineEvent::Opened {
-                    generation: service.session().generation(),
-                    summary: OpenSummary::from_report(&report),
-                }),
-                // 解锁失败往往伴随代次变化(缓存被判非法会锁定),事件代次必须
-                // 取完成后的值,否则 UI 会按代次把它当旧结果丢掉。
-                Err(error) => emit_failure(
-                    &sink,
-                    service.session().generation(),
-                    &error,
-                    FailureKind::CachedUnlock,
-                ),
-            }
+        OnlineCommand::UnlockCached => match service.restore_account_cached().await {
+            Ok(()) => emit_account_opened(&service, &sink),
+            Err(error) => emit_failure(
+                &sink,
+                service.session().generation(),
+                &error,
+                FailureKind::CachedUnlock,
+            ),
+        },
+        OnlineCommand::UnlockVaultPassword { username, password } => {
+            unlock_vault_with_password(
+                &service, &sink, &data_dir, generation, &username, password,
+            )
+            .await;
+        }
+        OnlineCommand::SetupVaultPassword { username, password } => {
+            setup_vault_password(&service, &sink, &data_dir, generation, &username, password)
+                .await;
+        }
+        OnlineCommand::UnlockVaultCached { username } => {
+            unlock_vault_cached(&service, &sink, &data_dir, generation, &username).await;
+        }
+        OnlineCommand::ResetAccountWithRecovery {
+            username,
+            recovery_code,
+            new_login_password,
+            new_vault_password,
+            device_id,
+            device_name,
+            cancel,
+        } => {
+            reset_with_recovery(
+                &service,
+                &sink,
+                &data_dir,
+                &username,
+                &recovery_code,
+                &new_login_password,
+                new_vault_password,
+                &device_id,
+                &device_name,
+                cancel,
+            )
+            .await;
         }
         OnlineCommand::SyncOnce => {
             let result = service.sync_once().await;
@@ -825,6 +933,427 @@ async fn dispatch(
         generation: service.session().generation(),
         status: service.status(),
     });
+}
+
+fn emit_account_opened(service: &RemoteVaultService, sink: &EventSink) {
+    let Some(summary) = service.session().pending_vault_summary() else {
+        sink.emit(OnlineEvent::AccountOpenFailed {
+            generation: service.session().generation(),
+            error: SafeError {
+                kind: SafeErrorKind::State,
+                retryable: false,
+                session_lost: false,
+            },
+        });
+        return;
+    };
+    sink.emit(OnlineEvent::AccountOpened {
+        generation: service.session().generation(),
+        vault_id: super::hex_lower(&summary.vault_id),
+        key_version: summary.key_version,
+    });
+}
+
+fn emit_account_failure(service: &RemoteVaultService, sink: &EventSink, error: &ServiceError) {
+    if matches!(error, ServiceError::SessionChanged)
+        || matches!(
+            error,
+            ServiceError::Client(pnb_client_core::ClientError::SessionState(_))
+        )
+    {
+        return;
+    }
+    sink.emit(OnlineEvent::AccountOpenFailed {
+        generation: service.session().generation(),
+        error: SafeError::from_service(error),
+    });
+}
+
+fn emit_vault_failure(
+    service: &RemoteVaultService,
+    sink: &EventSink,
+    start_generation: u64,
+    kind: VaultFailureKind,
+    setup: bool,
+) {
+    if service.session().status() != SessionStatus::VaultLocked {
+        return;
+    }
+    let generation = service.session().generation();
+    // 起始代次：解锁前的本地校验失败；start+2：安装后首次同步失败并由
+    // RemoteVaultService 自动锁回 VaultLocked。其它代次说明期间已被用户
+    // 锁定/切换会话，丢弃过期失败，避免污染下一次解锁尝试。
+    if generation != start_generation
+        && generation != start_generation.saturating_add(2)
+    {
+        return;
+    }
+    sink.emit(OnlineEvent::VaultUnlockFailed {
+        generation,
+        kind,
+        setup,
+    });
+}
+
+fn emit_restore_required(
+    service: &RemoteVaultService,
+    sink: &EventSink,
+    error: &ServiceError,
+) -> bool {
+    let Some(requirement) = error.restore_requirement() else {
+        return false;
+    };
+    sink.emit(OnlineEvent::RestoreRequired {
+        generation: service.session().generation(),
+        requirement: RestoreSummary::from_requirement(requirement),
+    });
+    true
+}
+
+fn vault_error_is_stale(error: &ServiceError) -> bool {
+    matches!(error, ServiceError::SessionChanged | ServiceError::SessionLocked)
+        || matches!(
+            error,
+            ServiceError::Client(
+                pnb_client_core::ClientError::SessionState(_)
+                    | pnb_client_core::ClientError::SessionLocked
+            )
+        )
+}
+
+fn vault_key_failure(error: &VaultKeyError) -> VaultFailureKind {
+    match error {
+        VaultKeyError::WrongPassword => VaultFailureKind::WrongPassword,
+        VaultKeyError::NotFound => VaultFailureKind::KeyFileMissing,
+        VaultKeyError::Corrupt => VaultFailureKind::Other,
+        VaultKeyError::Io => VaultFailureKind::KeyFileMissing,
+        VaultKeyError::Crypto => VaultFailureKind::Other,
+    }
+}
+
+async fn unlock_vault_with_password(
+    service: &RemoteVaultService,
+    sink: &EventSink,
+    data_dir: &std::path::Path,
+    start_generation: u64,
+    username: &str,
+    password: Zeroizing<String>,
+) {
+    let Some(summary) = service.session().pending_vault_summary() else {
+        emit_vault_failure(service, sink, start_generation, VaultFailureKind::KeyFileMissing, false);
+        return;
+    };
+    if service.session().status() != SessionStatus::VaultLocked
+        || service.session().generation() != start_generation
+    {
+        return;
+    }
+    let origin = service.session().endpoint_origin().to_owned();
+    let vault_id = summary.vault_id;
+    let dir = data_dir.to_path_buf();
+    let load_result = tokio::task::spawn_blocking(move || {
+        online_vault_key::load(&dir, &vault_id, password.as_str())
+    })
+    .await;
+    let opened = match load_result {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => {
+            emit_vault_failure(service, sink, start_generation, vault_key_failure(&error), false);
+            return;
+        }
+        Err(_) => {
+            emit_vault_failure(service, sink, start_generation, VaultFailureKind::Other, false);
+            return;
+        }
+    };
+    if opened.header.origin != origin
+        || opened.header.username != username
+        || opened.header.vault_id != summary.vault_id
+    {
+        emit_vault_failure(service, sink, start_generation, VaultFailureKind::BindingMismatch, false);
+        return;
+    }
+    if opened.header.key_version != summary.key_version {
+        emit_vault_failure(service, sink, start_generation, VaultFailureKind::KeyVersionChanged, false);
+        return;
+    }
+    if service.session().status() != SessionStatus::VaultLocked
+        || service.session().generation() != start_generation
+    {
+        return;
+    }
+    let dek_for_cache = Zeroizing::new(*opened.dek);
+    let result = service
+        .unlock_vault_with_dek(opened.dek, summary.vault_id, summary.key_version)
+        .await;
+    match result {
+        Ok(report) => {
+            let expected = start_generation.saturating_add(1);
+            if service.session().status() != SessionStatus::Unlocked
+                || service.session().generation() != expected
+            {
+                return;
+            }
+            let _ = store_quick_unlock(
+                data_dir,
+                &origin,
+                username,
+                &summary.vault_id,
+                summary.key_version,
+                &dek_for_cache,
+            );
+            if service.session().status() != SessionStatus::Unlocked
+                || service.session().generation() != expected
+            {
+                return;
+            }
+            sink.emit(OnlineEvent::Opened {
+                generation: expected,
+                summary: OpenSummary::from_report(&report),
+            });
+        }
+        Err(error) => {
+            if !emit_restore_required(service, sink, &error)
+                && !vault_error_is_stale(&error)
+            {
+                emit_vault_failure(service, sink, start_generation, vault_failure_kind(&error), false);
+            }
+        }
+    }
+}
+
+async fn setup_vault_password(
+    service: &RemoteVaultService,
+    sink: &EventSink,
+    data_dir: &std::path::Path,
+    start_generation: u64,
+    username: &str,
+    password: Zeroizing<String>,
+) {
+    let Some(summary) = service.session().pending_vault_summary() else {
+        emit_vault_failure(service, sink, start_generation, VaultFailureKind::KeyFileMissing, true);
+        return;
+    };
+    if service.session().status() != SessionStatus::VaultLocked
+        || service.session().generation() != start_generation
+    {
+        return;
+    }
+    let origin = service.session().endpoint_origin().to_owned();
+    let vault_id = summary.vault_id;
+    let key_version = summary.key_version;
+    let keys = match service.derive_pending_vault_keys().await {
+        Ok(keys) => keys,
+        Err(error) => {
+            emit_vault_failure(service, sink, start_generation, vault_failure_kind(&error), true);
+            return;
+        }
+    };
+    if service.session().status() != SessionStatus::VaultLocked
+        || service.session().generation() != start_generation
+    {
+        return;
+    }
+    let dek_for_cache = keys.copy_dek();
+    let dek_for_file = keys.copy_dek();
+    let header = VaultKeyHeader {
+        origin: origin.clone(),
+        username: username.to_owned(),
+        vault_id,
+        key_version,
+    };
+    let dir = data_dir.to_path_buf();
+    let write_result = tokio::task::spawn_blocking(move || {
+        online_vault_key::store(&dir, &header, password.as_str(), &dek_for_file)
+    })
+    .await;
+    match write_result {
+        Ok(Ok(())) => {}
+        _ => {
+            emit_vault_failure(service, sink, start_generation, VaultFailureKind::KeyFileMissing, true);
+            return;
+        }
+    }
+    let result = service
+        .install_pending_vault_keys(keys, start_generation)
+        .await;
+    match result {
+        Ok(report) => {
+            let expected = start_generation.saturating_add(1);
+            if service.session().status() != SessionStatus::Unlocked
+                || service.session().generation() != expected
+            {
+                return;
+            }
+            let _ = store_quick_unlock(
+                data_dir,
+                &origin,
+                username,
+                &vault_id,
+                key_version,
+                &dek_for_cache,
+            );
+            if service.session().status() != SessionStatus::Unlocked
+                || service.session().generation() != expected
+            {
+                return;
+            }
+            sink.emit(OnlineEvent::Opened {
+                generation: expected,
+                summary: OpenSummary::from_report(&report),
+            });
+        }
+        Err(error) => {
+            if !emit_restore_required(service, sink, &error)
+                && !vault_error_is_stale(&error)
+            {
+                emit_vault_failure(service, sink, start_generation, vault_failure_kind(&error), true);
+            }
+        }
+    }
+}
+
+async fn unlock_vault_cached(
+    service: &RemoteVaultService,
+    sink: &EventSink,
+    data_dir: &std::path::Path,
+    start_generation: u64,
+    username: &str,
+) {
+    let Some(summary) = service.session().pending_vault_summary() else {
+        emit_vault_failure(service, sink, start_generation, VaultFailureKind::QuickUnlockUnavailable, false);
+        return;
+    };
+    if service.session().status() != SessionStatus::VaultLocked
+        || service.session().generation() != start_generation
+    {
+        return;
+    }
+    let origin = service.session().endpoint_origin().to_owned();
+    let vault_id = summary.vault_id;
+    let key_version = summary.key_version;
+    let dir = data_dir.to_path_buf();
+    let username_owned = username.to_owned();
+    let load_result = tokio::task::spawn_blocking(move || {
+        load_quick_unlock(&dir, &origin, &username_owned, &vault_id, key_version)
+    })
+    .await;
+    let dek = match load_result {
+        Ok(Ok(Some(dek))) => dek,
+        _ => {
+            let _ = clear_quick_unlock(data_dir, &vault_id);
+            emit_vault_failure(service, sink, start_generation, VaultFailureKind::QuickUnlockUnavailable, false);
+            return;
+        }
+    };
+    if service.session().status() != SessionStatus::VaultLocked
+        || service.session().generation() != start_generation
+    {
+        return;
+    }
+    match service
+        .unlock_vault_with_dek(dek, vault_id, key_version)
+        .await
+    {
+        Ok(report) => {
+            let expected = start_generation.saturating_add(1);
+            if service.session().status() != SessionStatus::Unlocked
+                || service.session().generation() != expected
+            {
+                return;
+            }
+            sink.emit(OnlineEvent::Opened {
+                generation: expected,
+                summary: OpenSummary::from_report(&report),
+            });
+        }
+        Err(error) => {
+            if !emit_restore_required(service, sink, &error)
+                && !vault_error_is_stale(&error)
+            {
+                emit_vault_failure(service, sink, start_generation, vault_failure_kind(&error), false);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reset_with_recovery(
+    service: &RemoteVaultService,
+    sink: &EventSink,
+    data_dir: &std::path::Path,
+    username: &str,
+    recovery_code: &[u8],
+    new_login_password: &str,
+    new_vault_password: Zeroizing<String>,
+    device_id: &str,
+    device_name: &str,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let origin = service.session().endpoint_origin().to_owned();
+    let client = service.session().client().clone();
+    let work = async {
+        let _ = tokio::time::timeout(LOGOUT_NETWORK_TIMEOUT, service.logout()).await;
+        pnb_client_core::reset_account_password_with_recovery(
+            &client,
+            username,
+            recovery_code,
+            new_login_password.as_bytes(),
+            device_id,
+            device_name,
+        )
+        .await
+    };
+    let result = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel) => return,
+        result = work => result,
+    };
+    if *cancel.borrow() {
+        return;
+    }
+    match result {
+        Ok(outcome) => {
+            let vault_id = outcome.vault_id();
+            let key_version = outcome.key_version();
+            let dek = outcome.copy_dek();
+            let header = VaultKeyHeader {
+                origin,
+                username: username.to_owned(),
+                vault_id,
+                key_version,
+            };
+            let dir = data_dir.to_path_buf();
+            let write_result = tokio::task::spawn_blocking(move || {
+                online_vault_key::store(&dir, &header, new_vault_password.as_str(), &dek)
+            })
+            .await;
+            let _ = clear_quick_unlock(data_dir, &vault_id);
+            if *cancel.borrow() {
+                return;
+            }
+            match write_result {
+                Ok(Ok(())) => sink.emit(OnlineEvent::RecoveryResetDone {
+                    generation: service.session().generation(),
+                }),
+                _ => sink.emit(OnlineEvent::RecoveryResetFailed {
+                    generation: service.session().generation(),
+                    kind: RecoveryResetFailureKind::Other,
+                    account_password_changed: true,
+                }),
+            }
+        }
+        Err(error) => {
+            if *cancel.borrow() {
+                return;
+            }
+            sink.emit(OnlineEvent::RecoveryResetFailed {
+                generation: service.session().generation(),
+                kind: recovery_reset_failure_kind(&error),
+                account_password_changed: false,
+            });
+        }
+    }
 }
 
 /// 打开系列命令的结果收口(登录与缓存解锁共用)。

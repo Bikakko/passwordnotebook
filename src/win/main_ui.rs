@@ -25,8 +25,8 @@ use super::tokens::*;
 use super::ui;
 use super::ui::{scale, unscale};
 use super::{
-    clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_online,
-    dlg_online_register, dlg_recovery, dlg_settings, dlg_taxonomy, dlg_transfer, dpapi, hello,
+    clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_online_register,
+    dlg_online_recovery, dlg_recovery, dlg_settings, dlg_taxonomy, dlg_transfer, dpapi, hello,
     idle, listview_select,
 };
 
@@ -70,6 +70,31 @@ const ID_UNLOCK_ERROR: usize = 2013;
 pub const ID_ONLINE_BTN: usize = 2014;
 /// 解锁页「创建在线账号…」入口。
 pub const ID_ONLINE_REGISTER_BTN: usize = 2015;
+
+// 在线登录页控件(账号历史下拉、密码、记住密码、自动登录、服务器地址)。
+const ID_ONLINE_ACCOUNT_LABEL: usize = 2401;
+pub const ID_ONLINE_ACCOUNT: usize = 2402;
+const ID_ONLINE_PW_LABEL: usize = 2403;
+pub const ID_ONLINE_PW: usize = 2404;
+const ID_ONLINE_SHOW: usize = 2405;
+const ID_ONLINE_REMEMBER: usize = 2406;
+const ID_ONLINE_AUTO_LOGIN: usize = 2407;
+const ID_ONLINE_SERVER_LABEL: usize = 2408;
+pub const ID_ONLINE_SERVER: usize = 2409;
+const ID_ONLINE_RECOVERY_BTN: usize = 2410;
+// 在线密码库解锁页(二级密码 / 新设备设置 / Windows Hello / 登出)。
+const ID_VAULT_ACCOUNT_LABEL: usize = 2420;
+const ID_VAULT_PW_LABEL: usize = 2422;
+pub const ID_VAULT_PW: usize = 2423;
+const ID_VAULT_PW2_LABEL: usize = 2424;
+pub const ID_VAULT_PW2: usize = 2425;
+const ID_VAULT_SHOW: usize = 2426;
+pub const ID_VAULT_UNLOCK_BTN: usize = 2427;
+pub const ID_VAULT_HELLO_BTN: usize = 2428;
+pub const ID_VAULT_RECOVERY_BTN: usize = 2429;
+pub const ID_VAULT_LOGOUT_BTN: usize = 2430;
+/// 主界面工具栏「登出」按钮(在线版专属)。
+const ID_LOGOUT_BTN: usize = 2431;
 
 const ID_CREATE_TITLE: usize = 2101;
 const ID_CREATE_HINT: usize = 2102;
@@ -140,6 +165,8 @@ const TIMER_IDLE: usize = 3;
 const TIMER_HELLO: usize = 4;
 /// 一次性短定时器:等后台的 Hello 可用性检测出结果,刷新按钮后即停。
 const TIMER_HELLO_PROBE: usize = 5;
+/// 在线密码库解锁页的 Windows Hello 轮询定时器。
+const TIMER_ONLINE_HELLO: usize = 6;
 const TIMER_IDLE_PERIOD: u32 = 5000;
 
 /// `OpenClipboard` 被占用时,到期清空最多再重试这么多拍(每秒一拍)。
@@ -180,6 +207,28 @@ pub struct MainUi {
     /// 解锁页「创建在线账号…」:走后台桥注册并自动登录。
     pub online_register_btn: HWND,
     pub unlock_error: HWND,
+    // 在线账号登录页控件。
+    pub online_account_label: HWND,
+    pub online_account: HWND,
+    pub online_pw_label: HWND,
+    pub online_pw: HWND,
+    pub online_show: HWND,
+    pub online_remember: HWND,
+    pub online_auto_login: HWND,
+    pub online_server_label: HWND,
+    pub online_server: HWND,
+    pub online_recovery_btn: HWND,
+    // 在线密码库解锁页控件。
+    pub vault_account_label: HWND,
+    pub vault_pw_label: HWND,
+    pub vault_pw: HWND,
+    pub vault_pw2_label: HWND,
+    pub vault_pw2: HWND,
+    pub vault_show: HWND,
+    pub vault_unlock_btn: HWND,
+    pub vault_hello_btn: HWND,
+    pub vault_recovery_btn: HWND,
+    pub vault_logout_btn: HWND,
 
     pub create_title: HWND,
     pub create_hint: HWND,
@@ -205,6 +254,7 @@ pub struct MainUi {
     pub fav_only_btn: HWND,
     pub settings_btn: HWND,
     pub lock_btn: HWND,
+    pub logout_btn: HWND,
     pub search: HWND,
     /// 搜索框左侧的放大镜图标。
     pub search_icon: HWND,
@@ -290,6 +340,26 @@ impl MainUi {
             online_btn: zero,
             online_register_btn: zero,
             unlock_error: zero,
+            online_account_label: zero,
+            online_account: zero,
+            online_pw_label: zero,
+            online_pw: zero,
+            online_show: zero,
+            online_remember: zero,
+            online_auto_login: zero,
+            online_server_label: zero,
+            online_server: zero,
+            online_recovery_btn: zero,
+            vault_account_label: zero,
+            vault_pw_label: zero,
+            vault_pw: zero,
+            vault_pw2_label: zero,
+            vault_pw2: zero,
+            vault_show: zero,
+            vault_unlock_btn: zero,
+            vault_hello_btn: zero,
+            vault_recovery_btn: zero,
+            vault_logout_btn: zero,
             create_title: zero,
             create_hint: zero,
             create_path_label: zero,
@@ -310,6 +380,7 @@ impl MainUi {
             fav_only_btn: zero,
             settings_btn: zero,
             lock_btn: zero,
+            logout_btn: zero,
             search: zero,
             search_icon: zero,
             cat_tabs: zero,
@@ -359,11 +430,17 @@ const ALL_CONTROL_IDS: &[usize] = &[
     ID_UNLOCK_TITLE, ID_UNLOCK_HINT, ID_UNLOCK_PATH_LABEL, ID_UNLOCK_PATH, ID_UNLOCK_PW_LABEL,
     ID_UNLOCK_PW, ID_UNLOCK_SHOW, ID_UNLOCK_BTN, ID_HELLO_BTN, ID_FORGOT_BTN, ID_GOTO_CREATE_BTN,
     ID_ONLINE_BTN, ID_ONLINE_REGISTER_BTN, ID_UNLOCK_ERROR,
+    ID_ONLINE_ACCOUNT_LABEL, ID_ONLINE_ACCOUNT, ID_ONLINE_PW_LABEL, ID_ONLINE_PW,
+    ID_ONLINE_SHOW, ID_ONLINE_REMEMBER, ID_ONLINE_AUTO_LOGIN, ID_ONLINE_SERVER_LABEL,
+    ID_ONLINE_SERVER, ID_ONLINE_RECOVERY_BTN,
+    ID_VAULT_ACCOUNT_LABEL, ID_VAULT_PW_LABEL, ID_VAULT_PW,
+    ID_VAULT_PW2_LABEL, ID_VAULT_PW2, ID_VAULT_SHOW, ID_VAULT_UNLOCK_BTN,
+    ID_VAULT_HELLO_BTN, ID_VAULT_RECOVERY_BTN, ID_VAULT_LOGOUT_BTN,
     ID_CREATE_TITLE, ID_CREATE_HINT, ID_CREATE_PATH_LABEL, ID_CREATE_PATH, ID_CREATE_PW_LABEL,
     ID_CREATE_PW, ID_CREATE_SHOW, ID_CREATE_PW2_LABEL, ID_CREATE_PW2, ID_CREATE_STRENGTH,
     ID_CREATE_BTN, ID_CREATE_ERROR,
     ID_GEN_BTN, ID_BIN_BTN, ID_TAXONOMY_BTN, ID_TRANSFER_BTN, ID_FAV_ONLY_BTN, ID_NEW_BTN,
-    ID_SETTINGS_BTN, ID_LOCK_BTN,
+    ID_SETTINGS_BTN, ID_LOCK_BTN, ID_LOGOUT_BTN,
     ID_SEARCH, ID_CAT_TABS, ID_TAG_LABEL, ID_TAG_LIST, ID_LIST, ID_SORT_COMBO,
     ID_STATUS, ID_EMPTY_HINT,
     ID_BIN_TITLE, ID_BIN_LIST, ID_BIN_RESTORE_BTN, ID_BIN_PURGE_BTN,
@@ -555,6 +632,51 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.online_register_btn = button(hwnd, "创建在线账号…", BS_PUSHBUTTON, ID_ONLINE_REGISTER_BTN);
     s.unlock_error = text(hwnd, "", ID_UNLOCK_ERROR);
 
+    // 在线登录页(类似 QQ 登录:账号在上、密码在下)。
+    s.online_account_label = text(hwnd, "账号", ID_ONLINE_ACCOUNT_LABEL);
+    s.online_account = ui::create_window(
+        "COMBOBOX",
+        "",
+        WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN,
+        0,
+        hwnd,
+        ID_ONLINE_ACCOUNT,
+        0,
+        0,
+        10,
+        10,
+    );
+    s.online_pw_label = text(hwnd, "登录密码", ID_ONLINE_PW_LABEL);
+    s.online_pw = edit(hwnd, ES_PASSWORD, ID_ONLINE_PW);
+    ui::block_sensitive_copy(s.online_pw);
+    ui::disable_ime(s.online_pw);
+    ui::set_password_char(s.online_pw, Some(MASK_CHAR));
+    s.online_show = checkbox(hwnd, "显示密码", ID_ONLINE_SHOW);
+    s.online_remember = checkbox(hwnd, "记住密码", ID_ONLINE_REMEMBER);
+    s.online_auto_login = checkbox(hwnd, "自动登录", ID_ONLINE_AUTO_LOGIN);
+    s.online_server_label = text(hwnd, "服务器地址", ID_ONLINE_SERVER_LABEL);
+    s.online_server = edit(hwnd, ES_AUTOHSCROLL, ID_ONLINE_SERVER);
+    s.online_recovery_btn = button(hwnd, "使用恢复码重置…", BS_PUSHBUTTON, ID_ONLINE_RECOVERY_BTN);
+
+    // 在线密码库解锁页(二级密码 / 新设备设置 / Windows Hello)。
+    s.vault_account_label = text(hwnd, "", ID_VAULT_ACCOUNT_LABEL);
+    s.vault_pw_label = text(hwnd, "密码库解锁密码", ID_VAULT_PW_LABEL);
+    s.vault_pw = edit(hwnd, ES_PASSWORD, ID_VAULT_PW);
+    ui::block_sensitive_copy(s.vault_pw);
+    ui::disable_ime(s.vault_pw);
+    ui::set_password_char(s.vault_pw, Some(MASK_CHAR));
+    s.vault_pw2_label = text(hwnd, "确认密码库解锁密码", ID_VAULT_PW2_LABEL);
+    s.vault_pw2 = edit(hwnd, ES_PASSWORD, ID_VAULT_PW2);
+    ui::block_sensitive_copy(s.vault_pw2);
+    ui::disable_ime(s.vault_pw2);
+    ui::set_password_char(s.vault_pw2, Some(MASK_CHAR));
+    s.vault_show = checkbox(hwnd, "显示密码", ID_VAULT_SHOW);
+    s.vault_unlock_btn =
+        ui::accent_button(hwnd, "解锁密码库", BS_DEFPUSHBUTTON, ID_VAULT_UNLOCK_BTN, (0, 0, 10, 10));
+    s.vault_hello_btn = button(hwnd, "使用 Windows Hello 解锁", BS_PUSHBUTTON, ID_VAULT_HELLO_BTN);
+    s.vault_recovery_btn = button(hwnd, "使用恢复码重置…", BS_PUSHBUTTON, ID_VAULT_RECOVERY_BTN);
+    s.vault_logout_btn = button(hwnd, "登出 / 切换账号", BS_PUSHBUTTON, ID_VAULT_LOGOUT_BTN);
+
     s.create_title = text(hwnd, "创建新密码本", ID_CREATE_TITLE);
     s.create_hint = text(
         hwnd,
@@ -587,6 +709,7 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.fav_only_btn = button(hwnd, FAV_ONLY_LABEL, BS_AUTOCHECKBOX, ID_FAV_ONLY_BTN);
     s.settings_btn = button(hwnd, "设置", BS_PUSHBUTTON, ID_SETTINGS_BTN);
     s.lock_btn = button(hwnd, "锁定", BS_PUSHBUTTON, ID_LOCK_BTN);
+    s.logout_btn = button(hwnd, "登出", BS_PUSHBUTTON, ID_LOGOUT_BTN);
     s.search = edit(hwnd, ES_AUTOHSCROLL, ID_SEARCH);
     ui::set_cue_banner(s.search, "搜索标题、用户名、网址…");
     s.search_icon = ui::create_window(
@@ -672,17 +795,15 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
 
     // 可用性检测要问系统、可能要几百毫秒:放后台跑,先让窗口正常起来;
     // 结果就绪后由 TIMER_HELLO_PROBE 刷新 Hello 按钮的可见性。
-    // 在线版没有本地 Hello 解锁入口,不做这项探测。
-    if !super::ONLINE_CLIENT {
-        hello::probe_availability();
-        st(hwnd).hello_available = hello::availability().unwrap_or(false);
-        ui::set_timer(hwnd, TIMER_HELLO_PROBE, 200);
-    } else {
-        st(hwnd).hello_available = false;
-    }
+    hello::probe_availability();
+    st(hwnd).hello_available = hello::availability().unwrap_or(false);
+    ui::set_timer(hwnd, TIMER_HELLO_PROBE, 200);
 
     ui::set_timer(hwnd, TIMER_IDLE, TIMER_IDLE_PERIOD);
 
+    if super::ONLINE_CLIENT {
+        populate_online_login_form(hwnd);
+    }
     refresh_all(hwnd);
     apply_mode(hwnd);
 }
@@ -690,22 +811,113 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
 // ---------- 形态切换 ----------
 
 pub fn apply_mode(hwnd: HWND) {
-    let mode = app::state().mode;
     let online_client = super::ONLINE_CLIENT;
+    let (
+        mode,
+        online_stage,
+        online_login_stage,
+        online_vault_stage,
+        vault_setup,
+        vault_unavailable,
+        account_username,
+        account_server,
+    ) = {
+        let state = app::state();
+        let mode = state.mode;
+        let unlock = mode == Mode::Unlock;
+        let online_stage = if online_client
+            && unlock
+            && !state.online_state.active
+            && !state.vault.is_unlocked()
+        {
+            Some(state.online_state.stage())
+        } else {
+            None
+        };
+        let online_login_stage =
+            online_stage == Some(crate::win::online::state::OnlineStage::Login);
+        let online_vault_stage = matches!(
+            online_stage,
+            Some(
+                crate::win::online::state::OnlineStage::VaultLocked
+                    | crate::win::online::state::OnlineStage::VaultSetup
+            )
+        );
+        let vault_setup = online_vault_stage
+            && state.online_state.vault_setup
+            && !state.online_state.vault_setup_unavailable;
+        let vault_unavailable =
+            online_vault_stage && state.online_state.vault_setup_unavailable;
+        (
+            mode,
+            online_stage,
+            online_login_stage,
+            online_vault_stage,
+            vault_setup,
+            vault_unavailable,
+            state.online_state.account_username.clone(),
+            state.online_state.account_server.clone(),
+        )
+    };
 
     let unlock = mode == Mode::Unlock;
     let create = mode == Mode::Create && !online_client;
     let main = mode == Mode::Unlocked;
     let bin = mode == Mode::Bin;
 
-    // 先拷出句柄与状态布尔,避免跨 `set_visible`/`set_text`/`layout` 等会同步派发消息
-    // 或再次调用 `st(hwnd)` 的操作长期持有 `&mut MainUi`。
+    let online_busy = crate::win::online::session::login_busy();
+    let hello_pending = ONLINE_HELLO_PENDING.with(std::cell::Cell::get);
+    let ui_busy = online_busy || hello_pending;
+    let quick_unlock = crate::win::online::session::quick_unlock_available();
+    let account_label = if online_vault_stage {
+        format!("账号：{account_username} @ {account_server}")
+    } else {
+        String::new()
+    };
+    let local_title = if online_client {
+        "在线密码本"
+    } else {
+        "解锁密码本"
+    };
+    let local_hint = if online_client {
+        "登录在线账号以同步你的密码本。\n首次使用请创建在线账号。"
+    } else {
+        "输入登录密码解锁。"
+    };
+    let (title_text, hint_text) = if online_client && unlock {
+        match online_stage {
+            Some(crate::win::online::state::OnlineStage::Login) => (local_title, local_hint),
+            Some(crate::win::online::state::OnlineStage::VaultSetup) => {
+                if vault_unavailable {
+                    (
+                        "无法解锁密码库",
+                        "本地密码库解锁密钥不存在，请退出登录后重新登录。",
+                    )
+                } else {
+                    (
+                        "设置密码库解锁密码",
+                        "首次在本设备登录，需要设置本机密码库解锁密码（与账号登录密码不同）。\n恢复码可重置登录密码与解锁密码。",
+                    )
+                }
+            }
+            Some(crate::win::online::state::OnlineStage::VaultLocked) => (
+                "解锁密码库",
+                "输入本机密码库解锁密码，或使用 Windows Hello 解锁。",
+            ),
+            None => (local_title, local_hint),
+        }
+    } else {
+        (local_title, local_hint)
+    };
+
+    // 先拷出句柄与状态布尔,避免跨 set_visible/set_text/layout 等可能重入的消息。
     let (
         unlock_common,
         unlock_local,
         goto_create_btn,
         create_ctls,
         main_ctls,
+        logout_btn,
         taxonomy_btn,
         transfer_btn,
         settings_btn,
@@ -718,8 +930,6 @@ pub fn apply_mode(hwnd: HWND) {
         bin_empty_icon,
         bin_rows_empty,
         hello_btn,
-        online_btn,
-        online_register_btn,
         unlock_btn,
         forgot_btn,
         create_btn,
@@ -730,6 +940,21 @@ pub fn apply_mode(hwnd: HWND) {
         create_pw,
         list,
         bin_list,
+        online_login_ctls,
+        online_editable,
+        online_account,
+        vault_ctls,
+        vault_account_label,
+        vault_pw_label,
+        vault_pw,
+        vault_pw2_label,
+        vault_pw2,
+        vault_show,
+        vault_unlock_btn,
+        vault_hello_btn,
+        vault_recovery_btn,
+        vault_logout_btn,
+        online_btn,
     ) = {
         let s = st(hwnd);
         (
@@ -748,6 +973,7 @@ pub fn apply_mode(hwnd: HWND) {
                 s.new_btn, s.gen_btn, s.bin_btn, s.lock_btn, s.search, s.cat_tabs,
                 s.fav_only_btn, s.tag_label, s.tag_list, s.list, s.sort_combo, s.status,
             ],
+            s.logout_btn,
             s.taxonomy_btn,
             s.transfer_btn,
             s.settings_btn,
@@ -763,8 +989,6 @@ pub fn apply_mode(hwnd: HWND) {
             s.bin_empty_icon,
             s.bin_rows.is_empty(),
             s.hello_btn,
-            s.online_btn,
-            s.online_register_btn,
             s.unlock_btn,
             s.forgot_btn,
             s.create_btn,
@@ -775,20 +999,70 @@ pub fn apply_mode(hwnd: HWND) {
             s.create_pw,
             s.list,
             s.bin_list,
+            [
+                s.online_account_label,
+                s.online_account,
+                s.online_pw_label,
+                s.online_pw,
+                s.online_show,
+                s.online_remember,
+                s.online_auto_login,
+                s.online_server_label,
+                s.online_server,
+                s.online_btn,
+                s.online_register_btn,
+                s.online_recovery_btn,
+            ],
+            [
+                s.online_account,
+                s.online_pw,
+                s.online_show,
+                s.online_remember,
+                s.online_auto_login,
+                s.online_server,
+                s.online_btn,
+                s.online_register_btn,
+                s.online_recovery_btn,
+            ],
+            s.online_account,
+            [
+                s.vault_account_label,
+                s.vault_pw_label,
+                s.vault_pw,
+                s.vault_pw2_label,
+                s.vault_pw2,
+                s.vault_show,
+                s.vault_unlock_btn,
+                s.vault_hello_btn,
+                s.vault_recovery_btn,
+                s.vault_logout_btn,
+            ],
+            s.vault_account_label,
+            s.vault_pw_label,
+            s.vault_pw,
+            s.vault_pw2_label,
+            s.vault_pw2,
+            s.vault_show,
+            s.vault_unlock_btn,
+            s.vault_hello_btn,
+            s.vault_recovery_btn,
+            s.vault_logout_btn,
+            s.online_btn,
         )
     };
 
     for c in unlock_common {
         ui::set_visible(c, unlock);
     }
-    // 在线版解锁页只显示在线登录/创建账号入口,不显示本地密码本路径、密码解锁、
-    // 找回、Hello 与创建新密码本入口。
+    let title_ctl = st(hwnd).unlock_title;
+    let hint_ctl = st(hwnd).unlock_hint;
+    ui::set_text(title_ctl, title_text);
+    ui::set_text(hint_ctl, hint_text);
+    // 在线版解锁页不显示本地密码本路径、密码解锁、找回、Hello 与创建新密码本入口。
     for c in unlock_local {
         ui::set_visible(c, unlock && !online_client);
     }
 
-    // 「创建新密码本」只在本地版且数据库文件确实不在时才有意义。文件在时点进去、
-    // 把表单填完也会被 create_vault 以「数据库已存在」挡回来,是条死路。
     ui::set_visible(goto_create_btn, unlock && !online_client && !crate::paths::vault_exists());
     for c in create_ctls {
         ui::set_visible(c, create);
@@ -796,27 +1070,82 @@ pub fn apply_mode(hwnd: HWND) {
     for c in main_ctls {
         ui::set_visible(c, main);
     }
-    // 分类与标签管理、导入/导出与设置目前是本地库专属能力,在线版隐藏入口并拦截命令
-    // (在线版新增分类/标签仍可通过页签与标签列表右键菜单完成)。
+    ui::set_visible(logout_btn, main && online_client);
     ui::set_visible(taxonomy_btn, main && !online_client);
     ui::set_visible(transfer_btn, main && !online_client);
     ui::set_visible(settings_btn, main && !online_client);
-    // 没有图标字体(系统缺 Segoe Fluent/MDL2)时放大镜会画出方框:
-    // 宁可只隐藏它,也别在搜索框前留一个乱码。布局里同时把搜索框贴回左缘。
     ui::set_visible(search_icon, main && !app::state().font_icon_sm.is_invalid());
     for c in bin_ctls {
         ui::set_visible(c, bin);
     }
-    // 空状态跟着数据走,不能按形态无条件显示:apply_mode 总是在 refresh_* 之后调用,
-    // 无条件显示会把 refresh_* 刚算好的结论覆盖掉(列表里明明有条目却盖着「还没有条目」)。
     show_empty_state(empty_hint, empty_icon, main && rows_empty);
     show_empty_state(bin_empty_hint, bin_empty_icon, bin && bin_rows_empty);
 
-    // Windows Hello 按钮只在本地版解锁界面出现(且要有可用的免密缓存)。
-    // 注意:必须在**所有**形态下显式设置它 —— 只写 `if unlock` 的话,
-    // 从解锁界面切走时它会保持可见,一路带到密码管理界面上。
-    // 在线登录在途时互斥本地解锁/新建/找回入口,避免两边同时解锁互相覆盖。
-    let online_busy = crate::win::online::session::login_busy();
+    // 在线登录页控件。
+    for c in online_login_ctls {
+        ui::set_visible(c, online_login_stage);
+    }
+    for c in online_editable {
+        ui::enable(c, online_login_stage && !ui_busy);
+    }
+    if online_login_stage {
+        ui::set_text(online_btn, "登录");
+    }
+
+    // 在线密码库解锁页控件。
+    for c in vault_ctls {
+        ui::set_visible(c, online_vault_stage);
+    }
+    if online_vault_stage {
+        ui::set_text(vault_account_label, &account_label);
+        ui::set_text(
+            vault_pw_label,
+            if vault_setup {
+                "设置密码库解锁密码"
+            } else {
+                "密码库解锁密码"
+            },
+        );
+        let show_password_fields = !vault_unavailable;
+        ui::set_visible(vault_pw_label, show_password_fields);
+        ui::set_visible(vault_pw, show_password_fields);
+        ui::set_visible(vault_show, show_password_fields);
+        ui::set_visible(vault_pw2_label, vault_setup && show_password_fields);
+        ui::set_visible(vault_pw2, vault_setup && show_password_fields);
+        ui::set_visible(vault_unlock_btn, show_password_fields);
+        let hello_visible = !vault_setup
+            && show_password_fields
+            && hello_available
+            && quick_unlock;
+        ui::set_visible(vault_hello_btn, hello_visible);
+        ui::set_text(
+            vault_unlock_btn,
+            if vault_setup {
+                "设置并进入密码库"
+            } else {
+                "解锁密码库"
+            },
+        );
+        let editable = !ui_busy;
+        ui::enable(vault_pw, editable);
+        ui::enable(vault_pw2, editable);
+        ui::enable(vault_show, editable);
+        ui::enable(vault_unlock_btn, editable);
+        ui::enable(vault_hello_btn, editable);
+        ui::enable(vault_recovery_btn, editable);
+        ui::enable(vault_logout_btn, editable);
+        if !hello_visible {
+            ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+            hello::cancel();
+            ONLINE_HELLO_PENDING.with(|c| c.set(false));
+        }
+    } else {
+        ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+        hello::cancel();
+        ONLINE_HELLO_PENDING.with(|c| c.set(false));
+    }
+
+    // 本地版 Windows Hello 按钮。
     ui::enable(unlock_btn, !online_busy);
     ui::enable(forgot_btn, !online_busy);
     ui::enable(goto_create_btn, !online_busy);
@@ -829,22 +1158,12 @@ pub fn apply_mode(hwnd: HWND) {
     } else {
         ui::set_visible(hello_btn, false);
         if !unlock || online_client {
-            // 顺带把可能还在轮询的 Hello 验证停掉,别让它跨形态继续生效。
             ui::kill_timer(hwnd, TIMER_HELLO);
             hello::cancel();
             st(hwnd).pending_hello_dek = None;
         }
     }
 
-    // 在线登录/注册入口只在解锁界面出现,且在线操作进行中/已登录时隐藏:
-    // 没有桥、上一次操作失败或已锁定(busy 与 active 均为假)时放出来,
-    // 让用户能重试、注册或换服务器。
-    let online_entry = unlock && !online_busy && !app::state().online_state.active;
-    ui::set_visible(online_btn, online_entry);
-    ui::set_visible(online_register_btn, online_entry);
-
-    // 数据库位置只读显示。正常情况下只给文件名,避免界面上出现绝对路径。
-    // 在线版不展示本地 data.pkk 路径,也不读取它。
     if !online_client {
         let display = crate::paths::vault_display_path();
         ui::set_text(unlock_path, &display);
@@ -854,11 +1173,12 @@ pub fn apply_mode(hwnd: HWND) {
     ui::set_text(hwnd, &super::app_title());
     layout(hwnd);
 
-    // 进入解锁界面时把焦点放到主要入口。
     if unlock {
         if online_client {
-            if online_entry {
-                ui::set_focus(online_btn);
+            if online_login_stage && !ui_busy {
+                ui::set_focus(online_account);
+            } else if online_vault_stage && !ui_busy && !vault_unavailable {
+                ui::set_focus(vault_pw);
             } else {
                 ui::set_focus(hwnd);
             }
@@ -902,6 +1222,115 @@ struct FormControls {
     pw2: HWND,
 }
 
+struct OnlineFormControls {
+    title: HWND,
+    hint: HWND,
+    error: HWND,
+    account_label: HWND,
+    account: HWND,
+    pw_label: HWND,
+    pw: HWND,
+    show: HWND,
+    remember: HWND,
+    auto_login: HWND,
+    server_label: HWND,
+    server: HWND,
+    online_btn: HWND,
+    online_register_btn: HWND,
+    online_recovery_btn: HWND,
+    vault_account_label: HWND,
+    vault_pw_label: HWND,
+    vault_pw: HWND,
+    vault_pw2_label: HWND,
+    vault_pw2: HWND,
+    vault_show: HWND,
+    vault_unlock_btn: HWND,
+    vault_hello_btn: HWND,
+    vault_recovery_btn: HWND,
+    vault_logout_btn: HWND,
+}
+
+fn layout_online_login(c: &OnlineFormControls, x: i32, mut y: i32, w: i32) {
+    let label_h = scale(18);
+    let field_h = scale(28);
+    ui::move_to(c.title, x, y, w, scale(30));
+    y += scale(36);
+    ui::move_to(c.hint, x, y, w, scale(44));
+    y += scale(52);
+    ui::move_to(c.account_label, x, y, w, label_h);
+    y += label_h + scale(2);
+    // 组合框高度包含下拉列表区域。
+    ui::move_to(c.account, x, y, w, scale(150));
+    y += scale(36);
+    ui::move_to(c.pw_label, x, y, w, label_h);
+    y += label_h + scale(2);
+    ui::move_to(c.pw, x, y, w, field_h);
+    y += field_h + scale(6);
+    ui::move_to(c.show, x, y, scale(140), scale(22));
+    y += scale(24);
+    ui::move_to(c.remember, x, y, scale(140), scale(22));
+    ui::move_to(c.auto_login, x + scale(150), y, scale(140), scale(22));
+    y += scale(28);
+    ui::move_to(c.server_label, x, y, w, label_h);
+    y += label_h + scale(2);
+    ui::move_to(c.server, x, y, w, field_h);
+    y += field_h + scale(10);
+    ui::move_to(c.online_btn, x, y, scale(150), scale(34));
+    ui::move_to(c.online_register_btn, x + scale(158), y, scale(150), scale(34));
+    y += scale(42);
+    ui::move_to(c.online_recovery_btn, x, y, scale(200), scale(28));
+    y += scale(38);
+    ui::move_to(c.error, x, y, w, scale(44));
+}
+
+fn layout_online_vault(
+    c: &OnlineFormControls,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    setup: bool,
+    unavailable: bool,
+) {
+    let label_h = scale(20);
+    let field_h = scale(30);
+    ui::move_to(c.title, x, y, w, scale(32));
+    y += scale(42);
+    ui::move_to(c.hint, x, y, w, scale(56));
+    y += scale(66);
+    ui::move_to(c.vault_account_label, x, y, w, scale(22));
+    y += scale(30);
+    if !unavailable {
+        ui::move_to(c.vault_pw_label, x, y, w, label_h);
+        y += label_h + scale(4);
+        ui::move_to(c.vault_pw, x, y, w, field_h);
+        y += field_h + scale(8);
+        ui::move_to(c.vault_show, x, y, scale(140), scale(24));
+        y += scale(32);
+        if setup {
+            ui::move_to(c.vault_pw2_label, x, y, w, label_h);
+            y += label_h + scale(4);
+            ui::move_to(c.vault_pw2, x, y, w, field_h);
+            y += field_h + scale(14);
+        }
+    }
+    if !unavailable {
+        if w >= scale(420) {
+            ui::move_to(c.vault_unlock_btn, x, y, scale(170), scale(36));
+            ui::move_to(c.vault_hello_btn, x + scale(186), y, scale(220), scale(36));
+            y += scale(44);
+        } else {
+            ui::move_to(c.vault_unlock_btn, x, y, scale(170), scale(36));
+            y += scale(42);
+            ui::move_to(c.vault_hello_btn, x, y, scale(220), scale(36));
+            y += scale(44);
+        }
+    }
+    ui::move_to(c.vault_recovery_btn, x, y, scale(150), scale(30));
+    ui::move_to(c.vault_logout_btn, x + scale(158), y, scale(150), scale(30));
+    y += scale(40);
+    ui::move_to(c.error, x, y, w, scale(56));
+}
+
 fn layout_inner(hwnd: HWND) {
     let (cw, ch) = ui::client_size(hwnd);
 
@@ -919,6 +1348,78 @@ fn layout_inner(hwnd: HWND) {
     // STATIC 的 WM_PAINT 会向父窗口发 WM_CTLCOLORSTATIC → on_ctlcolor_static
     // 再次 st(hwnd);设列宽也会同步回发 WM_NOTIFY。持有 &mut MainUi 跨过这些
     // 调用会形成别名,所以统一先完成快照。
+    if super::ONLINE_CLIENT && mode == Mode::Unlock {
+        let online_layout = {
+            let state = app::state();
+            if !state.vault.is_unlocked() && !state.online_state.active {
+                Some((
+                    state.online_state.stage(),
+                    state.online_state.vault_setup
+                        && !state.online_state.vault_setup_unavailable,
+                    state.online_state.vault_setup_unavailable,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((stage, setup, unavailable)) = online_layout {
+            let controls = {
+                let s = st(hwnd);
+                OnlineFormControls {
+                    title: s.unlock_title,
+                    hint: s.unlock_hint,
+                    error: s.unlock_error,
+                    account_label: s.online_account_label,
+                    account: s.online_account,
+                    pw_label: s.online_pw_label,
+                    pw: s.online_pw,
+                    show: s.online_show,
+                    remember: s.online_remember,
+                    auto_login: s.online_auto_login,
+                    server_label: s.online_server_label,
+                    server: s.online_server,
+                    online_btn: s.online_btn,
+                    online_register_btn: s.online_register_btn,
+                    online_recovery_btn: s.online_recovery_btn,
+                    vault_account_label: s.vault_account_label,
+                    vault_pw_label: s.vault_pw_label,
+                    vault_pw: s.vault_pw,
+                    vault_pw2_label: s.vault_pw2_label,
+                    vault_pw2: s.vault_pw2,
+                    vault_show: s.vault_show,
+                    vault_unlock_btn: s.vault_unlock_btn,
+                    vault_hello_btn: s.vault_hello_btn,
+                    vault_recovery_btn: s.vault_recovery_btn,
+                    vault_logout_btn: s.vault_logout_btn,
+                }
+            };
+            let content_h = match stage {
+                crate::win::online::state::OnlineStage::Login => 450,
+                _ if setup && !unavailable => 480,
+                _ => 400,
+            };
+            let panel_w = scale(520).min((cw - scale(48)).max(scale(320)));
+            let x = ((cw - panel_w) / 2).max(scale(16));
+            let top = ((ch - scale(content_h)) / 2).clamp(scale(16), scale(140));
+            match stage {
+                crate::win::online::state::OnlineStage::Login => {
+                    layout_online_login(&controls, x, top, panel_w);
+                }
+                _ => {
+                    layout_online_vault(
+                        &controls,
+                        x,
+                        top,
+                        panel_w,
+                        setup && !unavailable,
+                        unavailable,
+                    );
+                }
+            }
+            return;
+        }
+    }
+
     if mode == Mode::Unlock || mode == Mode::Create {
         let create = mode == Mode::Create;
         let controls = {
@@ -1046,6 +1547,7 @@ fn layout_inner(hwnd: HWND) {
         taxonomy_btn,
         transfer_btn,
         lock_btn,
+        logout_btn,
         settings_btn,
         sort_combo,
         search_icon,
@@ -1067,6 +1569,7 @@ fn layout_inner(hwnd: HWND) {
             s.taxonomy_btn,
             s.transfer_btn,
             s.lock_btn,
+            s.logout_btn,
             s.settings_btn,
             s.sort_combo,
             s.search_icon,
@@ -1104,7 +1607,8 @@ fn layout_inner(hwnd: HWND) {
     // 排序下拉紧贴锁定按钮左侧。
     let sort_w = scale(140);
     let sort_x = if super::ONLINE_CLIENT {
-        right - sort_w - scale(16)
+        ui::move_to(logout_btn, right - btn_w - gap, margin, btn_w, btn_h);
+        right - btn_w * 2 - gap * 2 - sort_w - scale(16)
     } else {
         ui::move_to(settings_btn, right - btn_w - gap, margin, btn_w, btn_h);
         right - btn_w - gap - sort_w - scale(16)
@@ -1885,10 +2389,17 @@ fn is_unlocked_mode() -> bool {
 
 /// 模态对话框关闭并重新启用主窗口后,若库已在对话框期间被锁,把焦点还给解锁密码框。
 pub(crate) fn restore_focus_after_modal(owner: HWND) {
-    let state = app::state();
-    if owner == state.main && state.mode == Mode::Unlock && !state.vault.is_unlocked() {
+    let (same_window, needs_focus, online_active) = {
+        let state = app::state();
+        (
+            owner == state.main,
+            state.mode == Mode::Unlock && !state.vault.is_unlocked(),
+            state.online_state.active,
+        )
+    };
+    if same_window && needs_focus {
         if super::ONLINE_CLIENT {
-            if !crate::win::online::session::login_busy() && !state.online_state.active {
+            if !crate::win::online::session::login_busy() && !online_active {
                 ui::set_focus(st(owner).online_btn);
             }
         } else {
@@ -1922,8 +2433,44 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
                 after_unlock(hwnd);
             }
         }
+        ID_ONLINE_SHOW if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            let s = st(hwnd);
+            let reveal = ui::is_checked(s.online_show);
+            ui::set_password_char(s.online_pw, if reveal { None } else { Some(MASK_CHAR) });
+        }
+        ID_ONLINE_ACCOUNT if code == CBN_SELCHANGE && super::ONLINE_CLIENT => {
+            online_account_selected(hwnd);
+        }
+        ID_ONLINE_ACCOUNT if code == CBN_EDITCHANGE && super::ONLINE_CLIENT => {
+            ui::set_text(st(hwnd).unlock_error, "");
+        }
         ID_ONLINE_BTN if code == BN_CLICKED => online_login(hwnd),
         ID_ONLINE_REGISTER_BTN if code == BN_CLICKED => online_register(hwnd),
+        ID_ONLINE_RECOVERY_BTN if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            online_recovery(hwnd);
+        }
+        ID_VAULT_SHOW if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            let s = st(hwnd);
+            let reveal = ui::is_checked(s.vault_show);
+            let ch = if reveal { None } else { Some(MASK_CHAR) };
+            ui::set_password_char(s.vault_pw, ch);
+            ui::set_password_char(s.vault_pw2, ch);
+        }
+        ID_VAULT_UNLOCK_BTN if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            online_vault_submit(hwnd);
+        }
+        ID_VAULT_HELLO_BTN if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            online_vault_hello(hwnd);
+        }
+        ID_VAULT_RECOVERY_BTN if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            online_recovery(hwnd);
+        }
+        ID_VAULT_LOGOUT_BTN if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            online_logout(hwnd, false);
+        }
+        ID_LOGOUT_BTN if code == BN_CLICKED && super::ONLINE_CLIENT => {
+            online_logout(hwnd, true);
+        }
         ID_GOTO_CREATE_BTN if code == BN_CLICKED => {
             if super::ONLINE_CLIENT {
                 return;
@@ -3104,6 +3651,19 @@ pub fn on_timer(hwnd: HWND, id: usize) {
         ONLINE_REGISTER_TIMER => {
             on_online_register_timer(hwnd);
         }
+        ONLINE_VAULT_TIMER => {
+            on_online_vault_timer(hwnd);
+        }
+        ONLINE_RECOVERY_TIMER => {
+            on_online_recovery_timer(hwnd);
+        }
+        TIMER_ONLINE_HELLO => {
+            if !ONLINE_HELLO_PENDING.with(std::cell::Cell::get) {
+                ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+            } else if let Some(verified) = hello::poll() {
+                finish_online_hello(hwnd, verified);
+            }
+        }
         TIMER_CLIPBOARD => {
             let s = st(hwnd);
 
@@ -3159,12 +3719,8 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             if dialog::is_modal_open() {
                 return;
             }
-            // 同锁屏:在线登录在途/后台已解锁时,即使镜像尚未安装也要能锁。
-            let online_pending = ONLINE_LOGIN_POLLS.get() > 0
-                || ONLINE_REGISTER_POLLS.get() > 0
-                || crate::win::online::session::login_pending()
-                || crate::win::online::session::registration_busy()
-                || crate::win::online::session::backend_unlocked();
+            // 同锁屏:在线登录/解锁/Hello 验证在途或后台已解锁时,即使镜像尚未安装也要能锁。
+            let online_pending = online_lock_pending();
             if !app::state().vault.is_unlocked() && !online_pending {
                 return;
             }
@@ -3191,6 +3747,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
                     };
                     if retries > MAX_HELLO_PROBE_RETRIES {
                         ui::kill_timer(hwnd, TIMER_HELLO_PROBE);
+                        app::state().online_state.auto_hello_pending = false;
                     } else {
                         hello::probe_availability();
                     }
@@ -3212,6 +3769,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             if changed {
                 apply_mode(hwnd);
             }
+            maybe_start_auto_hello(hwnd);
         }
         _ => {}
     }
@@ -3240,15 +3798,24 @@ fn idle_timeout_seconds() -> Option<u64> {
     None
 }
 
-pub fn on_session_locked(hwnd: HWND) {
-    // 不能只看 vault.is_unlocked():在线登录在途(镜像未装)或 RestoreRequired
-    // 已清镜像时 vault 未解锁,但后台会话可能已经/即将解锁。锁屏必须 fail-closed,
-    // 否则后台登录成功后会把明文装进锁屏状态的界面。
-    let online_pending = ONLINE_LOGIN_POLLS.get() > 0
+/// 锁屏/空闲锁定是否需要执行在线清理(含在途认证、密码库解锁、Hello 与恢复重置)。
+fn online_lock_pending() -> bool {
+    ONLINE_LOGIN_POLLS.get() > 0
         || ONLINE_REGISTER_POLLS.get() > 0
+        || ONLINE_VAULT_POLLS.get() > 0
+        || ONLINE_RECOVERY_POLLS.get() > 0
+        || ONLINE_HELLO_PENDING.with(std::cell::Cell::get)
+        || app::state().online_state.auto_hello_pending
         || crate::win::online::session::login_pending()
-        || crate::win::online::session::registration_busy()
-        || crate::win::online::session::backend_unlocked();
+        || crate::win::online::session::login_busy()
+        || crate::win::online::session::backend_unlocked()
+}
+
+pub fn on_session_locked(hwnd: HWND) {
+    // 不能只看 vault.is_unlocked():在线登录/解锁/Hello 在途(镜像未装)或
+    // RestoreRequired 已清镜像时 vault 未解锁,但后台会话可能已经/即将解锁。
+    // 锁屏必须 fail-closed,否则后台成功后会把明文装进锁屏状态的界面。
+    let online_pending = online_lock_pending();
     if app::state().vault.is_unlocked() || online_pending {
         // 锁屏是系统事件,不能弹窗 —— 未落盘的改动会随这次锁定丢失。
         lock_vault(hwnd, false);
@@ -3303,10 +3870,12 @@ pub fn intercept_key(msg: &MSG) -> bool {
     match app::state().mode {
         Mode::Unlock => {
             if super::ONLINE_CLIENT {
-                if !crate::win::online::session::login_busy()
-                    && !app::state().online_state.active
-                {
-                    online_login(hwnd);
+                match app::state().online_state.stage() {
+                    crate::win::online::state::OnlineStage::Login => online_login(hwnd),
+                    crate::win::online::state::OnlineStage::VaultLocked
+                    | crate::win::online::state::OnlineStage::VaultSetup => {
+                        online_vault_submit(hwnd);
+                    }
                 }
                 return true;
             }
@@ -3886,12 +4455,24 @@ const ONLINE_REFRESH_PERIOD_MS: u32 = 1000;
 const ONLINE_REGISTER_TIMER: usize = 92;
 const ONLINE_REGISTER_POLL_MS: u32 = 50;
 const ONLINE_REGISTER_MAX_POLLS: u32 = 3600; // 约 180 秒
+const ONLINE_VAULT_TIMER: usize = 93;
+const ONLINE_VAULT_POLL_MS: u32 = 50;
+const ONLINE_VAULT_MAX_POLLS: u32 = 1200; // 约 60 秒(含 Argon2 与首次同步)
+const ONLINE_RECOVERY_TIMER: usize = 94;
+const ONLINE_RECOVERY_POLL_MS: u32 = 50;
+const ONLINE_RECOVERY_MAX_POLLS: u32 = 1200; // 约 60 秒(恢复登录与主凭据轮换)
 
 thread_local! {
-    /// 在线登录弹框后等待后台握手的轮询状态:剩余轮询次数。
+    /// 在线登录等待后台握手的轮询状态:剩余轮询次数。
     static ONLINE_LOGIN_POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// 在线注册等待后台确认的轮询状态:剩余轮询次数(独立于登录的 30 秒上限)。
     static ONLINE_REGISTER_POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 密码库解锁/设置等待后台确认的轮询状态:剩余轮询次数。
+    static ONLINE_VAULT_POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 恢复码重置等待后台确认的轮询状态:剩余轮询次数。
+    static ONLINE_RECOVERY_POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Windows Hello 验证请求是否在途(在线密码库解锁页)。
+    static ONLINE_HELLO_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 恢复码展示弹窗是否开着(防注册事件/定时器重入叠框)。
     static REGISTRATION_PROMPT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3916,60 +4497,577 @@ fn online_login_failed(hwnd: HWND, message: &str) {
         state.online_state.login_in_progress = false;
         state.online_state.login_failed = false;
         state.online_state.post_registration_login = false;
+        state.online_state.auto_hello_pending = false;
     }
+    crate::win::online::session::clear_auto_login_restore();
     ui::set_text(st(hwnd).unlock_error, message);
     apply_mode(hwnd);
 }
 
-/// 解锁页「在线登录…」:收集输入,交给后台桥,然后轮询事件直到终态。
+/// 用本地设置与服务端记录填充在线登录页(账号历史、记住的密码、自动登录)。
 ///
-/// 登录/同步全部在 `pnb-online` 线程执行;这里只发命令、设一个短周期定时器
-/// 轮询 `WM_ONLINE_NOTIFY`,绝不 `block_on`。
+/// 只在窗口创建、登出、自动登录/恢复码重置收尾时调用，不覆盖正在输入的表单。
+fn populate_online_login_form(hwnd: HWND) {
+    if !super::ONLINE_CLIENT || EPHEMERAL_WINDOW.load(Ordering::Relaxed) {
+        return;
+    }
+    use crate::online_settings::OnlineClientSettings;
+    use crate::win::online::store;
+    let dir = store::default_data_dir().ok();
+    let settings = dir
+        .as_deref()
+        .map(OnlineClientSettings::load)
+        .unwrap_or_default();
+    let server = dir
+        .as_deref()
+        .and_then(read_online_server)
+        .or_else(|| (!settings.last_server.is_empty()).then(|| settings.last_server.clone()))
+        .unwrap_or_default();
+    let username = if !settings.last_username.is_empty() {
+        settings.last_username.clone()
+    } else {
+        settings
+            .accounts
+            .first()
+            .map(|entry| entry.username.clone())
+            .unwrap_or_default()
+    };
+    let (account, pw, show, remember, auto_login, server_ctl) = {
+        let s = st(hwnd);
+        (
+            s.online_account,
+            s.online_pw,
+            s.online_show,
+            s.online_remember,
+            s.online_auto_login,
+            s.online_server,
+        )
+    };
+    ui::combo_clear(account);
+    for entry in &settings.accounts {
+        let label = format!("{}  —  {}", entry.username, entry.server);
+        ui::combo_add(account, &label);
+    }
+    ui::set_text(account, &username);
+    ui::combo_clear_selection(account);
+    ui::set_text(server_ctl, &server);
+    let remembered = dir.as_deref().and_then(|dir| {
+        let origin = super::online::server_origin(&server)?;
+        if username.is_empty() {
+            return None;
+        }
+        store::remembered_password(dir, &origin, &username)
+    });
+    if let Some(secret) = remembered {
+        ui::set_text(pw, secret.as_str());
+        ui::set_checked(remember, true);
+    } else {
+        ui::set_text(pw, "");
+        ui::set_checked(remember, false);
+    }
+    ui::set_password_char(pw, Some(MASK_CHAR));
+    ui::set_checked(show, false);
+    let auto_checked = settings.auto_login
+        && settings.last_username == username
+        && (server.is_empty()
+            || settings.last_server == server
+            || super::online::server_origin(&settings.last_server)
+                == super::online::server_origin(&server));
+    ui::set_checked(auto_login, auto_checked);
+}
+
+/// 从账号历史下拉里选中一项:带出服务器、记住的密码与自动登录勾选。
+fn online_account_selected(hwnd: HWND) {
+    let index = ui::combo_index(st(hwnd).online_account);
+    if index < 0 {
+        return;
+    }
+    use crate::online_settings::OnlineClientSettings;
+    use crate::win::online::store;
+    let Ok(dir) = store::default_data_dir() else {
+        return;
+    };
+    let settings = OnlineClientSettings::load(&dir);
+    let Some(entry) = settings.account_entry(index as usize) else {
+        return;
+    };
+    let username = entry.username.clone();
+    let server = entry.server.clone();
+    let remembered = super::online::server_origin(&server)
+        .and_then(|origin| store::remembered_password(&dir, &origin, &username));
+    let (account, pw, show, remember, auto_login, server_ctl, error) = {
+        let s = st(hwnd);
+        (
+            s.online_account,
+            s.online_pw,
+            s.online_show,
+            s.online_remember,
+            s.online_auto_login,
+            s.online_server,
+            s.unlock_error,
+        )
+    };
+    ui::set_text(account, &username);
+    ui::combo_clear_selection(account);
+    ui::set_text(server_ctl, &server);
+    if let Some(secret) = remembered {
+        ui::set_text(pw, secret.as_str());
+        ui::set_checked(remember, true);
+    } else {
+        ui::set_text(pw, "");
+        ui::set_checked(remember, false);
+    }
+    ui::set_password_char(pw, Some(MASK_CHAR));
+    ui::set_checked(show, false);
+    let auto_checked = settings.auto_login
+        && settings.last_username == username
+        && settings.last_server == server;
+    ui::set_checked(auto_login, auto_checked);
+    ui::set_text(error, "");
+    ui::set_focus(pw);
+}
+
+/// 提交在线账号登录(第一阶段 OPAQUE 账号认证)。
 fn online_login(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
     if app::state().vault.is_unlocked() {
         return;
     }
-    // 已有登录在途/正在等待事件:忽略连点(入口本应已隐藏)。
     if crate::win::online::session::login_busy() {
         return;
     }
-    let default_server = crate::win::online::store::default_data_dir()
-        .ok()
-        .and_then(|dir| read_online_server(&dir))
-        .unwrap_or_default();
-    let Some(input) = dlg_online::show(hwnd, &default_server) else {
+    let (server, username, password, remember_password, auto_login) = {
+        let s = st(hwnd);
+        (
+            ui::get_text(s.online_server).trim().to_string(),
+            ui::get_text(s.online_account).trim().to_string(),
+            ui::get_secret(s.online_pw),
+            ui::is_checked(s.online_remember),
+            ui::is_checked(s.online_auto_login),
+        )
+    };
+    if !super::online::server_url_allowed(&server) {
+        set_unlock_error(hwnd, super::online::server_url_hint());
         return;
-    };
-    // 先把地址拷出来,再交给 start_login(它会 move 掉 input)。
-    let server = input.server.clone();
-    let login = crate::win::online::session::LoginInput {
-        server: input.server,
-        username: input.username,
-        secret: input.secret,
-        recovery: input.recovery,
-    };
-    if let Err(error) = crate::win::online::session::start_login(hwnd, login) {
-        ui::error(
+    }
+    if username.is_empty() {
+        set_unlock_error(hwnd, "请输入账号。");
+        return;
+    }
+    if username.len() > 64
+        || username
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        set_unlock_error(
             hwnd,
-            &format!("无法开始在线登录：{error}"),
-            "在线登录",
+            "账号长度需为 1–64 字节（中文通常每字 3 字节），且不能包含空白或控制字符。",
         );
         return;
     }
-    // 桥成功建起来(且已绑定该地址)后再记默认服务器,避免把失败地址持久化。
+    if password.is_empty() {
+        set_unlock_error(hwnd, "请输入登录密码。");
+        return;
+    }
+    let login = crate::win::online::session::LoginInput {
+        server: server.clone(),
+        username,
+        secret: password,
+        recovery: false,
+        remember_password,
+        auto_login,
+    };
+    if let Err(error) = crate::win::online::session::start_login(hwnd, login) {
+        set_unlock_error(hwnd, &format!("无法开始在线登录：{error}"));
+        apply_mode(hwnd);
+        return;
+    }
     if let Ok(dir) = crate::win::online::store::default_data_dir() {
         let _ = write_online_server(&dir, &server);
     }
-    // 反向切断交叉:取消可能挂起的 Hello 验证与它的轮询,避免指纹通过后
-    // 在在线登录途中打开本地库。
     ui::kill_timer(hwnd, TIMER_HELLO);
+    ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
     hello::cancel();
     st(hwnd).pending_hello_dek = None;
+    ONLINE_HELLO_PENDING.with(|c| c.set(false));
     ONLINE_LOGIN_POLLS.set(ONLINE_LOGIN_MAX_POLLS);
-    ui::set_text(st(hwnd).unlock_error, "正在在线登录并同步，请稍候……");
+    set_unlock_error(hwnd, "正在登录在线账号，请稍候……");
     ui::set_timer(hwnd, ONLINE_LOGIN_TIMER, ONLINE_LOGIN_POLL_MS);
-    // 登录已提交:立即按 login_in_progress 隐藏入口,防止连点叠出并发登录。
     apply_mode(hwnd);
+}
+
+/// 清空密码库解锁/设置表单里的密码与显示勾选。
+fn clear_vault_password_fields(hwnd: HWND) {
+    let (pw, pw2, show) = {
+        let s = st(hwnd);
+        (s.vault_pw, s.vault_pw2, s.vault_show)
+    };
+    ui::set_text(pw, "");
+    ui::set_text(pw2, "");
+    ui::set_password_char(pw, Some(MASK_CHAR));
+    ui::set_password_char(pw2, Some(MASK_CHAR));
+    ui::set_checked(show, false);
+}
+
+/// 二级密码库解锁/新设备设置提交。
+fn online_vault_submit(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    let (mode, unlocked, authenticated, setup, unavailable, username) = {
+        let state = app::state();
+        (
+            state.mode,
+            state.vault.is_unlocked(),
+            state.online_state.account_authenticated,
+            state.online_state.vault_setup,
+            state.online_state.vault_setup_unavailable,
+            state.online_state.account_username.clone(),
+        )
+    };
+    if mode != Mode::Unlock || unlocked || !authenticated || unavailable {
+        return;
+    }
+    if crate::win::online::session::login_busy() || ONLINE_HELLO_PENDING.with(std::cell::Cell::get) {
+        return;
+    }
+    let (password, confirm) = {
+        let s = st(hwnd);
+        (ui::get_secret(s.vault_pw), ui::get_secret(s.vault_pw2))
+    };
+    if setup {
+        if let Err(message) =
+            validate_new_password("密码库解锁密码", &password, &confirm)
+        {
+            set_unlock_error(hwnd, &message);
+            return;
+        }
+        if let Err(error) =
+            crate::win::online::session::start_vault_setup(&username, password)
+        {
+            set_unlock_error(hwnd, &format!("无法开始设置密码库解锁密码：{error}"));
+            apply_mode(hwnd);
+            return;
+        }
+    } else {
+        if password.is_empty() {
+            set_unlock_error(hwnd, "请输入密码库解锁密码。");
+            return;
+        }
+        if let Err(error) =
+            crate::win::online::session::start_vault_unlock_password(&username, password)
+        {
+            set_unlock_error(hwnd, &format!("无法开始解锁密码库：{error}"));
+            apply_mode(hwnd);
+            return;
+        }
+    }
+    clear_vault_password_fields(hwnd);
+    app::state().online_state.auto_hello_pending = false;
+    ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+    hello::cancel();
+    ONLINE_HELLO_PENDING.with(|c| c.set(false));
+    ONLINE_VAULT_POLLS.set(ONLINE_VAULT_MAX_POLLS);
+    set_unlock_error(
+        hwnd,
+        if setup {
+            "正在设置密码库解锁密码并同步，请稍候……"
+        } else {
+            "正在解锁密码库并同步，请稍候……"
+        },
+    );
+    ui::set_timer(hwnd, ONLINE_VAULT_TIMER, ONLINE_VAULT_POLL_MS);
+    apply_mode(hwnd);
+}
+
+/// 在线密码库解锁页发起 Windows Hello 验证。
+fn online_vault_hello(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    let (mode, unlocked, authenticated, setup, unavailable) = {
+        let state = app::state();
+        (
+            state.mode,
+            state.vault.is_unlocked(),
+            state.online_state.account_authenticated,
+            state.online_state.vault_setup,
+            state.online_state.vault_setup_unavailable,
+        )
+    };
+    if mode != Mode::Unlock || unlocked || !authenticated || setup || unavailable {
+        return;
+    }
+    if crate::win::online::session::login_busy()
+        || ONLINE_HELLO_PENDING.with(std::cell::Cell::get)
+    {
+        return;
+    }
+    if !crate::win::online::session::quick_unlock_available() {
+        set_unlock_error(hwnd, "快速解锁缓存不可用，请输入密码库解锁密码。");
+        apply_mode(hwnd);
+        return;
+    }
+    if !st(hwnd).hello_available {
+        set_unlock_error(hwnd, "Windows Hello 当前不可用，请输入密码库解锁密码。");
+        return;
+    }
+    ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+    hello::cancel();
+    if !hello::request(hwnd, "验证身份以解锁密码库") {
+        set_unlock_error(hwnd, "无法启动 Windows Hello 验证，请输入密码库解锁密码。");
+        return;
+    }
+    ONLINE_HELLO_PENDING.with(|c| c.set(true));
+    set_unlock_error(hwnd, "等待 Windows Hello 验证…");
+    ui::set_timer(hwnd, TIMER_ONLINE_HELLO, 150);
+    apply_mode(hwnd);
+}
+
+/// Windows Hello 验证结果收尾:通过后让后台读取 DPAPI 快速解锁缓存。
+fn finish_online_hello(hwnd: HWND, verified: bool) {
+    ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+    ONLINE_HELLO_PENDING.with(|c| c.set(false));
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    let (mode, unlocked, authenticated, setup, unavailable, username) = {
+        let state = app::state();
+        (
+            state.mode,
+            state.vault.is_unlocked(),
+            state.online_state.account_authenticated,
+            state.online_state.vault_setup,
+            state.online_state.vault_setup_unavailable,
+            state.online_state.account_username.clone(),
+        )
+    };
+    if mode != Mode::Unlock || unlocked || !authenticated || setup || unavailable {
+        apply_mode(hwnd);
+        return;
+    }
+    if !verified {
+        set_unlock_error(hwnd, "Windows Hello 验证未通过，请输入密码库解锁密码。");
+        apply_mode(hwnd);
+        return;
+    }
+    if crate::win::online::session::login_busy() {
+        apply_mode(hwnd);
+        return;
+    }
+    if let Err(error) = crate::win::online::session::start_vault_cached(&username) {
+        set_unlock_error(hwnd, &format!("无法开始解锁密码库：{error}"));
+        apply_mode(hwnd);
+        return;
+    }
+    ONLINE_VAULT_POLLS.set(ONLINE_VAULT_MAX_POLLS);
+    set_unlock_error(hwnd, "正在使用 Windows Hello 解锁密码库并同步，请稍候……");
+    ui::set_timer(hwnd, ONLINE_VAULT_TIMER, ONLINE_VAULT_POLL_MS);
+    apply_mode(hwnd);
+}
+
+/// 自动登录停在密码库解锁页后，若 Hello 可用则自动弹出系统验证。
+fn maybe_start_auto_hello(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    let pending = app::state().online_state.auto_hello_pending;
+    if !pending {
+        return;
+    }
+    let availability = hello::availability();
+    if availability == Some(false) {
+        app::state().online_state.auto_hello_pending = false;
+        return;
+    }
+    if availability != Some(true) || !st(hwnd).hello_available {
+        return;
+    }
+    if dialog::is_modal_open() {
+        return;
+    }
+    let stage_ok = {
+        let state = app::state();
+        state.mode == Mode::Unlock
+            && !state.vault.is_unlocked()
+            && state.online_state.account_authenticated
+            && !state.online_state.vault_setup
+            && !state.online_state.vault_setup_unavailable
+    };
+    let quick = crate::win::online::session::quick_unlock_available();
+    if !stage_ok || !quick {
+        app::state().online_state.auto_hello_pending = false;
+        return;
+    }
+    if crate::win::online::session::login_busy()
+        || ONLINE_HELLO_PENDING.with(std::cell::Cell::get)
+    {
+        return;
+    }
+    if !crate::win::online::session::take_auto_hello_pending() {
+        return;
+    }
+    online_vault_hello(hwnd);
+}
+
+/// 恢复码重置入口(登录页与密码库解锁页共用):收集输入并交给后台桥。
+fn online_recovery(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    if crate::win::online::session::login_busy() {
+        return;
+    }
+    let (mode, unlocked, authenticated, account_user, account_server) = {
+        let state = app::state();
+        (
+            state.mode,
+            state.vault.is_unlocked(),
+            state.online_state.account_authenticated,
+            state.online_state.account_username.clone(),
+            state.online_state.account_server.clone(),
+        )
+    };
+    if mode != Mode::Unlock || unlocked {
+        return;
+    }
+    let default_server = if authenticated && !account_server.is_empty() {
+        account_server
+    } else {
+        let typed = ui::get_text(st(hwnd).online_server).trim().to_string();
+        if super::online::server_url_allowed(&typed) {
+            typed
+        } else {
+            crate::win::online::store::default_data_dir()
+                .ok()
+                .and_then(|dir| read_online_server(&dir))
+                .unwrap_or_default()
+        }
+    };
+    let default_user = if authenticated {
+        account_user
+    } else {
+        ui::get_text(st(hwnd).online_account).trim().to_string()
+    };
+    let Some(input) =
+        dlg_online_recovery::show(hwnd, &default_server, &default_user)
+    else {
+        return;
+    };
+    let still_unlock = {
+        let state = app::state();
+        state.mode == Mode::Unlock && !state.vault.is_unlocked()
+    };
+    if !still_unlock || crate::win::online::session::login_busy() {
+        return;
+    }
+    let server = input.server.clone();
+    if let Err(error) = crate::win::online::session::start_recovery_reset(
+        hwnd,
+        input.server,
+        input.username,
+        input.recovery_code,
+        input.new_login_password,
+        input.new_vault_password,
+    ) {
+        set_unlock_error(hwnd, &format!("无法开始重置：{error}"));
+        apply_mode(hwnd);
+        return;
+    }
+    if let Ok(dir) = crate::win::online::store::default_data_dir() {
+        let _ = write_online_server(&dir, &server);
+    }
+    clear_online_login_password(hwnd);
+    clear_vault_password_fields(hwnd);
+    ui::kill_timer(hwnd, TIMER_HELLO);
+    ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+    hello::cancel();
+    st(hwnd).pending_hello_dek = None;
+    ONLINE_HELLO_PENDING.with(|c| c.set(false));
+    ONLINE_RECOVERY_POLLS.set(ONLINE_RECOVERY_MAX_POLLS);
+    set_unlock_error(hwnd, "正在重置登录密码与密码库解锁密码，请稍候……");
+    ui::set_timer(hwnd, ONLINE_RECOVERY_TIMER, ONLINE_RECOVERY_POLL_MS);
+    apply_mode(hwnd);
+}
+
+/// 登出在线账号:保留账号历史、记住密码与本机解锁密钥，清除自动登录。
+fn online_logout(hwnd: HWND, may_prompt: bool) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    if may_prompt && !confirm_discard_unsaved(hwnd, "登出") {
+        return;
+    }
+    crate::logging::info("登出在线账号");
+    app::state().vault.lock();
+    let logout_result = crate::win::online::session::logout();
+    ui_clear_to_unlock(hwnd);
+    populate_online_login_form(hwnd);
+    if logout_result.is_err() {
+        set_unlock_error(hwnd, "已在本机登出，但未能通知服务器结束会话。");
+    } else {
+        set_unlock_error(hwnd, "");
+    }
+    apply_mode(hwnd);
+}
+
+/// 启动时按本地设置与 DPAPI 会话缓存自动恢复账号会话(停在密码库解锁页)。
+pub fn try_auto_login(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    let ready_for_auto_login = {
+        let state = app::state();
+        state.mode == Mode::Unlock && !state.vault.is_unlocked()
+    };
+    if !ready_for_auto_login || crate::win::online::session::login_busy() {
+        return;
+    }
+    use crate::online_settings::OnlineClientSettings;
+    use crate::win::online::store;
+    let Ok(dir) = store::default_data_dir() else {
+        return;
+    };
+    let mut settings = OnlineClientSettings::load(&dir);
+    let Some((server, username)) = settings.auto_login_target() else {
+        return;
+    };
+    let server = server.to_owned();
+    let username = username.to_owned();
+    if !store::session_cache_exists(&dir) {
+        settings.clear_auto_login();
+        let _ = settings.save(&dir);
+        populate_online_login_form(hwnd);
+        set_unlock_error(hwnd, "自动登录信息已失效，请重新输入账号与密码登录。");
+        apply_mode(hwnd);
+        return;
+    }
+    match crate::win::online::session::start_auto_login(hwnd, &server, &username) {
+        Ok(()) => {
+            let _ = write_online_server(&dir, &server);
+            ui::kill_timer(hwnd, TIMER_HELLO);
+            ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
+            hello::cancel();
+            st(hwnd).pending_hello_dek = None;
+            ONLINE_HELLO_PENDING.with(|c| c.set(false));
+            ONLINE_LOGIN_POLLS.set(ONLINE_LOGIN_MAX_POLLS);
+            set_unlock_error(hwnd, "正在自动登录，请稍候……");
+            ui::set_timer(hwnd, ONLINE_LOGIN_TIMER, ONLINE_LOGIN_POLL_MS);
+            apply_mode(hwnd);
+        }
+        Err(error) => {
+            settings.clear_auto_login();
+            let _ = settings.save(&dir);
+            populate_online_login_form(hwnd);
+            set_unlock_error(
+                hwnd,
+                &format!("自动登录未能开始：{error}，请重新输入账号与密码登录。"),
+            );
+            apply_mode(hwnd);
+        }
+    }
 }
 
 /// 解锁页「创建在线账号…」:收集输入,生成恢复码并交给后台桥注册。
@@ -3993,14 +5091,12 @@ fn online_register(hwnd: HWND) {
     let Some(input) = dlg_online_register::show(hwnd, &default_server) else {
         return;
     };
-    {
+    let still_unlock = {
         let state = app::state();
-        if state.mode != Mode::Unlock
-            || state.vault.is_unlocked()
-            || crate::win::online::session::login_busy()
-        {
-            return;
-        }
+        state.mode == Mode::Unlock && !state.vault.is_unlocked()
+    };
+    if !still_unlock || crate::win::online::session::login_busy() {
+        return;
     }
     let server = input.server.clone();
     if let Err(error) = crate::win::online::session::begin_registration(
@@ -4036,6 +5132,9 @@ pub fn on_online_notify(hwnd: HWND) {
     handle_restore_required(hwnd);
     advance_online_login(hwnd);
     advance_online_registration(hwnd);
+    advance_online_vault(hwnd);
+    advance_online_recovery(hwnd);
+    maybe_start_auto_hello(hwnd);
     // 写入结果提示最后统一处理:它可能弹模态框,放在其它事件收口之后可避免
     // 弹框期间再次触发这些路径。
     handle_write_notices(hwnd);
@@ -4055,7 +5154,40 @@ pub fn on_online_timer(hwnd: HWND) {
     handle_restore_required(hwnd);
     advance_online_login(hwnd);
     advance_online_registration(hwnd);
+    advance_online_vault(hwnd);
+    advance_online_recovery(hwnd);
+    maybe_start_auto_hello(hwnd);
     handle_write_notices(hwnd);
+}
+
+/// WM_TIMER 分支:在线密码库解锁/设置等待确认。
+pub fn on_online_vault_timer(hwnd: HWND) {
+    if ONLINE_VAULT_POLLS.get() == 0 && !crate::win::online::session::vault_busy() {
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        return;
+    }
+    let changed = crate::win::online::session::pump_events();
+    if changed {
+        refresh_after_online_change(hwnd);
+    }
+    sync_online_mode(hwnd);
+    handle_restore_required(hwnd);
+    advance_online_vault(hwnd);
+    maybe_start_auto_hello(hwnd);
+    handle_write_notices(hwnd);
+}
+
+/// WM_TIMER 分支:恢复码重置等待确认。
+pub fn on_online_recovery_timer(hwnd: HWND) {
+    if ONLINE_RECOVERY_POLLS.get() == 0 && !crate::win::online::session::recovery_busy() {
+        ui::kill_timer(hwnd, ONLINE_RECOVERY_TIMER);
+        return;
+    }
+    let changed = crate::win::online::session::pump_events();
+    if changed {
+        refresh_after_online_change(hwnd);
+    }
+    advance_online_recovery(hwnd);
 }
 
 /// WM_TIMER 分支:在线注册等待确认。
@@ -4108,12 +5240,14 @@ fn sync_online_mode(hwnd: HWND) {
     if ONLINE_LOGIN_POLLS.get() > 0 {
         return;
     }
-    let state = app::state();
-    if state.mode == Mode::Unlock
-        && state.vault.is_unlocked()
-        && state.online_state.active
-        && !state.online_state.auto_unlock_blocked
-    {
+    let should_enter = {
+        let state = app::state();
+        state.mode == Mode::Unlock
+            && state.vault.is_unlocked()
+            && state.online_state.active
+            && !state.online_state.auto_unlock_blocked
+    };
+    if should_enter {
         after_online_unlock(hwnd);
     }
 }
@@ -4263,6 +5397,18 @@ fn advance_online_registration(hwnd: HWND) {
             apply_mode(hwnd);
             return;
         };
+        {
+            let (account, server, pw, show) = {
+                let s = st(hwnd);
+                (s.online_account, s.online_server, s.online_pw, s.online_show)
+            };
+            ui::set_text(account, &login.username);
+            ui::combo_clear_selection(account);
+            ui::set_text(server, &login.server);
+            ui::set_text(pw, "");
+            ui::set_password_char(pw, Some(MASK_CHAR));
+            ui::set_checked(show, false);
+        }
         if let Err(error) = session::start_login(hwnd, login) {
             ui::set_text(
                 st(hwnd).unlock_error,
@@ -4312,6 +5458,17 @@ fn advance_online_registration(hwnd: HWND) {
 /// `WM_ONLINE_NOTIFY`(每次同步都会发)不得再次触发 `after_online_unlock`,
 /// 否则会在设置等模态对话框打开期间重排主界面。后台在途登录另由
 /// `login_pending` 跟踪,UI 30 秒超时会调 `session::lock()` 取消它。
+/// 账号认证成功离开登录页时清掉密码框中的登录密码副本。
+fn clear_online_login_password(hwnd: HWND) {
+    let (pw, show) = {
+        let s = st(hwnd);
+        (s.online_pw, s.online_show)
+    };
+    ui::set_text(pw, "");
+    ui::set_password_char(pw, Some(MASK_CHAR));
+    ui::set_checked(show, false);
+}
+
 fn advance_online_login(hwnd: HWND) {
     // 恢复确认框开着时不要动登录进度:MessageBoxW 自带消息泵会把这里重入。
     if RESTORE_PROMPT_OPEN.with(std::cell::Cell::get) {
@@ -4322,11 +5479,15 @@ fn advance_online_login(hwnd: HWND) {
         ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
         return;
     }
-    // 先拷出两个布尔再结束 app::state() 借用:after_online_unlock 会再次取
+    // 先拷出状态再结束 app::state() 借用:after_online_unlock 会再次取
     // &mut AppState,持有 state 跨过去就是别名。
-    let (unlocked, active) = {
+    let (unlocked, active, account_authenticated) = {
         let state = app::state();
-        (state.vault.is_unlocked(), state.online_state.active)
+        (
+            state.vault.is_unlocked(),
+            state.online_state.active,
+            state.online_state.account_authenticated,
+        )
     };
     if unlocked && active {
         ONLINE_LOGIN_POLLS.set(0);
@@ -4335,16 +5496,32 @@ fn advance_online_login(hwnd: HWND) {
         after_online_unlock(hwnd);
         return;
     }
-    // 后台已明确失败(OpenFailed/CachedUnlockFailed 写入 login_failed):
+    if account_authenticated && !unlocked {
+        ONLINE_LOGIN_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+        clear_online_login_password(hwnd);
+        ui::set_text(st(hwnd).unlock_error, "");
+        apply_mode(hwnd);
+        maybe_start_auto_hello(hwnd);
+        return;
+    }
+    // 后台已明确失败(AccountOpenFailed/CachedUnlockFailed 写入 login_failed):
     // 立即停表、放出重试按钮,不必空等满 30 秒。不要用 !active 反推 ——
     // 复用同地址旧桥重登时 active 本来就是假的,会被误判成失败。
     let failed = app::state().online_state.login_failed;
     if failed && !unlocked {
-        let message = if crate::win::online::session::post_registration_login() {
+        let post_registration = crate::win::online::session::post_registration_login();
+        let was_auto_restore = crate::win::online::session::auto_login_restore();
+        let message = if post_registration {
             crate::online_sync::post_registration_login_failure_text(false)
+        } else if was_auto_restore {
+            "自动登录失败，请重新输入账号与密码登录。"
         } else {
             "在线登录失败，请检查服务器地址、用户名与密码后重试。"
         };
+        if was_auto_restore {
+            populate_online_login_form(hwnd);
+        }
         online_login_failed(hwnd, message);
         return;
     }
@@ -4355,18 +5532,203 @@ fn advance_online_login(hwnd: HWND) {
         // 超时即取消在途登录:同步锁定后台并递增代次,让后台 Open 以
         // SessionState 丢弃结果;同时清掉 pending,不占着本地解锁入口。
         let post_registration = crate::win::online::session::post_registration_login();
+        let was_auto_restore = crate::win::online::session::auto_login_restore();
+        if was_auto_restore
+            && let Ok(dir) = crate::win::online::store::default_data_dir()
+        {
+            let mut settings = crate::online_settings::OnlineClientSettings::load(&dir);
+            settings.clear_auto_login();
+            let _ = settings.save(&dir);
+            crate::win::online::store::clear_session_cache(&dir);
+        }
         crate::win::online::session::lock();
         let message = if post_registration {
             crate::online_sync::post_registration_login_failure_text(true)
+        } else if was_auto_restore {
+            "自动登录超时，请重新输入账号与密码登录。"
         } else {
             "在线登录超时，请稍后重试。"
         };
+        if was_auto_restore {
+            populate_online_login_form(hwnd);
+        }
         online_login_failed(hwnd, message);
     }
 }
 
+/// 推进密码库解锁/新设备设置:成功进主界面，失败/超时给出提示并停表。
+fn advance_online_vault(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    if RESTORE_PROMPT_OPEN.with(std::cell::Cell::get) {
+        return;
+    }
+    let (unlocked, active, mode, authenticated) = {
+        let state = app::state();
+        (
+            state.vault.is_unlocked(),
+            state.online_state.active,
+            state.mode,
+            state.online_state.account_authenticated,
+        )
+    };
+    if unlocked && active {
+        ONLINE_VAULT_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        ui::set_text(st(hwnd).unlock_error, "");
+        if mode == Mode::Unlock {
+            after_online_unlock(hwnd);
+        } else {
+            apply_mode(hwnd);
+        }
+        return;
+    }
+    let remaining = ONLINE_VAULT_POLLS.get();
+    if remaining == 0 {
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        return;
+    }
+    if !authenticated {
+        ONLINE_VAULT_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        return;
+    }
+    if matches!(
+        app::state().online_state.status,
+        pnb_client_core::ServiceStatus::RestoreRequired(_)
+    ) {
+        ONLINE_VAULT_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        return;
+    }
+    let failure = {
+        let state = app::state();
+        match state.online_state.vault_failure.take() {
+            Some(kind) => {
+                let setup = state.online_state.vault_failure_setup;
+                state.online_state.vault_failure_setup = false;
+                state.online_state.vault_in_progress = false;
+                state.online_state.vault_pending = false;
+                state.online_state.auto_hello_pending = false;
+                Some((kind, setup))
+            }
+            None => None,
+        }
+    };
+    if let Some((kind, setup)) = failure {
+        ONLINE_VAULT_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        set_unlock_error(hwnd, crate::online_sync::vault_failure_text(kind, setup));
+        apply_mode(hwnd);
+        return;
+    }
+    if !crate::win::online::session::vault_busy() {
+        ONLINE_VAULT_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        set_unlock_error(hwnd, "解锁操作未完成，请重试。");
+        apply_mode(hwnd);
+        return;
+    }
+    ONLINE_VAULT_POLLS.set(remaining - 1);
+    if remaining == 1 {
+        let setup = app::state().online_state.vault_setup;
+        crate::win::online::session::lock_vault();
+        ONLINE_VAULT_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+        set_unlock_error(
+            hwnd,
+            if setup {
+                "设置密码库解锁密码超时，请重试。"
+            } else {
+                "解锁密码库超时，请重试。"
+            },
+        );
+        apply_mode(hwnd);
+    }
+}
+
+/// 推进恢复码重置:成功/失败回到登录页并提示；超时锁回并清掉可能失效的凭据。
+fn advance_online_recovery(hwnd: HWND) {
+    if !super::ONLINE_CLIENT {
+        return;
+    }
+    if let Some(notice) = crate::win::online::session::take_recovery_notice() {
+        ONLINE_RECOVERY_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_RECOVERY_TIMER);
+        populate_online_login_form(hwnd);
+        let (text, focus_password) = match notice {
+            crate::win::online::session::RecoveryNotice::Done => (
+                "登录密码与密码库解锁密码已重置，请使用新登录密码登录。".to_string(),
+                true,
+            ),
+            crate::win::online::session::RecoveryNotice::Failed {
+                kind,
+                account_password_changed,
+            } => (
+                crate::online_sync::recovery_reset_failure_text(
+                    kind,
+                    account_password_changed,
+                )
+                .to_string(),
+                false,
+            ),
+        };
+        set_unlock_error(hwnd, &text);
+        apply_mode(hwnd);
+        if focus_password {
+            ui::set_focus(st(hwnd).online_pw);
+        }
+        return;
+    }
+    if !crate::win::online::session::recovery_busy() {
+        ONLINE_RECOVERY_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_RECOVERY_TIMER);
+        return;
+    }
+    let remaining = ONLINE_RECOVERY_POLLS.get();
+    if remaining == 0 {
+        ui::kill_timer(hwnd, ONLINE_RECOVERY_TIMER);
+        return;
+    }
+    if remaining == 1 {
+        let (username, origin) = {
+            let state = app::state();
+            (
+                state.online_state.account_username.clone(),
+                state.online_state.account_origin.clone(),
+            )
+        };
+        if let Ok(dir) = crate::win::online::store::default_data_dir() {
+            let mut settings = crate::online_settings::OnlineClientSettings::load(&dir);
+            settings.clear_auto_login();
+            let _ = settings.save(&dir);
+            if !origin.is_empty() && !username.is_empty() {
+                let _ = crate::win::online::store::forget_password(&dir, &origin, &username);
+            }
+        }
+        crate::win::online::session::lock();
+        ONLINE_RECOVERY_POLLS.set(0);
+        ui::kill_timer(hwnd, ONLINE_RECOVERY_TIMER);
+        populate_online_login_form(hwnd);
+        set_unlock_error(
+            hwnd,
+            "重置操作超时，结果未知；请尝试用原登录密码或新登录密码登录，必要时重新使用恢复码重置。",
+        );
+        apply_mode(hwnd);
+        return;
+    }
+    ONLINE_RECOVERY_POLLS.set(remaining - 1);
+}
+
 /// 在线解锁成功后进入主界面(与单机 `after_unlock` 对齐,但不碰本地缓存/设置落盘)。
 fn after_online_unlock(hwnd: HWND) {
+    ONLINE_VAULT_POLLS.set(0);
+    ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+    ONLINE_LOGIN_POLLS.set(0);
+    ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
+    clear_online_login_password(hwnd);
+    clear_vault_password_fields(hwnd);
     ui::set_text(st(hwnd).unlock_error, "");
     {
         let state = app::state();
@@ -4532,11 +5894,23 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
     // 会话锁定不应顺手删本地 .pkk 的 DPAPI 缓存。
     let was_local_vault =
         app::state().vault.is_unlocked() && !app::state().vault.is_online_mirror();
+    // 在线版已登录账号的「锁定」只锁密码库，保留账号会话并回到二级解锁页。
+    if super::ONLINE_CLIENT
+        && app::state().online.is_some()
+        && crate::win::online::session::account_authenticated()
+    {
+        app::state().vault.lock();
+        crate::win::online::session::lock_vault();
+        ui_clear_to_unlock(hwnd);
+        clear_vault_password_fields(hwnd);
+        apply_mode(hwnd);
+        return;
+    }
     // 先把内存密钥与后台会话锁回,再做界面清场与重排:顺序反过来会在
     // 「界面已回到解锁页、库却还解锁」的窗口里派发消息。
     app::state().vault.lock();
     ui_clear_to_unlock(hwnd);
-    // 在线模式:停实时驱动并以 Manual 语义锁定后台桥(保留 DPAPI 快速解锁缓存)。
+    // 在线模式:完全锁回登录页并清掉账号会话(登出/未认证兜底)。
     // 直接同步调用门面(fail-closed),不依赖命令队列。
     if app::state().online.is_some() {
         crate::win::online::session::lock();
@@ -4560,11 +5934,17 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
 /// 清空列表与展示缓冲、重置解锁表单与搜索框,最后切到解锁形态。
 fn ui_clear_to_unlock(hwnd: HWND) {
     ui::kill_timer(hwnd, TIMER_HELLO);
+    ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
     ui::kill_timer(hwnd, ONLINE_REFRESH_TIMER);
     ui::kill_timer(hwnd, ONLINE_LOGIN_TIMER);
     ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+    ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+    ui::kill_timer(hwnd, ONLINE_RECOVERY_TIMER);
     ONLINE_LOGIN_POLLS.set(0);
     ONLINE_REGISTER_POLLS.set(0);
+    ONLINE_VAULT_POLLS.set(0);
+    ONLINE_RECOVERY_POLLS.set(0);
+    ONLINE_HELLO_PENDING.with(|c| c.set(false));
     hello::cancel();
     crate::win::online::session::clear_login_state();
     crate::win::online::session::clear_registration_state();
@@ -4611,6 +5991,8 @@ fn ui_clear_to_unlock(hwnd: HWND) {
         (s.search, s.status)
     };
     reset_unlock_form(hwnd);
+    clear_online_login_password(hwnd);
+    clear_vault_password_fields(hwnd);
     // 搜索框是自由文本(用户可能顺手粘过敏感内容),锁定时清掉。
     ui::set_text(search, "");
     ui::listview_set_item_count(list, 0);
@@ -5029,8 +6411,14 @@ pub fn confirm_exit(hwnd: HWND) -> bool {
 pub fn on_destroy(hwnd: HWND) {
     crate::logging::info("程序退出");
     ui::kill_timer(hwnd, TIMER_HELLO);
+    ui::kill_timer(hwnd, TIMER_ONLINE_HELLO);
     ui::kill_timer(hwnd, ONLINE_REGISTER_TIMER);
+    ui::kill_timer(hwnd, ONLINE_VAULT_TIMER);
+    ui::kill_timer(hwnd, ONLINE_RECOVERY_TIMER);
     ONLINE_REGISTER_POLLS.set(0);
+    ONLINE_VAULT_POLLS.set(0);
+    ONLINE_RECOVERY_POLLS.set(0);
+    ONLINE_HELLO_PENDING.with(|c| c.set(false));
     hello::cancel();
     st(hwnd).pending_hello_dek = None;
     // 退出前把没到期的自动清空补上:进程一走 TIMER_CLIPBOARD 就没了,

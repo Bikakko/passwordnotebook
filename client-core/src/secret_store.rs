@@ -489,6 +489,31 @@ impl SecretCache {
         )
     }
 
+    /// Rebuilds the same cache binding with rotated tokens (for example after
+    /// an auto-login refresh while the vault is still locally locked).
+    pub(crate) fn with_refreshed_tokens(
+        &self,
+        refresh_token: &str,
+        refresh_expires_at: u64,
+    ) -> Result<Self, ClientError> {
+        Self::from_fields(
+            self.origin.clone(),
+            self.account_id,
+            self.vault_id,
+            self.device_id.clone(),
+            self.session_id,
+            self.slot_type,
+            self.credential_generation,
+            self.slot_generation,
+            self.key_version,
+            self.password_generation,
+            self.recovery_generation,
+            Zeroizing::new(refresh_token.to_owned()),
+            refresh_expires_at,
+            self.copy_dek(),
+        )
+    }
+
     /// Crate-visible refresh token accessor. Never log or format the result.
     #[allow(dead_code)] // Consumed by session restore in the following stage.
     #[must_use]

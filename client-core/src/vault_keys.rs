@@ -269,6 +269,21 @@ impl VaultKeys {
         Ok(metadata.into_vault_keys(dek))
     }
 
+    /// Wraps a DEK supplied by the device-local vault-key file with current,
+    /// validated server metadata. The caller must already have bound the
+    /// local file to the vault id and key version; the server summary/slots
+    /// pair is still validated here so a rolled-back or mismatched response
+    /// cannot be installed.
+    pub fn from_local_dek(
+        summary: &VaultSummary,
+        key_slots: &KeySlotsResponse,
+        slot_type: SlotType,
+        dek: Zeroizing<[u8; KEY_LEN]>,
+    ) -> Result<Self, ClientError> {
+        let validated = validate_summary_and_slots(summary, key_slots)?;
+        Ok(metadata_for(summary, slot_type, &validated).into_vault_keys(dek))
+    }
+
     #[must_use]
     pub fn metadata(&self) -> &VaultKeyMetadata {
         &self.metadata

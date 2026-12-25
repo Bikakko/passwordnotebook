@@ -13,7 +13,7 @@ use pnb_client_core::{
 use pnb_protocol::keyslot::SlotType;
 use zeroize::Zeroizing;
 
-use crate::online_sync::RegistrationFailureKind;
+use crate::online_sync::{RecoveryResetFailureKind, RegistrationFailureKind, VaultFailureKind};
 use crate::online_write::WriteConflictKind;
 
 /// 一次在线写入的意图(条目级或 Manifest 级)。
@@ -129,11 +129,91 @@ pub(crate) fn registration_failure_kind(error: &RegisterNewAccountError) -> Regi
     registration_error_kind(error.error())
 }
 
+fn vault_failure_kind_client(client: &ClientError) -> VaultFailureKind {
+    if let Some(api) = client.api() {
+        if api.status == 429 {
+            return VaultFailureKind::Other;
+        }
+        if matches!(api.status, 408 | 500..=599) {
+            return VaultFailureKind::Network;
+        }
+        if api.code == codes::KEY_VERSION_MISMATCH {
+            return VaultFailureKind::KeyVersionChanged;
+        }
+        if api.code == codes::CREDENTIAL_GENERATION_CHANGED {
+            return VaultFailureKind::BindingMismatch;
+        }
+        return VaultFailureKind::Protocol;
+    }
+    match client {
+        ClientError::Transport(_) => VaultFailureKind::Network,
+        ClientError::Protocol(_) | ClientError::InvalidResponse(_) => VaultFailureKind::Protocol,
+        ClientError::InvalidCache(_) => VaultFailureKind::BindingMismatch,
+        _ => VaultFailureKind::Other,
+    }
+}
+
+#[must_use]
+pub(crate) fn vault_failure_kind(error: &ServiceError) -> VaultFailureKind {
+    match error {
+        ServiceError::Client(client) => vault_failure_kind_client(client),
+        ServiceError::Sync(sync) => match sync {
+            pnb_client_core::SyncError::Client(client) => vault_failure_kind_client(client),
+            pnb_client_core::SyncError::InvalidData(_) => VaultFailureKind::Protocol,
+            _ => VaultFailureKind::Other,
+        },
+        ServiceError::Protocol(_) => VaultFailureKind::Protocol,
+        _ => VaultFailureKind::Other,
+    }
+}
+
+#[must_use]
+pub(crate) fn recovery_reset_failure_kind(error: &ClientError) -> RecoveryResetFailureKind {
+    if let Some(api) = error.api() {
+        match api.code.as_str() {
+            codes::INVALID_CREDENTIALS | codes::INVALID_LOGIN | codes::UNAUTHORIZED => {
+                return RecoveryResetFailureKind::InvalidRecoveryCode;
+            }
+            codes::INVALID_INPUT | codes::VAULT_ID_TAKEN => {
+                return RecoveryResetFailureKind::InvalidInput;
+            }
+            codes::RATE_LIMITED => return RecoveryResetFailureKind::RateLimited,
+            _ => {}
+        }
+        if api.status == 429 {
+            return RecoveryResetFailureKind::RateLimited;
+        }
+        if matches!(api.status, 408 | 500..=599) {
+            return RecoveryResetFailureKind::Network;
+        }
+        return RecoveryResetFailureKind::Other;
+    }
+    match error {
+        ClientError::Transport(_) => RecoveryResetFailureKind::Network,
+        ClientError::Protocol(_) | ClientError::InvalidResponse(_) => {
+            RecoveryResetFailureKind::Protocol
+        }
+        ClientError::InvalidInput(_) | ClientError::InvalidEndpoint(_) => {
+            RecoveryResetFailureKind::InvalidInput
+        }
+        _ => RecoveryResetFailureKind::Other,
+    }
+}
+
 /// 一条发往后台线程的命令。
 ///
 /// `secret` 用 [`Zeroizing`] 包裹,命令执行完(或任务被取消)即清零;
 /// 手写 `Debug` 永不打印凭据内容。
 pub enum OnlineCommand {
+    /// 第一阶段账号登录:OPAQUE 认证成功后停在密码库解锁页。
+    OpenAccount {
+        username: String,
+        slot: SlotType,
+        secret: Zeroizing<Vec<u8>>,
+        device_id: String,
+        device_name: String,
+        persist_cache: bool,
+    },
     /// 用主密码/恢复码登录并做首次全量同步。
     OpenPassword {
         username: String,
@@ -149,8 +229,30 @@ pub enum OnlineCommand {
         device_id: String,
         device_name: String,
     },
-    /// 用本地 DPAPI 缓存在线解锁。
+    /// 用本地 DPAPI 缓存恢复账号会话(仍停在密码库解锁页)。
     UnlockCached,
+    /// 用本机二级密码解开 vault-key 文件并解锁密码库。
+    UnlockVaultPassword {
+        username: String,
+        password: Zeroizing<String>,
+    },
+    /// 新设备首次登录:用登录导出的密钥设置二级密码并写入 vault-key 文件。
+    SetupVaultPassword {
+        username: String,
+        password: Zeroizing<String>,
+    },
+    /// 用 DPAPI 快速解锁缓存(已通过 Windows Hello 验证)解锁密码库。
+    UnlockVaultCached { username: String },
+    /// 用恢复码重置登录密码与本机密码库解锁密码。
+    ResetAccountWithRecovery {
+        username: String,
+        recovery_code: Zeroizing<Vec<u8>>,
+        new_login_password: Zeroizing<String>,
+        new_vault_password: Zeroizing<String>,
+        device_id: String,
+        device_name: String,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    },
     /// 创建新的在线账号并激活空库(不改当前会话/文档，完成后由 UI 展示恢复码再自动登录)。
     Register {
         registration_id: u64,
@@ -195,6 +297,22 @@ pub enum OnlineCommand {
 impl fmt::Debug for OnlineCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::OpenAccount {
+                username,
+                slot,
+                device_id,
+                device_name,
+                persist_cache,
+                ..
+            } => f
+                .debug_struct("OpenAccount")
+                .field("username", username)
+                .field("slot", slot)
+                .field("secret", &"<redacted>")
+                .field("device_id", device_id)
+                .field("device_name", device_name)
+                .field("persist_cache", persist_cache)
+                .finish(),
             Self::OpenPassword {
                 username,
                 slot,
@@ -222,6 +340,34 @@ impl fmt::Debug for OnlineCommand {
                 .field("device_name", device_name)
                 .finish(),
             Self::UnlockCached => f.write_str("UnlockCached"),
+            Self::UnlockVaultPassword { username, .. } => f
+                .debug_struct("UnlockVaultPassword")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::SetupVaultPassword { username, .. } => f
+                .debug_struct("SetupVaultPassword")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::UnlockVaultCached { username } => f
+                .debug_struct("UnlockVaultCached")
+                .field("username", username)
+                .finish(),
+            Self::ResetAccountWithRecovery {
+                username,
+                device_id,
+                device_name,
+                ..
+            } => f
+                .debug_struct("ResetAccountWithRecovery")
+                .field("username", username)
+                .field("recovery_code", &"<redacted>")
+                .field("new_login_password", &"<redacted>")
+                .field("new_vault_password", &"<redacted>")
+                .field("device_id", device_id)
+                .field("device_name", device_name)
+                .finish(),
             Self::Register {
                 registration_id,
                 start_generation,
@@ -276,6 +422,30 @@ pub enum OnlineEvent {
     OpenFailed { generation: u64, error: SafeError },
     /// 本地缓存在线解锁失败。
     CachedUnlockFailed { generation: u64, error: SafeError },
+    /// 账号认证成功，等待本机密码库解锁。
+    AccountOpened {
+        generation: u64,
+        vault_id: String,
+        key_version: u64,
+    },
+    /// 账号认证失败。
+    AccountOpenFailed { generation: u64, error: SafeError },
+    /// 密码库被锁定(保留账号会话，等待二级解锁)。
+    VaultLocked { generation: u64 },
+    /// 密码库解锁或新设备解锁密码设置失败。
+    VaultUnlockFailed {
+        generation: u64,
+        kind: VaultFailureKind,
+        setup: bool,
+    },
+    /// 恢复码重置登录密码与解锁密码完成。
+    RecoveryResetDone { generation: u64 },
+    /// 恢复码重置失败；`account_password_changed` 为真时登录密码已改变。
+    RecoveryResetFailed {
+        generation: u64,
+        kind: RecoveryResetFailureKind,
+        account_password_changed: bool,
+    },
     /// 在线注册已完成（服务端账号与空库已激活）。
     Registered {
         registration_id: u64,
@@ -365,7 +535,13 @@ impl OnlineEvent {
             | Self::RestoreRequired { generation, .. }
             | Self::RestoreAccepted { generation, .. }
             | Self::RealtimeStarted { generation }
-            | Self::RealtimeStopped { generation } => *generation,
+            | Self::RealtimeStopped { generation }
+            | Self::AccountOpened { generation, .. }
+            | Self::AccountOpenFailed { generation, .. }
+            | Self::VaultLocked { generation }
+            | Self::VaultUnlockFailed { generation, .. }
+            | Self::RecoveryResetDone { generation }
+            | Self::RecoveryResetFailed { generation, .. } => *generation,
             Self::WriteApplied { generation, .. }
             | Self::WriteFailed { generation, .. }
             | Self::WriteConflict { generation, .. }
@@ -397,6 +573,12 @@ impl OnlineEvent {
             Self::WriteConflict { .. } => K::WriteConflict,
             Self::Registered { .. } => K::Registered,
             Self::RegistrationFailed { .. } => K::RegistrationFailed,
+            Self::AccountOpened { .. } => K::AccountOpened,
+            Self::AccountOpenFailed { .. } => K::AccountOpenFailed,
+            Self::VaultLocked { .. } => K::VaultLocked,
+            Self::VaultUnlockFailed { .. } => K::VaultUnlockFailed,
+            Self::RecoveryResetDone { .. } => K::RecoveryResetDone,
+            Self::RecoveryResetFailed { .. } => K::RecoveryResetFailed,
         }
     }
 }
@@ -578,6 +760,50 @@ mod tests {
         assert!(rendered.contains("<redacted>"), "{rendered}");
         assert!(!rendered.contains("register-password-marker"), "{rendered}");
         assert!(!rendered.contains("register-recovery-marker"), "{rendered}");
+
+        let account = OnlineCommand::OpenAccount {
+            username: "alice".to_owned(),
+            slot: SlotType::Master,
+            secret: Zeroizing::new(b"account-password-marker".to_vec()),
+            device_id: "device-1".to_owned(),
+            device_name: "Device One".to_owned(),
+            persist_cache: true,
+        };
+        let rendered = format!("{account:?}");
+        assert!(rendered.contains("persist_cache: true"), "{rendered}");
+        assert!(!rendered.contains("account-password-marker"), "{rendered}");
+
+        let unlock = OnlineCommand::UnlockVaultPassword {
+            username: "alice".to_owned(),
+            password: Zeroizing::new("vault-unlock-marker".to_owned()),
+        };
+        let rendered = format!("{unlock:?}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("vault-unlock-marker"), "{rendered}");
+
+        let setup = OnlineCommand::SetupVaultPassword {
+            username: "alice".to_owned(),
+            password: Zeroizing::new("vault-setup-marker".to_owned()),
+        };
+        let rendered = format!("{setup:?}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("vault-setup-marker"), "{rendered}");
+
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let reset = OnlineCommand::ResetAccountWithRecovery {
+            username: "carol".to_owned(),
+            recovery_code: Zeroizing::new(b"reset-recovery-marker".to_vec()),
+            new_login_password: Zeroizing::new("reset-login-marker".to_owned()),
+            new_vault_password: Zeroizing::new("reset-vault-marker".to_owned()),
+            device_id: "device-1".to_owned(),
+            device_name: "Device One".to_owned(),
+            cancel,
+        };
+        let rendered = format!("{reset:?}");
+        assert!(rendered.contains("carol"), "{rendered}");
+        assert!(!rendered.contains("reset-recovery-marker"), "{rendered}");
+        assert!(!rendered.contains("reset-login-marker"), "{rendered}");
+        assert!(!rendered.contains("reset-vault-marker"), "{rendered}");
     }
 
     /// 写入命令/负载的 Debug 不打印条目标题明文,覆盖重试不带冗余字段。

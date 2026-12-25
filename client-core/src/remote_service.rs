@@ -64,6 +64,9 @@ pub enum ServiceStatus {
     SignedOut,
     /// No unlocked session is available; the in-memory document is empty.
     Locked,
+    /// Account authentication succeeded but the device-local vault unlock is
+    /// still pending; the in-memory document is empty.
+    VaultLocked,
     /// A full snapshot sync is required before incremental updates can apply.
     FullSync,
     /// The in-memory vault matches the cursor and high-water checkpoint.
@@ -832,6 +835,115 @@ impl RemoteVaultService {
         .await
     }
 
+    /// Stage one account authentication: validates OPAQUE credentials and
+    /// keeps the session in `VaultLocked` without exposing vault keys or
+    /// syncing the document.
+    pub async fn authenticate_account(
+        &self,
+        username: &str,
+        slot_type: SlotType,
+        secret: &[u8],
+        device_id: &str,
+        device_name: &str,
+        persist_cache: bool,
+    ) -> Result<(), ServiceError> {
+        if self.session.is_unlocked() || self.session.is_vault_locked() {
+            return Err(ServiceError::Client(ClientError::SessionState(
+                "an account session is already present",
+            )));
+        }
+        self.reset_document();
+        self.session
+            .authenticate_with_password(
+                username,
+                slot_type,
+                secret,
+                device_id,
+                device_name,
+                persist_cache,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Restores the authenticated account from the protected local cache
+    /// without installing vault keys or syncing the document.
+    pub async fn restore_account_cached(&self) -> Result<(), ServiceError> {
+        if self.session.is_unlocked() || self.session.is_vault_locked() {
+            return Err(ServiceError::Client(ClientError::SessionState(
+                "an account session is already present",
+            )));
+        }
+        self.reset_document();
+        self.session.restore_account_from_cache().await?;
+        Ok(())
+    }
+
+    /// Derives vault keys for a fresh-login device setup. The caller must
+    /// write the local vault-key file before installing the keys.
+    pub async fn derive_pending_vault_keys(&self) -> Result<VaultKeys, ServiceError> {
+        self.session
+            .derive_pending_vault_keys()
+            .await
+            .map_err(ServiceError::Client)
+    }
+
+    /// Installs keys derived for a new device, then performs the first full
+    /// sync. A sync failure locks the vault again (keeping the account
+    /// session) so the UI never stays in an ambiguous half-unlocked state.
+    pub async fn install_pending_vault_keys(
+        &self,
+        keys: VaultKeys,
+        expected_generation: u64,
+    ) -> Result<OpenReport, ServiceError> {
+        self.reset_document();
+        self.session
+            .install_unlocked_keys(keys, expected_generation)
+            .map_err(ServiceError::Client)?;
+        let generation = self.live_generation()?;
+        match self.complete_open(generation).await {
+            Ok(report) => Ok(report),
+            Err(error) => {
+                if !matches!(error, ServiceError::RestoreRequired(_)) {
+                    self.lock_vault(LockReason::Manual);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Unlocks the vault with a locally decrypted DEK, validates the server
+    /// metadata and performs a full sync. A sync failure locks the vault
+    /// again while preserving the authenticated account session.
+    pub async fn unlock_vault_with_dek(
+        &self,
+        dek: Zeroizing<[u8; pnb_protocol::KEY_LEN]>,
+        vault_id: [u8; ID_LEN],
+        key_version: u64,
+    ) -> Result<OpenReport, ServiceError> {
+        self.reset_document();
+        self.session
+            .unlock_vault_with_dek(dek, vault_id, key_version)
+            .await?;
+        let generation = self.live_generation()?;
+        match self.complete_open(generation).await {
+            Ok(report) => Ok(report),
+            Err(error) => {
+                if !matches!(error, ServiceError::RestoreRequired(_)) {
+                    self.lock_vault(LockReason::Manual);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Locks the vault while keeping the authenticated account session for a
+    /// device-local re-unlock.
+    pub fn lock_vault(&self, reason: LockReason) {
+        self.reset_document();
+        self.session.lock_vault(reason);
+    }
+
     /// Restores an unlocked session from the protected local cache (online
     /// refresh + vault metadata validation) and performs a full snapshot sync.
     pub async fn unlock_cached(&self) -> Result<OpenReport, ServiceError> {
@@ -921,6 +1033,7 @@ impl RemoteVaultService {
         match self.session.status() {
             SessionStatus::SignedOut => ServiceStatus::SignedOut,
             SessionStatus::Locked => ServiceStatus::Locked,
+            SessionStatus::VaultLocked => ServiceStatus::VaultLocked,
             SessionStatus::Unlocked => match self.engine.status() {
                 SyncStatus::Locked => ServiceStatus::Locked,
                 SyncStatus::FullSync => ServiceStatus::FullSync,

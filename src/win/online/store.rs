@@ -241,6 +241,312 @@ impl SyncStateStore for DpapiSyncStateStore {
     }
 }
 
+/// 会话缓存文件是否存在于数据目录(用于启动时判断能否尝试自动登录)。
+#[must_use]
+pub fn session_cache_exists(dir: &Path) -> bool {
+    DpapiSecretStore::new(dir).path().is_file()
+}
+
+/// 删除会话缓存文件(登出兜底;正常路径由 SessionManager 清理)。
+pub fn clear_session_cache(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(SESSION_FILE));
+}
+
+const REMEMBERED_ENTROPY: &[u8] = b"PasswordNotebook.OnlineRemembered.v1";
+const QUICK_UNLOCK_ENTROPY: &[u8] = b"PasswordNotebook.OnlineQuickUnlock.v1";
+const REMEMBERED_FILE: &str = "online-remembered.bin";
+const QUICK_UNLOCK_PREFIX: &str = "online-quickunlock-";
+const MAX_REMEMBERED_FILE_BYTES: usize = 32 * 1024;
+const MAX_REMEMBERED_ENTRIES: usize = 16;
+const MAX_QUICK_UNLOCK_BYTES: usize = 512;
+const REMEMBERED_MAGIC: &[u8; 8] = b"PNBRM1\0\0";
+const QUICK_UNLOCK_MAGIC: &[u8; 8] = b"PNBOUQ1\0";
+
+/// 一条 DPAPI 保护的"记住密码"记录。密码离开函数作用域即清零。
+pub struct RememberedLogin {
+    pub origin: String,
+    pub username: String,
+    pub password: Zeroizing<String>,
+}
+
+impl fmt::Debug for RememberedLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RememberedLogin")
+            .field("origin", &self.origin)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+fn load_remembered(dir: &Path) -> Result<Vec<RememberedLogin>, StoreError> {
+    let path = dir.join(REMEMBERED_FILE);
+    let Some(protected) = read_bounded(&path, MAX_REMEMBERED_FILE_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let plain = unprotect(REMEMBERED_ENTROPY, &protected).map_err(|_| StoreError::Corrupt)?;
+    if plain.len() > MAX_REMEMBERED_FILE_BYTES {
+        return Err(StoreError::Corrupt);
+    }
+    parse_remembered(&plain)
+}
+
+fn parse_remembered(bytes: &[u8]) -> Result<Vec<RememberedLogin>, StoreError> {
+    if bytes.len() < 12 || &bytes[..8] != REMEMBERED_MAGIC {
+        return Err(StoreError::Corrupt);
+    }
+    let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if version != 1 {
+        return Err(StoreError::Corrupt);
+    }
+    let count = usize::from(u16::from_le_bytes([bytes[10], bytes[11]]));
+    if count > MAX_REMEMBERED_ENTRIES {
+        return Err(StoreError::Corrupt);
+    }
+    let mut pos = 12usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let origin = read_remembered_field(bytes, &mut pos, 256)?;
+        let username = read_remembered_field(bytes, &mut pos, 64)?;
+        let password = read_remembered_field(bytes, &mut pos, 1024)?;
+        if origin.is_empty()
+            || username.is_empty()
+            || password.is_empty()
+            || origin.chars().any(|c| c.is_control())
+            || username.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(StoreError::Corrupt);
+        }
+        entries.push(RememberedLogin {
+            origin,
+            username,
+            password: Zeroizing::new(password),
+        });
+    }
+    if pos != bytes.len() {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(entries)
+}
+
+fn read_remembered_field(
+    bytes: &[u8],
+    pos: &mut usize,
+    max: usize,
+) -> Result<String, StoreError> {
+    let len_end = pos.checked_add(2).ok_or(StoreError::Corrupt)?;
+    if len_end > bytes.len() {
+        return Err(StoreError::Corrupt);
+    }
+    let len = usize::from(u16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]));
+    *pos = len_end;
+    if len == 0 || len > max {
+        return Err(StoreError::Corrupt);
+    }
+    let end = pos.checked_add(len).ok_or(StoreError::Corrupt)?;
+    if end > bytes.len() {
+        return Err(StoreError::Corrupt);
+    }
+    let text = std::str::from_utf8(&bytes[*pos..end])
+        .map_err(|_| StoreError::Corrupt)?
+        .to_owned();
+    *pos = end;
+    Ok(text)
+}
+
+fn save_remembered(dir: &Path, entries: &[RememberedLogin]) -> Result<(), StoreError> {
+    if entries.len() > MAX_REMEMBERED_ENTRIES {
+        return Err(StoreError::Corrupt);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(256));
+    out.extend_from_slice(REMEMBERED_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for entry in entries {
+        push_remembered_field(&mut out, entry.origin.as_bytes(), 256)?;
+        push_remembered_field(&mut out, entry.username.as_bytes(), 64)?;
+        push_remembered_field(&mut out, entry.password.as_bytes(), 1024)?;
+    }
+    if out.len() > MAX_REMEMBERED_FILE_BYTES {
+        return Err(StoreError::Corrupt);
+    }
+    let protected = protect(REMEMBERED_ENTROPY, &out)?;
+    create_dirs(dir)?;
+    write(&dir.join(REMEMBERED_FILE), &protected)
+}
+
+fn push_remembered_field(
+    out: &mut Vec<u8>,
+    value: &[u8],
+    max: usize,
+) -> Result<(), StoreError> {
+    if value.is_empty() || value.len() > max || value.len() > usize::from(u16::MAX) {
+        return Err(StoreError::Corrupt);
+    }
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+/// 查找指定账号的记住密码;文件缺失/损坏/不匹配时返回 None。
+#[must_use]
+pub fn remembered_password(dir: &Path, origin: &str, username: &str) -> Option<Zeroizing<String>> {
+    let entries = load_remembered(dir).ok()?;
+    entries
+        .into_iter()
+        .find(|entry| entry.origin == origin && entry.username == username)
+        .map(|entry| entry.password)
+}
+
+/// 记住某个账号的登录密码(覆盖旧记录,最多 16 条)。
+pub fn remember_password(
+    dir: &Path,
+    origin: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), StoreError> {
+    if origin.is_empty()
+        || origin.len() > 256
+        || username.is_empty()
+        || username.len() > 64
+        || password.is_empty()
+        || password.len() > 1024
+    {
+        return Err(StoreError::Corrupt);
+    }
+    let mut entries = load_remembered(dir).unwrap_or_default();
+    entries.retain(|entry| !(entry.origin == origin && entry.username == username));
+    entries.insert(
+        0,
+        RememberedLogin {
+            origin: origin.to_owned(),
+            username: username.to_owned(),
+            password: Zeroizing::new(password.to_owned()),
+        },
+    );
+    entries.truncate(MAX_REMEMBERED_ENTRIES);
+    save_remembered(dir, &entries)
+}
+
+/// 删除某个账号的记住密码;不存在或文件损坏时按成功处理。
+pub fn forget_password(dir: &Path, origin: &str, username: &str) -> Result<(), StoreError> {
+    let path = dir.join(REMEMBERED_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut entries = match load_remembered(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
+        }
+    };
+    let before = entries.len();
+    entries.retain(|entry| !(entry.origin == origin && entry.username == username));
+    if entries.len() == before {
+        return Ok(());
+    }
+    if entries.is_empty() {
+        remove(&path)
+    } else {
+        save_remembered(dir, &entries)
+    }
+}
+
+/// 在线模式 DPAPI 快速解锁缓存路径(按 vault_id 分文件)。
+#[must_use]
+pub fn quick_unlock_path(dir: &Path, vault_id: &[u8; 16]) -> PathBuf {
+    dir.join(format!(
+        "{QUICK_UNLOCK_PREFIX}{}.dat",
+        super::hex_lower(vault_id)
+    ))
+}
+
+#[must_use]
+pub fn quick_unlock_exists(dir: &Path, vault_id: &[u8; 16]) -> bool {
+    quick_unlock_path(dir, vault_id).is_file()
+}
+
+/// 写入在线模式 DPAPI 快速解锁缓存(仍需 Windows Hello 验证后才会使用)。
+pub fn store_quick_unlock(
+    dir: &Path,
+    origin: &str,
+    username: &str,
+    vault_id: &[u8; 16],
+    key_version: u64,
+    dek: &[u8; 32],
+) -> Result<(), StoreError> {
+    if origin.is_empty()
+        || origin.len() > 256
+        || username.is_empty()
+        || username.len() > 64
+        || origin.chars().any(|c| c.is_control())
+        || username.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(StoreError::Corrupt);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(128));
+    out.extend_from_slice(QUICK_UNLOCK_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(vault_id);
+    out.extend_from_slice(&key_version.to_le_bytes());
+    push_remembered_field(&mut out, origin.as_bytes(), 256)?;
+    push_remembered_field(&mut out, username.as_bytes(), 64)?;
+    out.extend_from_slice(dek);
+    if out.len() > MAX_QUICK_UNLOCK_BYTES {
+        return Err(StoreError::Corrupt);
+    }
+    let protected = protect(QUICK_UNLOCK_ENTROPY, &out)?;
+    create_dirs(dir)?;
+    write(&quick_unlock_path(dir, vault_id), &protected)
+}
+
+/// 读取在线模式快速解锁缓存并校验绑定;不匹配/损坏返回 Corrupt。
+pub fn load_quick_unlock(
+    dir: &Path,
+    origin: &str,
+    username: &str,
+    vault_id: &[u8; 16],
+    key_version: u64,
+) -> Result<Option<Zeroizing<[u8; 32]>>, StoreError> {
+    let path = quick_unlock_path(dir, vault_id);
+    let Some(protected) = read_bounded(&path, MAX_QUICK_UNLOCK_BYTES)? else {
+        return Ok(None);
+    };
+    let plain = unprotect(QUICK_UNLOCK_ENTROPY, &protected).map_err(|_| StoreError::Corrupt)?;
+    if plain.len() < 8 + 2 + 16 + 8 + 4 + 32 || &plain[..8] != QUICK_UNLOCK_MAGIC {
+        return Err(StoreError::Corrupt);
+    }
+    let version = u16::from_le_bytes([plain[8], plain[9]]);
+    if version != 1 || &plain[10..26] != vault_id {
+        return Err(StoreError::Corrupt);
+    }
+    let stored_key_version = u64::from_le_bytes(
+        plain[26..34]
+            .try_into()
+            .map_err(|_| StoreError::Corrupt)?,
+    );
+    if stored_key_version != key_version {
+        return Err(StoreError::Corrupt);
+    }
+    let mut pos = 34usize;
+    let stored_origin = read_remembered_field(&plain, &mut pos, 256)?;
+    let stored_username = read_remembered_field(&plain, &mut pos, 64)?;
+    if stored_origin != origin || stored_username != username {
+        return Err(StoreError::Corrupt);
+    }
+    if plain.len() != pos + 32 {
+        return Err(StoreError::Corrupt);
+    }
+    let mut dek = Zeroizing::new([0u8; 32]);
+    dek.copy_from_slice(&plain[pos..]);
+    Ok(Some(dek))
+}
+
+pub fn clear_quick_unlock(dir: &Path, vault_id: &[u8; 16]) -> Result<(), StoreError> {
+    remove(&quick_unlock_path(dir, vault_id))
+}
+
 /// 有界读取:先看元数据判上限,再读;超限直接判损坏,不把巨型文件读进内存。
 fn read_bounded(path: &Path, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
     // DPAPI blob 比明文多一段头部,上限放一点余量,但绝不放任无界读取。

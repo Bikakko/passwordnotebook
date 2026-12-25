@@ -601,8 +601,16 @@ pub fn combo_add(hwnd: HWND, text: &str) {
     add_string(hwnd, CB_ADDSTRING, text);
 }
 
+pub fn combo_clear(hwnd: HWND) {
+    send_msg(hwnd, CB_RESETCONTENT, 0, 0);
+}
+
 pub fn combo_set_index(hwnd: HWND, index: i32) {
     send_msg(hwnd, CB_SETCURSEL, index.max(0) as usize, 0);
+}
+
+pub fn combo_clear_selection(hwnd: HWND) {
+    send_msg(hwnd, CB_SETCURSEL, usize::MAX, 0);
 }
 
 pub fn combo_index(hwnd: HWND) -> i32 {

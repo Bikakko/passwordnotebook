@@ -35,6 +35,12 @@ pub enum OnlineEventKind {
     WriteConflict,
     Registered,
     RegistrationFailed,
+    AccountOpened,
+    AccountOpenFailed,
+    VaultLocked,
+    VaultUnlockFailed,
+    RecoveryResetDone,
+    RecoveryResetFailed,
 }
 
 impl OnlineEventKind {
@@ -56,6 +62,8 @@ impl OnlineEventKind {
                 | Self::OpenFailed
                 | Self::CachedUnlockFailed
                 | Self::RestoreRequired
+                | Self::VaultLocked
+                | Self::RecoveryResetDone
         )
     }
 
@@ -85,6 +93,12 @@ impl OnlineEventKind {
                 | Self::RestoreRequired
                 | Self::WriteFailed
                 | Self::WriteConflict
+                | Self::AccountOpened
+                | Self::AccountOpenFailed
+                | Self::VaultLocked
+                | Self::VaultUnlockFailed
+                | Self::RecoveryResetDone
+                | Self::RecoveryResetFailed
         )
     }
 }
@@ -145,6 +159,140 @@ pub fn post_registration_login_failure_text(timed_out: bool) -> &'static str {
     }
 }
 
+/// 本地密码库解锁/设置失败的固定分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultFailureKind {
+    WrongPassword,
+    KeyFileMissing,
+    KeyVersionChanged,
+    BindingMismatch,
+    QuickUnlockUnavailable,
+    Network,
+    Protocol,
+    /// 新设备设置密码库解锁密码时，本地 key 已写好但首次同步失败。
+    SetupSavedSyncFailed,
+    /// 新设备设置失败后本机 key 缺失且登录导出密钥已不可用。
+    SetupKeyUnavailable,
+    Other,
+}
+
+/// 新设备设置密码库解锁密码失败/锁回后，界面应如何对齐本机 key 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultSetupResolution {
+    /// 本地 key 尚未写出但导出密钥仍可用：保留设置表单允许重试。
+    KeepSetup,
+    /// 本地 key 已写出：切回密码解锁页，直接用刚设置的密码解锁。
+    SwitchToUnlock,
+    /// 本地 key 不存在且导出密钥已丢失：只能退出登录重新登录。
+    Unavailable,
+}
+
+/// 根据本机 key 是否可用与登录导出密钥是否仍存在，决定 VaultSetup 的收口。
+#[must_use]
+pub fn resolve_vault_setup_state(
+    key_usable: bool,
+    export_key_available: bool,
+) -> VaultSetupResolution {
+    if key_usable {
+        VaultSetupResolution::SwitchToUnlock
+    } else if !export_key_available {
+        VaultSetupResolution::Unavailable
+    } else {
+        VaultSetupResolution::KeepSetup
+    }
+}
+
+/// 把 VaultSetup 收口结果应用到 UI 状态标志。
+pub fn apply_vault_setup_resolution(
+    resolution: VaultSetupResolution,
+    vault_setup: &mut bool,
+    vault_setup_unavailable: &mut bool,
+) {
+    match resolution {
+        VaultSetupResolution::KeepSetup => *vault_setup_unavailable = false,
+        VaultSetupResolution::SwitchToUnlock => {
+            *vault_setup = false;
+            *vault_setup_unavailable = false;
+        }
+        VaultSetupResolution::Unavailable => *vault_setup_unavailable = true,
+    }
+}
+
+const SETUP_SAVED_SYNC_FAILED_TEXT: &str =
+    "密码库解锁密码已保存到本机，但首次同步失败；请直接输入刚设置的密码解锁。";
+const SETUP_KEY_UNAVAILABLE_TEXT: &str =
+    "本机密码库解锁密钥缺失且无法重新获取，请退出登录后重新登录。";
+
+/// 密码库解锁/设置失败文案。
+#[must_use]
+pub fn vault_failure_text(kind: VaultFailureKind, setup: bool) -> &'static str {
+    if setup {
+        return match kind {
+            VaultFailureKind::SetupSavedSyncFailed => SETUP_SAVED_SYNC_FAILED_TEXT,
+            VaultFailureKind::SetupKeyUnavailable => SETUP_KEY_UNAVAILABLE_TEXT,
+            VaultFailureKind::KeyFileMissing => "无法保存本地密码库密钥文件，请检查磁盘空间和权限后重试。",
+            VaultFailureKind::Network => "网络连接失败或服务器暂时不可用，请稍后重试。",
+            VaultFailureKind::Protocol => "服务器响应异常，请稍后重试。",
+            VaultFailureKind::BindingMismatch | VaultFailureKind::KeyVersionChanged => {
+                "账号或密码库信息不匹配，请退出登录后重新登录。"
+            }
+            VaultFailureKind::QuickUnlockUnavailable => "快速解锁缓存不可用，请设置密码库解锁密码。",
+            VaultFailureKind::WrongPassword => "密码库解锁密码设置失败，请重试。",
+            VaultFailureKind::Other => "设置密码库解锁密码失败，请稍后重试。",
+        };
+    }
+    match kind {
+        VaultFailureKind::SetupSavedSyncFailed => SETUP_SAVED_SYNC_FAILED_TEXT,
+        VaultFailureKind::SetupKeyUnavailable => SETUP_KEY_UNAVAILABLE_TEXT,
+        VaultFailureKind::WrongPassword => "密码库解锁密码错误，请重试。",
+        VaultFailureKind::KeyFileMissing => {
+            "本机尚未设置密码库解锁密码，请退出登录后重新登录以完成设置。"
+        }
+        VaultFailureKind::KeyVersionChanged => {
+            "密码库密钥已更新，请退出登录后重新登录以重新设置密码库解锁密码。"
+        }
+        VaultFailureKind::BindingMismatch => {
+            "本地密码库密钥与本账号不匹配，请使用恢复码重置或重新登录。"
+        }
+        VaultFailureKind::QuickUnlockUnavailable => {
+            "Windows Hello 快速解锁缓存不可用，请输入密码库解锁密码。"
+        }
+        VaultFailureKind::Network => "网络连接失败或服务器暂时不可用，请稍后重试。",
+        VaultFailureKind::Protocol => "服务器响应异常，请稍后重试。",
+        VaultFailureKind::Other => "解锁密码库失败，请稍后重试。",
+    }
+}
+
+/// 恢复码重置失败的固定分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryResetFailureKind {
+    InvalidRecoveryCode,
+    InvalidInput,
+    RateLimited,
+    Network,
+    Protocol,
+    Other,
+}
+
+/// 恢复码重置失败文案；若登录密码已改动必须明确提醒。
+#[must_use]
+pub fn recovery_reset_failure_text(
+    kind: RecoveryResetFailureKind,
+    account_password_changed: bool,
+) -> &'static str {
+    if account_password_changed {
+        return "登录密码已重置，但密码库解锁密码保存失败；请重新登录后用恢复码重试设置解锁密码。";
+    }
+    match kind {
+        RecoveryResetFailureKind::InvalidRecoveryCode => "恢复码无效，请检查后重试。",
+        RecoveryResetFailureKind::InvalidInput => "用户名、新登录密码或解锁密码不符合要求。",
+        RecoveryResetFailureKind::RateLimited => "操作过于频繁，请稍后再试。",
+        RecoveryResetFailureKind::Network => "网络连接失败或服务器暂时不可用，请稍后重试。",
+        RecoveryResetFailureKind::Protocol => "服务器响应异常，请稍后重试。",
+        RecoveryResetFailureKind::Other => "重置登录密码或密码库解锁密码失败，请稍后重试。",
+    }
+}
+
 /// 状态栏在线指示文案。`None` 表示在线模式未激活(返回空串)。
 ///
 /// 传入的是与 `pnb_client_core::ServiceStatus` 对齐的简单分类,避免本模块
@@ -153,6 +301,7 @@ pub fn post_registration_login_failure_text(timed_out: bool) -> &'static str {
 pub enum OnlineStatusKind {
     SignedOut,
     Locked,
+    VaultLocked,
     FullSync,
     Ready,
     Reconnecting,
@@ -171,6 +320,7 @@ pub fn status_label(active: bool, status: OnlineStatusKind) -> &'static str {
     match status {
         OnlineStatusKind::SignedOut => "在线：未登录",
         OnlineStatusKind::Locked => "在线：已锁定",
+        OnlineStatusKind::VaultLocked => "在线：等待解锁密码库",
         OnlineStatusKind::FullSync => "在线：正在同步",
         OnlineStatusKind::Ready => "在线：已同步",
         OnlineStatusKind::Reconnecting => "在线：重连中（只读）",
@@ -285,5 +435,112 @@ mod tests {
         assert!(!post_registration_login_failure_text(false).is_empty());
         assert!(post_registration_login_failure_text(false).contains("账号已创建"));
         assert!(post_registration_login_failure_text(true).contains("自动登录超时"));
+    }
+
+    /// 两阶段登录/恢复码重置事件只更新解锁流程或清理旧镜像，不误装镜像。
+    #[test]
+    fn two_stage_event_kinds_have_expected_mirror_rules() {
+        for kind in [
+            OnlineEventKind::VaultLocked,
+            OnlineEventKind::RecoveryResetDone,
+        ] {
+            assert!(kind.clears_mirror(), "{kind:?} 应当清镜像");
+            assert!(!kind.refreshes_mirror(), "{kind:?} 不应装镜像");
+        }
+        for kind in [
+            OnlineEventKind::AccountOpened,
+            OnlineEventKind::AccountOpenFailed,
+            OnlineEventKind::VaultUnlockFailed,
+            OnlineEventKind::RecoveryResetFailed,
+        ] {
+            assert!(!kind.clears_mirror(), "{kind:?} 不应清镜像");
+            assert!(!kind.refreshes_mirror(), "{kind:?} 不应装镜像");
+            assert!(kind.refreshes_status(), "{kind:?} 应刷新状态栏");
+        }
+        assert_eq!(
+            status_label(true, OnlineStatusKind::VaultLocked),
+            "在线：等待解锁密码库"
+        );
+    }
+
+    /// 密码库解锁/恢复码重置失败文案按分类给出可操作提示，且不暴露底层错误。
+    #[test]
+    fn vault_and_recovery_failure_texts_are_actionable() {
+        let vault_kinds = [
+            VaultFailureKind::WrongPassword,
+            VaultFailureKind::KeyFileMissing,
+            VaultFailureKind::KeyVersionChanged,
+            VaultFailureKind::BindingMismatch,
+            VaultFailureKind::QuickUnlockUnavailable,
+            VaultFailureKind::Network,
+            VaultFailureKind::Protocol,
+            VaultFailureKind::SetupSavedSyncFailed,
+            VaultFailureKind::SetupKeyUnavailable,
+            VaultFailureKind::Other,
+        ];
+        for kind in vault_kinds {
+            assert!(!vault_failure_text(kind, false).is_empty(), "{kind:?}");
+            assert!(!vault_failure_text(kind, true).is_empty(), "{kind:?}");
+        }
+        assert!(vault_failure_text(VaultFailureKind::WrongPassword, false).contains("错误"));
+        assert!(vault_failure_text(VaultFailureKind::BindingMismatch, false).contains("恢复码"));
+        let recovery_kinds = [
+            RecoveryResetFailureKind::InvalidRecoveryCode,
+            RecoveryResetFailureKind::InvalidInput,
+            RecoveryResetFailureKind::RateLimited,
+            RecoveryResetFailureKind::Network,
+            RecoveryResetFailureKind::Protocol,
+            RecoveryResetFailureKind::Other,
+        ];
+        for kind in recovery_kinds {
+            assert!(!recovery_reset_failure_text(kind, false).is_empty(), "{kind:?}");
+        }
+        assert!(recovery_reset_failure_text(RecoveryResetFailureKind::InvalidRecoveryCode, false)
+            .contains("恢复码无效"));
+        let changed = recovery_reset_failure_text(
+            RecoveryResetFailureKind::Other,
+            true,
+        );
+        assert!(changed.contains("登录密码已重置"));
+        assert!(changed.contains("恢复码"));
+    }
+
+    /// 新设备设置首次同步失败/被锁回后，必须离开可重试死循环：
+    /// key 已写好则切回解锁页；key 缺失且无导出密钥则明确标为不可用。
+    #[test]
+    fn vault_setup_failure_resolution_never_stays_retry_loop() {
+        let resolution = resolve_vault_setup_state(true, false);
+        assert_eq!(resolution, VaultSetupResolution::SwitchToUnlock);
+        let (mut setup, mut unavailable) = (true, false);
+        apply_vault_setup_resolution(resolution, &mut setup, &mut unavailable);
+        assert!(!setup);
+        assert!(!unavailable);
+        assert!(
+            vault_failure_text(VaultFailureKind::SetupSavedSyncFailed, false)
+                .contains("已保存到本机")
+        );
+
+        let resolution = resolve_vault_setup_state(false, false);
+        assert_eq!(resolution, VaultSetupResolution::Unavailable);
+        let (mut setup, mut unavailable) = (true, false);
+        apply_vault_setup_resolution(resolution, &mut setup, &mut unavailable);
+        assert!(setup);
+        assert!(unavailable);
+        assert!(
+            vault_failure_text(VaultFailureKind::SetupKeyUnavailable, true)
+                .contains("退出登录")
+        );
+
+        let resolution = resolve_vault_setup_state(false, true);
+        assert_eq!(resolution, VaultSetupResolution::KeepSetup);
+        let (mut setup, mut unavailable) = (true, true);
+        apply_vault_setup_resolution(resolution, &mut setup, &mut unavailable);
+        assert!(setup);
+        assert!(!unavailable);
+
+        assert_eq!(
+            resolve_vault_setup_state(true, true),
+            VaultSetupResolution::SwitchToUnlock
+        );
     }
 }

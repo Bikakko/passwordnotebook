@@ -9,18 +9,24 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
-use pnb_client_core::{LockReason, ServiceStatus};
+use pnb_client_core::{LockReason, ServiceStatus, SessionStatus};
 use pnb_protocol::keyslot::SlotType;
 use zeroize::Zeroizing;
 
-use crate::online_sync::{RegistrationFailureKind, event_matches_generation};
+use crate::online_settings::OnlineClientSettings;
+use crate::online_sync::{
+    RecoveryResetFailureKind, RegistrationFailureKind, VaultFailureKind, VaultSetupResolution,
+    apply_vault_setup_resolution, event_matches_generation, resolve_vault_setup_state,
+};
+use crate::online_vault_key;
 use crate::recovery;
 use crate::win::app;
 use crate::win::online::events::{OnlineCommand, OnlineEvent, OnlineWrite};
 use crate::win::online::mirror::document_from_synced;
 use crate::win::online::state::OnlineUiState;
-use crate::win::online::{BridgeError, OnlineBridge};
+use crate::win::online::{BridgeError, OnlineBridge, store};
 
 /// 一次登录所需的非敏感输入 + 凭据(凭据 Drop 时清零)。
 pub struct LoginInput {
@@ -28,6 +34,32 @@ pub struct LoginInput {
     pub username: String,
     pub secret: Zeroizing<String>,
     pub recovery: bool,
+    pub remember_password: bool,
+    pub auto_login: bool,
+}
+
+struct PendingLogin {
+    server: String,
+    username: String,
+    password: Zeroizing<String>,
+    remember_password: bool,
+    auto_login: bool,
+    auto_restore: bool,
+}
+
+struct PendingRecovery {
+    server: String,
+    username: String,
+}
+
+/// 恢复码重置流程结束后交给 UI 的一次性提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryNotice {
+    Done,
+    Failed {
+        kind: RecoveryResetFailureKind,
+        account_password_changed: bool,
+    },
 }
 
 /// 一次注册流程的 UI 侧上下文(仅 UI 线程访问,凭据 Drop 时清零)。
@@ -52,6 +84,9 @@ thread_local! {
     static REGISTRATION_NOTICES: RefCell<VecDeque<RegistrationFailureNotice>> =
         const { RefCell::new(VecDeque::new()) };
     static NEXT_REGISTRATION_ID: Cell<u64> = const { Cell::new(0) };
+    static PENDING_LOGIN: RefCell<Option<PendingLogin>> = const { RefCell::new(None) };
+    static PENDING_RECOVERY: RefCell<Option<PendingRecovery>> = const { RefCell::new(None) };
+    static RECOVERY_NOTICES: RefCell<VecDeque<RecoveryNotice>> = const { RefCell::new(VecDeque::new()) };
 }
 
 fn next_registration_id() -> u64 {
@@ -80,6 +115,72 @@ fn cancel_and_clear_registration() {
     }
     clear_registration_thread_state();
     reset_registration_flags();
+}
+
+fn clear_pending_login() {
+    PENDING_LOGIN.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn clear_pending_recovery() {
+    PENDING_RECOVERY.with(|slot| *slot.borrow_mut() = None);
+    RECOVERY_NOTICES.with(|queue| queue.borrow_mut().clear());
+}
+
+fn data_dir() -> Option<PathBuf> {
+    store::default_data_dir().ok()
+}
+
+fn account_origin() -> String {
+    app::state()
+        .online
+        .as_ref()
+        .map(|bridge| bridge.service().session().endpoint_origin().to_owned())
+        .unwrap_or_default()
+}
+
+fn parse_hex_16(hex: &str) -> Option<[u8; 16]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for index in 0..16 {
+        let high = (bytes[index * 2] as char).to_digit(16)? as u8;
+        let low = (bytes[index * 2 + 1] as char).to_digit(16)? as u8;
+        out[index] = (high << 4) | low;
+    }
+    Some(out)
+}
+
+fn local_vault_key_usable(
+    origin: &str,
+    username: &str,
+    vault_id_hex: &str,
+    key_version: u64,
+) -> bool {
+    let Some(vault_id) = parse_hex_16(vault_id_hex) else {
+        return false;
+    };
+    let Some(dir) = data_dir() else {
+        return false;
+    };
+    matches!(
+        online_vault_key::peek_header(&dir, &vault_id),
+        Ok(Some(header))
+            if header.origin == origin
+                && header.username == username
+                && header.vault_id == vault_id
+                && header.key_version == key_version
+    )
+}
+
+fn update_settings<F: FnOnce(&mut OnlineClientSettings)>(f: F) {
+    let Some(dir) = data_dir() else { return };
+    let mut settings = OnlineClientSettings::load(&dir);
+    f(&mut settings);
+    if settings.save(&dir).is_err() {
+        crate::logging::warn("保存在线客户端本地设置失败");
+    }
 }
 
 /// 开始创建在线账号:生成恢复码并提交后台 OPAQUE setup 注册命令。
@@ -150,18 +251,29 @@ pub fn begin_registration(
     state.online_state.login_pending = false;
     state.online_state.auto_unlock_blocked = false;
     state.online_state.post_registration_login = false;
+    state.online_state.account_authenticated = false;
+    state.online_state.vault_setup = false;
+    state.online_state.vault_setup_unavailable = false;
+    state.online_state.vault_in_progress = false;
+    state.online_state.vault_pending = false;
+    state.online_state.vault_failure = None;
+    state.online_state.vault_failure_setup = false;
+    state.online_state.recovery_in_progress = false;
+    state.online_state.recovery_pending = false;
+    state.online_state.recovery_failure = None;
+    state.online_state.auto_login_requested = false;
+    state.online_state.auto_login_restore = false;
+    state.online_state.auto_hello_pending = false;
     Ok(())
 }
 
-/// 起一个后台桥(若尚未创建/或地址变了)并提交登录命令。
+/// 起一个后台桥(若尚未创建/或地址变了)并提交账号登录命令(第一阶段)。
 pub fn start_login(hwnd: windows::Win32::Foundation::HWND, input: LoginInput) -> Result<(), BridgeError> {
     ensure_bridge(hwnd, &input.server)?;
     let mut login = input;
     if login.recovery
         && let Some(normalized) = recovery::normalize(&login.secret)
     {
-        // 展示的恢复码带分组连字符且可能小写;注册时 OPAQUE 收到的是规范化
-        // 32 字符值,登录也必须用同一形式,否则服务端认证无法匹配。
         login.secret = normalized;
     }
     let slot = if login.recovery {
@@ -169,15 +281,237 @@ pub fn start_login(hwnd: windows::Win32::Foundation::HWND, input: LoginInput) ->
     } else {
         SlotType::Master
     };
-    submit_open(&login.username, slot, login.secret.as_str())?;
+    let origin = account_origin();
+    let send_result = {
+        let Some(bridge) = app::state().online.as_ref() else {
+            return Err(BridgeError::Closed);
+        };
+        bridge.send(OnlineCommand::OpenAccount {
+            username: login.username.clone(),
+            slot,
+            secret: Zeroizing::new(login.secret.as_bytes().to_vec()),
+            device_id: bridge.device_id().to_owned(),
+            device_name: bridge.device_name().to_owned(),
+            persist_cache: login.auto_login,
+        })
+    };
+    send_result?;
+    PENDING_LOGIN.with(|slot| {
+        *slot.borrow_mut() = Some(PendingLogin {
+            server: login.server.clone(),
+            username: login.username.clone(),
+            password: login.secret,
+            remember_password: login.remember_password,
+            auto_login: login.auto_login,
+            auto_restore: false,
+        });
+    });
     let state = app::state();
-    state.online_state.login_in_progress = true;
-    state.online_state.login_failed = false;
-    // 后台命令在途标记:UI 轮询超时后仍保持,直到收到任何终态事件。
-    state.online_state.login_pending = true;
-    // 用户显式重新登录:解除「锁定期间禁止自动解锁」。
-    state.online_state.auto_unlock_blocked = false;
-    state.online_state.post_registration_login = false;
+    let st = &mut state.online_state;
+    st.login_in_progress = true;
+    st.login_failed = false;
+    st.login_pending = true;
+    st.auto_unlock_blocked = false;
+    st.post_registration_login = false;
+    st.account_authenticated = false;
+    st.vault_setup = false;
+    st.vault_setup_unavailable = false;
+    st.vault_in_progress = false;
+    st.vault_pending = false;
+    st.vault_failure = None;
+    st.vault_failure_setup = false;
+    st.recovery_in_progress = false;
+    st.recovery_pending = false;
+    st.recovery_failure = None;
+    st.recovery_account_changed = false;
+    st.account_username = login.username;
+    st.account_server = login.server;
+    st.account_origin = origin;
+    st.account_vault_id.clear();
+    st.account_key_version = 0;
+    st.auto_login_requested = login.auto_login;
+    st.auto_login_restore = false;
+    st.auto_hello_pending = false;
+    Ok(())
+}
+
+/// 启动时的自动登录:只恢复账号会话，停在密码库解锁页。
+pub fn start_auto_login(
+    hwnd: windows::Win32::Foundation::HWND,
+    server: &str,
+    username: &str,
+) -> Result<(), BridgeError> {
+    ensure_bridge(hwnd, server)?;
+    let origin = account_origin();
+    let send_result = {
+        let Some(bridge) = app::state().online.as_ref() else {
+            return Err(BridgeError::Closed);
+        };
+        bridge.send(OnlineCommand::UnlockCached)
+    };
+    send_result?;
+    PENDING_LOGIN.with(|slot| {
+        *slot.borrow_mut() = Some(PendingLogin {
+            server: server.to_owned(),
+            username: username.to_owned(),
+            password: Zeroizing::new(String::new()),
+            remember_password: false,
+            auto_login: true,
+            auto_restore: true,
+        });
+    });
+    let state = app::state();
+    let st = &mut state.online_state;
+    st.login_in_progress = true;
+    st.login_failed = false;
+    st.login_pending = true;
+    st.auto_unlock_blocked = false;
+    st.post_registration_login = false;
+    st.account_authenticated = false;
+    st.vault_setup = false;
+    st.vault_setup_unavailable = false;
+    st.vault_in_progress = false;
+    st.vault_pending = false;
+    st.vault_failure = None;
+    st.vault_failure_setup = false;
+    st.account_username = username.to_owned();
+    st.account_server = server.to_owned();
+    st.account_origin = origin;
+    st.account_vault_id.clear();
+    st.account_key_version = 0;
+    st.auto_login_requested = true;
+    st.auto_login_restore = true;
+    st.auto_hello_pending = false;
+    Ok(())
+}
+
+pub fn start_vault_unlock_password(
+    username: &str,
+    password: Zeroizing<String>,
+) -> Result<(), BridgeError> {
+    let Some(bridge) = app::state().online.as_ref() else {
+        return Err(BridgeError::Closed);
+    };
+    bridge.send(OnlineCommand::UnlockVaultPassword {
+        username: username.to_owned(),
+        password,
+    })?;
+    let st = &mut app::state().online_state;
+    st.vault_in_progress = true;
+    st.vault_pending = true;
+    st.vault_failure = None;
+    st.vault_failure_setup = false;
+    Ok(())
+}
+
+pub fn start_vault_setup(
+    username: &str,
+    password: Zeroizing<String>,
+) -> Result<(), BridgeError> {
+    let Some(bridge) = app::state().online.as_ref() else {
+        return Err(BridgeError::Closed);
+    };
+    bridge.send(OnlineCommand::SetupVaultPassword {
+        username: username.to_owned(),
+        password,
+    })?;
+    let st = &mut app::state().online_state;
+    st.vault_in_progress = true;
+    st.vault_pending = true;
+    st.vault_failure = None;
+    st.vault_failure_setup = true;
+    Ok(())
+}
+
+pub fn start_vault_cached(username: &str) -> Result<(), BridgeError> {
+    let Some(bridge) = app::state().online.as_ref() else {
+        return Err(BridgeError::Closed);
+    };
+    bridge.send(OnlineCommand::UnlockVaultCached {
+        username: username.to_owned(),
+    })?;
+    let st = &mut app::state().online_state;
+    st.vault_in_progress = true;
+    st.vault_pending = true;
+    st.vault_failure = None;
+    st.vault_failure_setup = false;
+    Ok(())
+}
+
+pub fn start_recovery_reset(
+    hwnd: windows::Win32::Foundation::HWND,
+    server: String,
+    username: String,
+    recovery_code: Zeroizing<String>,
+    new_login_password: Zeroizing<String>,
+    new_vault_password: Zeroizing<String>,
+) -> Result<(), String> {
+    if login_busy() {
+        return Err("已有在线操作正在进行，请稍候。".to_string());
+    }
+    let normalized = recovery::normalize(&recovery_code)
+        .ok_or_else(|| "恢复码格式不正确，应为 32 位字符（可含连字符）。".to_string())?;
+    ensure_bridge(hwnd, &server).map_err(|error| format!("无法连接在线服务：{error}"))?;
+    let origin = account_origin();
+    let send_result = {
+        let Some(bridge) = app::state().online.as_ref() else {
+            return Err("在线后台未启动。".to_string());
+        };
+        let cancel = bridge.new_recovery_token();
+        bridge.send(OnlineCommand::ResetAccountWithRecovery {
+            username: username.clone(),
+            recovery_code: Zeroizing::new(normalized.as_bytes().to_vec()),
+            new_login_password,
+            new_vault_password,
+            device_id: bridge.device_id().to_owned(),
+            device_name: bridge.device_name().to_owned(),
+            cancel,
+        })
+    };
+    if let Err(error) = send_result {
+        return Err(format!("无法开始重置：{error}"));
+    }
+    PENDING_RECOVERY.with(|slot| {
+        *slot.borrow_mut() = Some(PendingRecovery {
+            server: server.clone(),
+            username: username.clone(),
+        });
+    });
+    RECOVERY_NOTICES.with(|queue| queue.borrow_mut().clear());
+    clear_pending_login();
+    if let Some(bridge) = app::state().online.as_ref() {
+        bridge.clear_pending_writes();
+    }
+    app::state().vault.clear_online_mirror();
+    let state = app::state();
+    let st = &mut state.online_state;
+    st.active = false;
+    st.status = ServiceStatus::Locked;
+    st.account_authenticated = false;
+    st.vault_setup = false;
+    st.vault_setup_unavailable = false;
+    st.login_in_progress = false;
+    st.login_failed = false;
+    st.login_pending = false;
+    st.auto_unlock_blocked = false;
+    st.post_registration_login = false;
+    st.vault_in_progress = false;
+    st.vault_pending = false;
+    st.vault_failure = None;
+    st.vault_failure_setup = false;
+    st.auto_login_requested = false;
+    st.auto_login_restore = false;
+    st.auto_hello_pending = false;
+    st.recovery_in_progress = true;
+    st.recovery_pending = true;
+    st.recovery_failure = None;
+    st.recovery_account_changed = false;
+    st.account_username = username;
+    st.account_server = server;
+    st.account_origin = origin;
+    st.account_vault_id.clear();
+    st.account_key_version = 0;
+    clear_write_notices();
     Ok(())
 }
 
@@ -222,67 +556,132 @@ pub fn shutdown_bridge() {
         bridge.shutdown();
     }
     clear_registration_thread_state();
+    clear_pending_login();
+    clear_pending_recovery();
     app::state().vault.clear_online_mirror();
     app::state().online_state = OnlineUiState::default();
     clear_write_notices();
 }
 
-/// 下发登录命令(主密码槽或恢复码槽)。
-pub fn submit_open(username: &str, slot: SlotType, secret: &str) -> Result<(), BridgeError> {
-    let Some(bridge) = app::state().online.as_ref() else {
-        return Err(BridgeError::Closed);
-    };
-    let device_id = bridge.device_id().to_owned();
-    let device_name = bridge.device_name().to_owned();
-    let command = match slot {
-        SlotType::Master => OnlineCommand::OpenPassword {
-            username: username.to_owned(),
-            slot: SlotType::Master,
-            secret: Zeroizing::new(secret.as_bytes().to_vec()),
-            device_id,
-            device_name,
-        },
-        SlotType::Recovery => OnlineCommand::OpenRecovery {
-            username: username.to_owned(),
-            secret: Zeroizing::new(secret.as_bytes().to_vec()),
-            device_id,
-            device_name,
-        },
-    };
-    bridge.send(command)
-}
-
-/// 主动锁定在线会话(保留快速解锁缓存),并停实时驱动。
+/// 主动锁定在线会话(完全锁回登录页,清账号会话),并停实时驱动。
 ///
 /// **fail-closed**:直接同步调用门面停实时并锁定,而不是往命令队列里投
-/// `Lock`。命令队列可能已关闭或已满(`try_send` 失败),那样界面显示「已锁定」
-/// 而后台会话仍解锁、DEK 留在内存、实时驱动继续跑。门面是 `Clone` 的共享
-/// `Arc` 句柄,从 UI 线程直接调用与后台线程操作同一份状态,可靠且幂等。
+/// `Lock`。
 pub fn lock() {
     if let Some(bridge) = app::state().online.as_ref() {
         bridge.cancel_registration();
+        bridge.cancel_recovery();
         let service = bridge.service();
         service.stop_realtime();
-        // **无条件** lock:即使当前尚未解锁(登录在途),SessionManager 也会递增
-        // 代次,使在途登录返回 SessionState 并放弃结果;锁定后新开始的登录则会
-        // 被 auto_unlock_blocked 拦住,不会被自动装回界面。
         service.lock(LockReason::Manual);
-        // 同步丢弃待重试草稿(含条目明文),不等命令队列。
         bridge.clear_pending_writes();
     }
     clear_registration_thread_state();
+    clear_pending_login();
+    clear_pending_recovery();
     app::state().vault.clear_online_mirror();
     let state = app::state();
-    state.online_state.active = false;
+    state.online_state = OnlineUiState::default();
     state.online_state.status = ServiceStatus::Locked;
-    state.online_state.login_in_progress = false;
-    state.online_state.login_failed = false;
-    state.online_state.login_pending = false;
-    state.online_state.registration_in_progress = false;
-    state.online_state.registration_pending = false;
-    state.online_state.post_registration_login = false;
     state.online_state.auto_unlock_blocked = true;
     clear_write_notices();
+}
+
+/// 锁定密码库但保留账号会话(手动锁定/空闲/锁屏),回到密码库解锁页。
+pub fn lock_vault() {
+    let backend_kept = if let Some(bridge) = app::state().online.as_ref() {
+        bridge.cancel_registration();
+        bridge.cancel_recovery();
+        let service = bridge.service();
+        service.stop_realtime();
+        service.lock_vault(LockReason::Manual);
+        bridge.clear_pending_writes();
+        service.session().status() == SessionStatus::VaultLocked
+    } else {
+        false
+    };
+    clear_registration_thread_state();
+    clear_pending_login();
+    app::state().vault.clear_online_mirror();
+    clear_write_notices();
+    let setup_binding = if backend_kept {
+        let state = app::state();
+        state.online_state.vault_setup.then(|| {
+            (
+                state.online_state.account_origin.clone(),
+                state.online_state.account_username.clone(),
+                state.online_state.account_vault_id.clone(),
+                state.online_state.account_key_version,
+            )
+        })
+    } else {
+        None
+    };
+    let setup_resolution = setup_binding
+        .as_ref()
+        .map(|(origin, username, vault_id, key_version)| {
+            let key_usable = local_vault_key_usable(origin, username, vault_id, *key_version);
+            resolve_vault_setup_state(key_usable, has_pending_export_key())
+        });
+    let state = app::state();
+    if backend_kept {
+        let st = &mut state.online_state;
+        st.active = false;
+        st.status = ServiceStatus::VaultLocked;
+        st.account_authenticated = true;
+        // 新设备设置途中被锁回时，本地 key 可能已写好(或导出密钥已被安装
+        // 步骤消耗):据此改为「用刚设的密码解锁」或明确标出无法再设置，
+        // 避免停在无法重试的设置页。
+        if let Some(resolution) = setup_resolution {
+            let mut setup = st.vault_setup;
+            let mut unavailable = st.vault_setup_unavailable;
+            apply_vault_setup_resolution(resolution, &mut setup, &mut unavailable);
+            st.vault_setup = setup;
+            st.vault_setup_unavailable = unavailable;
+        }
+        st.vault_in_progress = false;
+        st.vault_pending = false;
+        st.vault_failure = None;
+        st.vault_failure_setup = false;
+        st.login_in_progress = false;
+        st.login_failed = false;
+        st.login_pending = false;
+        st.registration_in_progress = false;
+        st.registration_pending = false;
+        st.post_registration_login = false;
+        st.auto_unlock_blocked = false;
+        st.auto_hello_pending = false;
+    } else {
+        state.online_state = OnlineUiState::default();
+        state.online_state.status = ServiceStatus::Locked;
+    }
+}
+
+/// 登出账号:后台清理会话/缓存/检查点,本地保留账号历史、记住密码与本机解锁密钥。
+pub fn logout() -> Result<(), BridgeError> {
+    let mut result = Ok(());
+    if let Some(bridge) = app::state().online.as_ref() {
+        bridge.cancel_registration();
+        bridge.cancel_recovery();
+        if let Err(error) = bridge.send(OnlineCommand::Logout) {
+            let service = bridge.service();
+            service.stop_realtime();
+            service.lock(LockReason::Logout);
+            if let Ok(dir) = store::default_data_dir() {
+                store::clear_session_cache(&dir);
+            }
+            result = Err(error);
+        }
+        bridge.clear_pending_writes();
+    }
+    clear_registration_thread_state();
+    clear_pending_login();
+    clear_pending_recovery();
+    app::state().vault.clear_online_mirror();
+    app::state().online_state = OnlineUiState::default();
+    clear_write_notices();
+    update_settings(|settings| settings.clear_auto_login());
+    result
 }
 
 /// 打开成功后启动实时通知驱动:其它设备的改动经 WebSocket 通知拉取。
@@ -371,6 +770,81 @@ pub fn pump_events() -> bool {
 }
 
 /// 把一条事件应用到 AppState。返回 `true` 表示列表/镜像需要重排。
+fn apply_account_opened(vault_id: &str, key_version: u64) -> bool {
+    let pending = PENDING_LOGIN.with(|slot| slot.borrow_mut().take());
+    let (post_registration, (server, username, password, remember_password, auto_login, auto_restore)) = {
+        let state = app::state();
+        let post_registration = state.online_state.post_registration_login;
+        let fields = match pending {
+            Some(pending) => (
+                pending.server,
+                pending.username,
+                pending.password,
+                pending.remember_password,
+                pending.auto_login,
+                pending.auto_restore,
+            ),
+            None => (
+                state.online_state.account_server.clone(),
+                state.online_state.account_username.clone(),
+                Zeroizing::new(String::new()),
+                false,
+                state.online_state.auto_login_requested,
+                state.online_state.auto_login_restore,
+            ),
+        };
+        (post_registration, fields)
+    };
+    let origin = account_origin();
+    if let Some(dir) = data_dir() {
+        let mut settings = OnlineClientSettings::load(&dir);
+        settings.record_login(&server, &username);
+        if !auto_restore {
+            settings.clear_auto_login();
+        }
+        if settings.save(&dir).is_err() {
+            crate::logging::warn("保存在线账号历史失败");
+        }
+        if remember_password && !password.is_empty() {
+            if store::remember_password(&dir, &origin, &username, password.as_str()).is_err() {
+                crate::logging::warn("保存记住密码失败");
+            }
+        } else if !auto_restore {
+            let _ = store::forget_password(&dir, &origin, &username);
+        }
+    }
+    drop(password);
+    let vault_usable = local_vault_key_usable(&origin, &username, vault_id, key_version);
+    let has_export_key = app::state()
+        .online
+        .as_ref()
+        .is_some_and(|bridge| bridge.service().session().has_pending_export_key());
+    let state = app::state();
+    let st = &mut state.online_state;
+    st.active = false;
+    st.status = ServiceStatus::VaultLocked;
+    st.login_in_progress = false;
+    st.login_pending = false;
+    st.login_failed = false;
+    st.account_authenticated = true;
+    st.vault_setup = !vault_usable;
+    st.vault_setup_unavailable = !vault_usable && !has_export_key;
+    st.vault_in_progress = false;
+    st.vault_pending = false;
+    st.vault_failure = None;
+    st.vault_failure_setup = false;
+    st.account_username = username;
+    st.account_server = server;
+    st.account_origin = origin;
+    st.account_vault_id = vault_id.to_owned();
+    st.account_key_version = key_version;
+    st.auto_login_requested = auto_login;
+    st.auto_login_restore = auto_restore;
+    st.auto_hello_pending = auto_restore && vault_usable;
+    st.post_registration_login = post_registration;
+    true
+}
+
 fn apply_event(event: &OnlineEvent) -> bool {
     let kind = event.kind();
     use crate::online_sync::OnlineEventKind as K;
@@ -392,7 +866,7 @@ fn apply_event(event: &OnlineEvent) -> bool {
         app::state().vault.clear_online_mirror();
         if matches!(
             kind,
-            K::Locked | K::LoggedOut | K::LogoutFailed
+            K::Locked | K::LoggedOut | K::LogoutFailed | K::VaultLocked | K::RecoveryResetDone
         ) {
             app::state().online_state.active = false;
         }
@@ -400,12 +874,14 @@ fn apply_event(event: &OnlineEvent) -> bool {
 
     match event {
         OnlineEvent::Opened { .. } => {
-            // 新会话开始:丢弃旧会话残留的写提示与暂存草稿(含明文)。
             if let Some(bridge) = app::state().online.as_ref() {
                 bridge.clear_pending_writes();
             }
             clear_write_notices();
-            let _ = install_opened();
+            let auto_login = app::state().online_state.auto_login_requested;
+            if install_opened() {
+                update_settings(|settings| settings.auto_login = auto_login);
+            }
             return true;
         }
         OnlineEvent::Synced { .. } | OnlineEvent::RestoreAccepted { .. } => {
@@ -413,31 +889,233 @@ fn apply_event(event: &OnlineEvent) -> bool {
                 return kind.refreshes_status();
             }
         }
+        OnlineEvent::AccountOpened {
+            vault_id,
+            key_version,
+            ..
+        } => {
+            if let Some(bridge) = app::state().online.as_ref() {
+                bridge.clear_pending_writes();
+            }
+            clear_write_notices();
+            return apply_account_opened(vault_id, *key_version);
+        }
+        OnlineEvent::AccountOpenFailed { .. } => {
+            clear_pending_login();
+            let auto_restore = app::state().online_state.auto_login_restore;
+            let state = app::state();
+            state.online_state.active = false;
+            state.online_state.login_in_progress = false;
+            state.online_state.login_failed = true;
+            state.online_state.login_pending = false;
+            state.online_state.account_authenticated = false;
+            state.online_state.vault_setup = false;
+            state.online_state.vault_setup_unavailable = false;
+            state.online_state.vault_in_progress = false;
+            state.online_state.vault_pending = false;
+            state.online_state.vault_failure = None;
+            state.online_state.auto_login_requested = false;
+            state.online_state.auto_hello_pending = false;
+            if auto_restore {
+                update_settings(|settings| settings.clear_auto_login());
+            }
+        }
+        OnlineEvent::CachedUnlockFailed { .. } => {
+            clear_pending_login();
+            update_settings(|settings| settings.clear_auto_login());
+            let state = app::state();
+            state.online_state.active = false;
+            state.online_state.login_in_progress = false;
+            state.online_state.login_failed = true;
+            state.online_state.login_pending = false;
+            state.online_state.account_authenticated = false;
+            state.online_state.vault_setup = false;
+            state.online_state.vault_setup_unavailable = false;
+            state.online_state.vault_in_progress = false;
+            state.online_state.vault_pending = false;
+            state.online_state.vault_failure = None;
+            state.online_state.auto_login_requested = false;
+            state.online_state.auto_hello_pending = false;
+        }
+        OnlineEvent::OpenFailed { .. } => {
+            clear_pending_login();
+            let state = app::state();
+            state.online_state.active = false;
+            state.online_state.login_in_progress = false;
+            state.online_state.login_failed = true;
+            state.online_state.login_pending = false;
+            state.online_state.account_authenticated = false;
+            state.online_state.vault_setup = false;
+            state.online_state.vault_setup_unavailable = false;
+            state.online_state.auto_login_requested = false;
+        }
+        OnlineEvent::VaultLocked { .. } => {
+            clear_pending_login();
+            if let Some(bridge) = app::state().online.as_ref() {
+                bridge.clear_pending_writes();
+            }
+            clear_write_notices();
+            let state = app::state();
+            state.online_state.active = false;
+            state.online_state.status = ServiceStatus::VaultLocked;
+            state.online_state.account_authenticated = true;
+            state.online_state.vault_setup = false;
+            state.online_state.vault_setup_unavailable = false;
+            state.online_state.vault_in_progress = false;
+            state.online_state.vault_pending = false;
+            state.online_state.vault_failure = None;
+            state.online_state.vault_failure_setup = false;
+            state.online_state.login_in_progress = false;
+            state.online_state.login_failed = false;
+            state.online_state.login_pending = false;
+            state.online_state.auto_hello_pending = false;
+        }
+        OnlineEvent::VaultUnlockFailed {
+            kind: failure,
+            setup,
+            ..
+        } => {
+            let resolution = if *setup {
+                let binding = {
+                    let state = app::state();
+                    (
+                        state.online_state.account_origin.clone(),
+                        state.online_state.account_username.clone(),
+                        state.online_state.account_vault_id.clone(),
+                        state.online_state.account_key_version,
+                    )
+                };
+                let key_usable = local_vault_key_usable(
+                    &binding.0,
+                    &binding.1,
+                    &binding.2,
+                    binding.3,
+                );
+                Some(resolve_vault_setup_state(
+                    key_usable,
+                    has_pending_export_key(),
+                ))
+            } else {
+                None
+            };
+            let state = app::state();
+            state.online_state.vault_in_progress = false;
+            state.online_state.vault_pending = false;
+            state.online_state.vault_failure = Some(*failure);
+            state.online_state.vault_failure_setup = *setup;
+            state.online_state.auto_hello_pending = false;
+            if let Some(resolution) = resolution {
+                let mut setup = state.online_state.vault_setup;
+                let mut unavailable = state.online_state.vault_setup_unavailable;
+                apply_vault_setup_resolution(resolution, &mut setup, &mut unavailable);
+                state.online_state.vault_setup = setup;
+                state.online_state.vault_setup_unavailable = unavailable;
+                match resolution {
+                    VaultSetupResolution::KeepSetup => {}
+                    VaultSetupResolution::SwitchToUnlock => {
+                        state.online_state.vault_failure =
+                            Some(VaultFailureKind::SetupSavedSyncFailed);
+                        state.online_state.vault_failure_setup = false;
+                    }
+                    VaultSetupResolution::Unavailable => {
+                        state.online_state.vault_failure =
+                            Some(VaultFailureKind::SetupKeyUnavailable);
+                        state.online_state.vault_failure_setup = true;
+                    }
+                }
+            }
+        }
+        OnlineEvent::RecoveryResetDone { .. } => {
+            let pending = PENDING_RECOVERY.with(|slot| slot.borrow_mut().take());
+            if let (Some(dir), Some(pending)) = (data_dir(), pending.as_ref()) {
+                let origin = account_origin();
+                let _ = store::forget_password(&dir, &origin, &pending.username);
+                let mut settings = OnlineClientSettings::load(&dir);
+                settings.record_login(&pending.server, &pending.username);
+                settings.clear_auto_login();
+                if settings.save(&dir).is_err() {
+                    crate::logging::warn("保存重置后的在线设置失败");
+                }
+            }
+            clear_pending_login();
+            let state = app::state();
+            state.online_state = OnlineUiState::default();
+            state.online_state.status = ServiceStatus::SignedOut;
+            RECOVERY_NOTICES.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                queue.clear();
+                queue.push_back(RecoveryNotice::Done);
+            });
+        }
+        OnlineEvent::RecoveryResetFailed {
+            kind: failure,
+            account_password_changed,
+            ..
+        } => {
+            let pending = PENDING_RECOVERY.with(|slot| slot.borrow_mut().take());
+            if *account_password_changed
+                && let (Some(dir), Some(pending)) = (data_dir(), pending.as_ref())
+            {
+                let origin = account_origin();
+                let _ = store::forget_password(&dir, &origin, &pending.username);
+                let mut settings = OnlineClientSettings::load(&dir);
+                settings.record_login(&pending.server, &pending.username);
+                settings.clear_auto_login();
+                if settings.save(&dir).is_err() {
+                    crate::logging::warn("保存重置失败后的在线设置失败");
+                }
+            }
+            clear_pending_login();
+            let state = app::state();
+            state.online_state.active = false;
+            state.online_state.status = ServiceStatus::SignedOut;
+            state.online_state.recovery_in_progress = false;
+            state.online_state.recovery_pending = false;
+            state.online_state.recovery_failure = Some(*failure);
+            state.online_state.recovery_account_changed = *account_password_changed;
+            RECOVERY_NOTICES.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                queue.clear();
+                queue.push_back(RecoveryNotice::Failed {
+                    kind: *failure,
+                    account_password_changed: *account_password_changed,
+                });
+            });
+        }
         OnlineEvent::StatusChanged { status, .. } => {
-            if matches!(status, ServiceStatus::SignedOut | ServiceStatus::Locked) {
+            if matches!(
+                status,
+                ServiceStatus::SignedOut | ServiceStatus::Locked | ServiceStatus::VaultLocked
+            ) {
                 if let Some(bridge) = app::state().online.as_ref() {
                     bridge.clear_pending_writes();
                 }
                 clear_write_notices();
             }
             let state = app::state();
-            // 会话被远端撤销/刷新失败时,SessionManager 内部已经锁定并产生了新
-            // 代次,但这里只收到一条 StatusChanged(Locked/SignedOut),不会再有
-            // 独立的 Locked 事件来清镜像。必须在这里也清掉,否则 vault.is_unlocked()
-            // 仍为真、列表明文继续展示。
-            if matches!(status, ServiceStatus::SignedOut | ServiceStatus::Locked) {
+            if matches!(
+                status,
+                ServiceStatus::SignedOut | ServiceStatus::Locked | ServiceStatus::VaultLocked
+            ) {
                 state.vault.clear_online_mirror();
                 state.online_state.active = false;
-                // 不在这里清 login_in_progress/login_pending:Locked 也是登录前的
-                // 初始态(代次未变),其他在途任务收尾时用当前代次发的
-                // StatusChanged(Locked) 可能恰好落在登录途中,提前清会让互斥按钮
-                // 闪回可用。这两个标记只由 OnlineEvent::Locked、session::lock() 与
-                // Open 终态事件清理。
-            } else if state.online_state.auto_unlock_blocked {
-                // 锁定期间不要因为一条非锁定状态把在线入口重新藏起来。
-                state.online_state.active = false;
+                if matches!(status, ServiceStatus::SignedOut | ServiceStatus::Locked) {
+                    state.online_state.vault_in_progress = false;
+                    state.online_state.vault_pending = false;
+                    state.online_state.vault_failure = None;
+                    state.online_state.vault_failure_setup = false;
+                    state.online_state.recovery_in_progress = false;
+                    state.online_state.recovery_pending = false;
+                    if state.online_state.account_authenticated {
+                        state.online_state.account_authenticated = false;
+                        state.online_state.vault_setup = false;
+                        state.online_state.vault_setup_unavailable = false;
+                        state.online_state.auto_login_requested = false;
+                        state.online_state.auto_hello_pending = false;
+                    }
+                }
             } else {
-                state.online_state.active = true;
+                state.online_state.active = !state.online_state.auto_unlock_blocked;
             }
             state.online_state.status = status.clone();
         }
@@ -445,6 +1123,7 @@ fn apply_event(event: &OnlineEvent) -> bool {
             if let Some(bridge) = app::state().online.as_ref() {
                 bridge.clear_pending_writes();
             }
+            clear_pending_login();
             clear_write_notices();
             let state = app::state();
             state.online_state.active = false;
@@ -452,34 +1131,30 @@ fn apply_event(event: &OnlineEvent) -> bool {
             state.online_state.login_in_progress = false;
             state.online_state.login_failed = false;
             state.online_state.login_pending = false;
+            state.online_state.account_authenticated = false;
+            state.online_state.vault_setup = false;
+            state.online_state.vault_setup_unavailable = false;
+            state.online_state.vault_in_progress = false;
+            state.online_state.vault_pending = false;
+            state.online_state.auto_login_requested = false;
         }
         OnlineEvent::LoggedOut { .. } | OnlineEvent::LogoutFailed { .. } => {
             if let Some(bridge) = app::state().online.as_ref() {
                 bridge.clear_pending_writes();
             }
             clear_registration_thread_state();
+            clear_pending_login();
+            clear_pending_recovery();
             clear_write_notices();
             app::state().online_state = OnlineUiState::default();
         }
-        OnlineEvent::OpenFailed { .. } | OnlineEvent::CachedUnlockFailed { .. } => {
-            let state = app::state();
-            state.online_state.active = false;
-            state.online_state.login_in_progress = false;
-            state.online_state.login_failed = true;
-            state.online_state.login_pending = false;
-        }
         OnlineEvent::RestoreRequired { .. } => {
             let state = app::state();
-            // 登录命令已以「需要恢复」为终态结束,后台不再有在途 Open。
             state.online_state.login_pending = false;
-            if state.online_state.auto_unlock_blocked {
-                // 锁定期间不弹恢复确认(handle_restore_required 也会拦);
-                // 后台已被 session::lock 锁回,这里保持未激活。
-                state.online_state.active = false;
-            } else {
-                state.online_state.active = true;
-            }
-            // 状态由随后的 StatusChanged(RestoreRequired) 刷新。
+            state.online_state.vault_in_progress = false;
+            state.online_state.vault_pending = false;
+            state.online_state.auto_hello_pending = false;
+            state.online_state.active = !state.online_state.auto_unlock_blocked;
         }
         OnlineEvent::Registered { registration_id, .. } => {
             let matched = PENDING_REGISTRATION.with(|slot| {
@@ -576,10 +1251,20 @@ fn install_opened() -> bool {
     install_mirror();
     let state = app::state();
     state.online_state.active = true;
+    state.online_state.status = ServiceStatus::Ready;
     state.online_state.login_in_progress = false;
     state.online_state.login_failed = false;
     state.online_state.login_pending = false;
     state.online_state.post_registration_login = false;
+    state.online_state.account_authenticated = true;
+    state.online_state.vault_setup = false;
+    state.online_state.vault_setup_unavailable = false;
+    state.online_state.vault_in_progress = false;
+    state.online_state.vault_pending = false;
+    state.online_state.vault_failure = None;
+    state.online_state.vault_failure_setup = false;
+    state.online_state.auto_hello_pending = false;
+    state.online_state.auto_login_restore = false;
     true
 }
 
@@ -756,12 +1441,14 @@ pub fn backend_unlocked() -> bool {
 fn lock_online_backend_only() {
     if let Some(bridge) = app::state().online.as_ref() {
         bridge.cancel_registration();
+        bridge.cancel_recovery();
         let service = bridge.service();
         service.stop_realtime();
         service.lock(LockReason::Manual);
         bridge.clear_pending_writes();
     }
     clear_registration_thread_state();
+    clear_pending_login();
     clear_write_notices();
     let state = app::state();
     state.online_state.active = false;
@@ -771,17 +1458,33 @@ fn lock_online_backend_only() {
     state.online_state.registration_in_progress = false;
     state.online_state.registration_pending = false;
     state.online_state.post_registration_login = false;
+    state.online_state.account_authenticated = false;
+    state.online_state.vault_setup = false;
+    state.online_state.vault_setup_unavailable = false;
+    state.online_state.vault_in_progress = false;
+    state.online_state.vault_pending = false;
+    state.online_state.auto_login_requested = false;
+    state.online_state.auto_hello_pending = false;
     state.online_state.auto_unlock_blocked = true;
 }
 
 /// 清掉登录/注册进行中与失败标记、取消在途注册(锁定等收尾路径调用)。
 pub fn clear_login_state() {
     cancel_and_clear_registration();
+    if let Some(bridge) = app::state().online.as_ref() {
+        bridge.cancel_recovery();
+    }
+    clear_pending_login();
+    clear_pending_recovery();
     let state = app::state();
     state.online_state.login_in_progress = false;
     state.online_state.login_failed = false;
     state.online_state.login_pending = false;
     state.online_state.post_registration_login = false;
+    state.online_state.vault_in_progress = false;
+    state.online_state.vault_pending = false;
+    state.online_state.recovery_in_progress = false;
+    state.online_state.recovery_pending = false;
 }
 
 /// 取消并清掉注册流程状态(锁定/清场路径调用)。
@@ -854,6 +1557,8 @@ pub fn take_registration_for_login(registration_id: u64) -> Option<LoginInput> {
         username: pending.username,
         secret: pending.password,
         recovery: false,
+        remember_password: false,
+        auto_login: false,
     })
 }
 
@@ -882,6 +1587,66 @@ pub fn login_busy() -> bool {
         || state.online_state.login_pending
         || state.online_state.registration_in_progress
         || state.online_state.registration_pending
+        || state.online_state.vault_busy()
+        || state.online_state.recovery_busy()
+}
+
+/// 密码库解锁/设置是否在途。
+pub fn vault_busy() -> bool {
+    app::state().online_state.vault_busy()
+}
+
+/// 恢复码重置是否在途。
+pub fn recovery_busy() -> bool {
+    app::state().online_state.recovery_busy()
+}
+
+/// 当前在线会话是否已通过账号认证(处于密码库解锁页或已解锁)。
+pub fn account_authenticated() -> bool {
+    app::state().online_state.account_authenticated
+}
+
+/// 当前账号是否存在可用的本机 DPAPI 快速解锁缓存(用于显示 Hello 按钮)。
+pub fn quick_unlock_available() -> bool {
+    let state = app::state();
+    let Some(vault_id) = parse_hex_16(&state.online_state.account_vault_id) else {
+        return false;
+    };
+    data_dir().is_some_and(|dir| store::quick_unlock_exists(&dir, &vault_id))
+}
+
+/// 当前账号是否还有可用于新设备设置密码的登录导出密钥。
+pub fn has_pending_export_key() -> bool {
+    app::state()
+        .online
+        .as_ref()
+        .is_some_and(|bridge| bridge.service().session().has_pending_export_key())
+}
+
+/// 取出下一条恢复码重置提示(UI 线程事件泵后调用)。
+pub fn take_recovery_notice() -> Option<RecoveryNotice> {
+    RECOVERY_NOTICES.with(|queue| queue.borrow_mut().pop_front())
+}
+
+/// 当前自动登录恢复失败标记(供 UI 选择提示文案)。
+pub fn auto_login_restore() -> bool {
+    app::state().online_state.auto_login_restore
+}
+
+/// 清除自动登录恢复标记。
+pub fn clear_auto_login_restore() {
+    app::state().online_state.auto_login_restore = false;
+}
+
+/// 取出自动登录后待弹出的 Windows Hello 标记。
+pub fn take_auto_hello_pending() -> bool {
+    let state = app::state();
+    if state.online_state.auto_hello_pending {
+        state.online_state.auto_hello_pending = false;
+        true
+    } else {
+        false
+    }
 }
 
 /// UI 定时器驱动的一次在线轮询(约每秒一次):
@@ -922,16 +1687,38 @@ pub fn poll_realtime() -> bool {
             false
         } else {
             state.online_state.status = status.clone();
-            if matches!(status, ServiceStatus::SignedOut | ServiceStatus::Locked) {
+            if matches!(
+                status,
+                ServiceStatus::SignedOut | ServiceStatus::Locked | ServiceStatus::VaultLocked
+            ) {
                 state.vault.clear_online_mirror();
                 state.online_state.active = false;
+            }
+            if matches!(status, ServiceStatus::SignedOut | ServiceStatus::Locked) {
+                state.online_state.vault_in_progress = false;
+                state.online_state.vault_pending = false;
+                state.online_state.recovery_in_progress = false;
+                state.online_state.recovery_pending = false;
+                if state.online_state.account_authenticated {
+                    state.online_state.account_authenticated = false;
+                    state.online_state.vault_setup = false;
+                    state.online_state.vault_setup_unavailable = false;
+                    state.online_state.auto_login_requested = false;
+                    state.online_state.auto_hello_pending = false;
+                }
+            }
+            if matches!(status, ServiceStatus::VaultLocked) {
+                state.online_state.account_authenticated = true;
             }
             true
         }
     };
 
-    // 会话已锁/登出:镜像清掉即可,不拉实时。
-    if matches!(status, ServiceStatus::SignedOut | ServiceStatus::Locked) {
+    // 会话已锁/登出/等待本地解锁:镜像清掉即可,不拉实时。
+    if matches!(
+        status,
+        ServiceStatus::SignedOut | ServiceStatus::Locked | ServiceStatus::VaultLocked
+    ) {
         return changed;
     }
     if !backend_unlocked {

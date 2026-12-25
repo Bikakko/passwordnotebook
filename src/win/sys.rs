@@ -45,6 +45,7 @@ pub const BS_GROUPBOX: u32 = 0x0000_0007;
 pub const BS_TYPEMASK: u32 = 0x0000_000F;
 
 // ---------- 下拉框 / 列表框 ----------
+pub const CBS_DROPDOWN: u32 = 0x0002;
 pub const CBS_DROPDOWNLIST: u32 = 0x0003;
 pub const LBS_NOTIFY: u32 = 0x0001;
 /// 自绘列表项(固定行高,配合 WM_MEASUREITEM / WM_DRAWITEM)。
@@ -130,6 +131,7 @@ pub const IDCANCEL: usize = 2;
 pub const BM_SETCHECK: u32 = 0x00F1;
 
 pub const CB_ADDSTRING: u32 = 0x0143;
+pub const CB_RESETCONTENT: u32 = 0x014B;
 pub const CB_SETCURSEL: u32 = 0x014E;
 pub const CB_GETCURSEL: u32 = 0x0147;
 pub const CB_GETLBTEXTLEN: u32 = 0x0149;
@@ -225,6 +227,7 @@ pub const BN_SETFOCUS: u16 = 6;
 pub const EN_CHANGE: u16 = 0x0300;
 pub const LBN_SELCHANGE: u16 = 1;
 pub const CBN_SELCHANGE: u16 = 1;
+pub const CBN_EDITCHANGE: u16 = 5;
 
 // ---------- 会话通知 ----------
 pub const WTS_SESSION_LOCK: u32 = 0x7;
