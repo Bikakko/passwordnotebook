@@ -61,15 +61,15 @@ const ID_UNLOCK_PATH: usize = 2004;
 const ID_UNLOCK_PW_LABEL: usize = 2006;
 const ID_UNLOCK_PW: usize = 2007;
 const ID_UNLOCK_SHOW: usize = 2008;
-const ID_UNLOCK_BTN: usize = 2009;
+pub const ID_UNLOCK_BTN: usize = 2009;
 pub const ID_HELLO_BTN: usize = 2010;
 const ID_FORGOT_BTN: usize = 2011;
 pub const ID_GOTO_CREATE_BTN: usize = 2012;
 const ID_UNLOCK_ERROR: usize = 2013;
 /// 解锁页「在线登录…」入口。
-const ID_ONLINE_BTN: usize = 2014;
+pub const ID_ONLINE_BTN: usize = 2014;
 /// 解锁页「创建在线账号…」入口。
-const ID_ONLINE_REGISTER_BTN: usize = 2015;
+pub const ID_ONLINE_REGISTER_BTN: usize = 2015;
 
 const ID_CREATE_TITLE: usize = 2101;
 const ID_CREATE_HINT: usize = 2102;
@@ -524,10 +524,15 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     let (list, bin_list, sort_combo) = {
         let s = st(hwnd);
 
-        s.unlock_title = text(hwnd, "解锁密码本", ID_UNLOCK_TITLE);
+        let (unlock_title_text, unlock_hint_text) = if super::ONLINE_CLIENT {
+            ("在线密码本", "登录在线账号以同步你的密码本。\n首次使用请创建在线账号。")
+        } else {
+            ("解锁密码本", "输入登录密码解锁。")
+        };
+    s.unlock_title = text(hwnd, unlock_title_text, ID_UNLOCK_TITLE);
     s.unlock_hint = text(
         hwnd,
-        "输入登录密码解锁。",
+        unlock_hint_text,
         ID_UNLOCK_HINT,
     );
     s.unlock_path_label = text(hwnd, "密码本文件", ID_UNLOCK_PATH_LABEL);
@@ -542,7 +547,11 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.hello_btn = button(hwnd, "使用 Windows Hello 解锁", BS_PUSHBUTTON, ID_HELLO_BTN);
     s.forgot_btn = button(hwnd, "忘记登录密码？", BS_PUSHBUTTON, ID_FORGOT_BTN);
     s.goto_create_btn = button(hwnd, "创建新密码本", BS_PUSHBUTTON, ID_GOTO_CREATE_BTN);
-    s.online_btn = button(hwnd, "在线登录…", BS_PUSHBUTTON, ID_ONLINE_BTN);
+    s.online_btn = if super::ONLINE_CLIENT {
+        ui::accent_button(hwnd, "在线登录…", BS_PUSHBUTTON, ID_ONLINE_BTN, (0, 0, 10, 10))
+    } else {
+        button(hwnd, "在线登录…", BS_PUSHBUTTON, ID_ONLINE_BTN)
+    };
     s.online_register_btn = button(hwnd, "创建在线账号…", BS_PUSHBUTTON, ID_ONLINE_REGISTER_BTN);
     s.unlock_error = text(hwnd, "", ID_UNLOCK_ERROR);
 
@@ -663,11 +672,16 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
 
     // 可用性检测要问系统、可能要几百毫秒:放后台跑,先让窗口正常起来;
     // 结果就绪后由 TIMER_HELLO_PROBE 刷新 Hello 按钮的可见性。
-    hello::probe_availability();
-    st(hwnd).hello_available = hello::availability().unwrap_or(false);
+    // 在线版没有本地 Hello 解锁入口,不做这项探测。
+    if !super::ONLINE_CLIENT {
+        hello::probe_availability();
+        st(hwnd).hello_available = hello::availability().unwrap_or(false);
+        ui::set_timer(hwnd, TIMER_HELLO_PROBE, 200);
+    } else {
+        st(hwnd).hello_available = false;
+    }
 
     ui::set_timer(hwnd, TIMER_IDLE, TIMER_IDLE_PERIOD);
-    ui::set_timer(hwnd, TIMER_HELLO_PROBE, 200);
 
     refresh_all(hwnd);
     apply_mode(hwnd);
@@ -677,19 +691,24 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
 
 pub fn apply_mode(hwnd: HWND) {
     let mode = app::state().mode;
+    let online_client = super::ONLINE_CLIENT;
 
     let unlock = mode == Mode::Unlock;
-    let create = mode == Mode::Create;
+    let create = mode == Mode::Create && !online_client;
     let main = mode == Mode::Unlocked;
     let bin = mode == Mode::Bin;
 
     // 先拷出句柄与状态布尔,避免跨 `set_visible`/`set_text`/`layout` 等会同步派发消息
     // 或再次调用 `st(hwnd)` 的操作长期持有 `&mut MainUi`。
     let (
-        unlock_ctls,
+        unlock_common,
+        unlock_local,
         goto_create_btn,
         create_ctls,
         main_ctls,
+        taxonomy_btn,
+        transfer_btn,
+        settings_btn,
         search_icon,
         bin_ctls,
         empty_hint,
@@ -714,10 +733,10 @@ pub fn apply_mode(hwnd: HWND) {
     ) = {
         let s = st(hwnd);
         (
+            [s.unlock_title, s.unlock_hint, s.unlock_error],
             [
-                s.unlock_title, s.unlock_hint, s.unlock_path_label, s.unlock_path,
-                s.unlock_pw_label, s.unlock_pw, s.unlock_show, s.unlock_btn, s.forgot_btn,
-                s.unlock_error,
+                s.unlock_path_label, s.unlock_path, s.unlock_pw_label, s.unlock_pw,
+                s.unlock_show, s.unlock_btn, s.forgot_btn,
             ],
             s.goto_create_btn,
             [
@@ -726,10 +745,12 @@ pub fn apply_mode(hwnd: HWND) {
                 s.create_strength, s.create_btn, s.create_error,
             ],
             [
-                s.new_btn, s.gen_btn, s.bin_btn, s.taxonomy_btn, s.transfer_btn, s.settings_btn,
-                s.lock_btn, s.search, s.cat_tabs, s.fav_only_btn, s.tag_label, s.tag_list, s.list,
-                s.sort_combo, s.status,
+                s.new_btn, s.gen_btn, s.bin_btn, s.lock_btn, s.search, s.cat_tabs,
+                s.fav_only_btn, s.tag_label, s.tag_list, s.list, s.sort_combo, s.status,
             ],
+            s.taxonomy_btn,
+            s.transfer_btn,
+            s.settings_btn,
             s.search_icon,
             [
                 s.bin_title, s.bin_list, s.bin_restore_btn, s.bin_purge_btn, s.bin_empty_btn,
@@ -757,19 +778,29 @@ pub fn apply_mode(hwnd: HWND) {
         )
     };
 
-    for c in unlock_ctls {
+    for c in unlock_common {
         ui::set_visible(c, unlock);
     }
+    // 在线版解锁页只显示在线登录/创建账号入口,不显示本地密码本路径、密码解锁、
+    // 找回、Hello 与创建新密码本入口。
+    for c in unlock_local {
+        ui::set_visible(c, unlock && !online_client);
+    }
 
-    // 「创建新密码本」只在数据库文件确实不在时才有意义。文件在时点进去、把表单
-    // 填完也会被 create_vault 以「数据库已存在」挡回来,是条死路。
-    ui::set_visible(goto_create_btn, unlock && !crate::paths::vault_exists());
+    // 「创建新密码本」只在本地版且数据库文件确实不在时才有意义。文件在时点进去、
+    // 把表单填完也会被 create_vault 以「数据库已存在」挡回来,是条死路。
+    ui::set_visible(goto_create_btn, unlock && !online_client && !crate::paths::vault_exists());
     for c in create_ctls {
         ui::set_visible(c, create);
     }
     for c in main_ctls {
         ui::set_visible(c, main);
     }
+    // 分类与标签管理、导入/导出与设置目前是本地库专属能力,在线版隐藏入口并拦截命令
+    // (在线版新增分类/标签仍可通过页签与标签列表右键菜单完成)。
+    ui::set_visible(taxonomy_btn, main && !online_client);
+    ui::set_visible(transfer_btn, main && !online_client);
+    ui::set_visible(settings_btn, main && !online_client);
     // 没有图标字体(系统缺 Segoe Fluent/MDL2)时放大镜会画出方框:
     // 宁可只隐藏它,也别在搜索框前留一个乱码。布局里同时把搜索框贴回左缘。
     ui::set_visible(search_icon, main && !app::state().font_icon_sm.is_invalid());
@@ -781,7 +812,7 @@ pub fn apply_mode(hwnd: HWND) {
     show_empty_state(empty_hint, empty_icon, main && rows_empty);
     show_empty_state(bin_empty_hint, bin_empty_icon, bin && bin_rows_empty);
 
-    // Windows Hello 按钮只在解锁界面出现(且要有可用的免密缓存)。
+    // Windows Hello 按钮只在本地版解锁界面出现(且要有可用的免密缓存)。
     // 注意:必须在**所有**形态下显式设置它 —— 只写 `if unlock` 的话,
     // 从解锁界面切走时它会保持可见,一路带到密码管理界面上。
     // 在线登录在途时互斥本地解锁/新建/找回入口,避免两边同时解锁互相覆盖。
@@ -791,16 +822,18 @@ pub fn apply_mode(hwnd: HWND) {
     ui::enable(goto_create_btn, !online_busy);
     ui::enable(create_btn, !online_busy);
 
-    if unlock {
+    if unlock && !online_client {
         let cached = has_quick_unlock_cache();
         ui::set_visible(hello_btn, hello_available && cached);
         ui::enable(hello_btn, !online_busy);
     } else {
         ui::set_visible(hello_btn, false);
-        // 顺带把可能还在轮询的 Hello 验证停掉,别让它跨形态继续生效。
-        ui::kill_timer(hwnd, TIMER_HELLO);
-        hello::cancel();
-        st(hwnd).pending_hello_dek = None;
+        if !unlock || online_client {
+            // 顺带把可能还在轮询的 Hello 验证停掉,别让它跨形态继续生效。
+            ui::kill_timer(hwnd, TIMER_HELLO);
+            hello::cancel();
+            st(hwnd).pending_hello_dek = None;
+        }
     }
 
     // 在线登录/注册入口只在解锁界面出现,且在线操作进行中/已登录时隐藏:
@@ -811,16 +844,27 @@ pub fn apply_mode(hwnd: HWND) {
     ui::set_visible(online_register_btn, online_entry);
 
     // 数据库位置只读显示。正常情况下只给文件名,避免界面上出现绝对路径。
-    let display = crate::paths::vault_display_path();
-    ui::set_text(unlock_path, &display);
-    ui::set_text(create_path, &display);
+    // 在线版不展示本地 data.pkk 路径,也不读取它。
+    if !online_client {
+        let display = crate::paths::vault_display_path();
+        ui::set_text(unlock_path, &display);
+        ui::set_text(create_path, &display);
+    }
 
     ui::set_text(hwnd, &super::app_title());
     layout(hwnd);
 
-    // 进入解锁界面时把焦点放到密码框,方便直接输入。
+    // 进入解锁界面时把焦点放到主要入口。
     if unlock {
-        ui::set_focus(unlock_pw);
+        if online_client {
+            if online_entry {
+                ui::set_focus(online_btn);
+            } else {
+                ui::set_focus(hwnd);
+            }
+        } else {
+            ui::set_focus(unlock_pw);
+        }
     } else if create {
         ui::set_focus(create_pw);
     } else if main {
@@ -922,11 +966,18 @@ fn layout_inner(hwnd: HWND) {
             }
         };
         // 表单形态:面板限宽并居中,避免最大化后控件被拉得又扁又长。
-        let content_h = if mode == Mode::Unlock { 500 } else { 560 };
+        let online_only = super::ONLINE_CLIENT && mode == Mode::Unlock;
+        let content_h = if online_only {
+            240
+        } else if mode == Mode::Unlock {
+            500
+        } else {
+            560
+        };
         let panel_w = scale(560).min((cw - scale(48)).max(scale(320)));
         let x = ((cw - panel_w) / 2).max(scale(16));
         let top = ((ch - scale(content_h)) / 2).clamp(scale(16), scale(140));
-        layout_form(&controls, x, top, panel_w, create);
+        layout_form(&controls, x, top, panel_w, create, online_only);
         return;
     }
 
@@ -1037,23 +1088,28 @@ fn layout_inner(hwnd: HWND) {
     let btn_h = scale(30);
     let gap = scale(6);
     let mut x = margin;
-    for b in [new_btn, gen_btn, bin_btn, taxonomy_btn, transfer_btn] {
+    for b in [new_btn, gen_btn, bin_btn] {
         ui::move_to(b, x, margin, btn_w, btn_h);
         x += btn_w + gap;
     }
+    if !super::ONLINE_CLIENT {
+        ui::move_to(taxonomy_btn, x, margin, btn_w, btn_h);
+        x += btn_w + gap;
+        ui::move_to(transfer_btn, x, margin, btn_w, btn_h);
+    }
     let right = cw - margin - btn_w;
     ui::move_to(lock_btn, right, margin, btn_w, btn_h);
-    ui::move_to(settings_btn, right - btn_w - gap, margin, btn_w, btn_h);
 
-    // 排序下拉移入工具栏(左下角那排操作按钮已删除)
+    // 排序下拉移入工具栏(左下角那排操作按钮已删除);在线版没有设置按钮,
+    // 排序下拉紧贴锁定按钮左侧。
     let sort_w = scale(140);
-    ui::move_to(
-        sort_combo,
-        right - btn_w - gap - sort_w - scale(16),
-        margin,
-        sort_w,
-        btn_h,
-    );
+    let sort_x = if super::ONLINE_CLIENT {
+        right - sort_w - scale(16)
+    } else {
+        ui::move_to(settings_btn, right - btn_w - gap, margin, btn_w, btn_h);
+        right - btn_w - gap - sort_w - scale(16)
+    };
+    ui::move_to(sort_combo, sort_x, margin, sort_w, btn_h);
 
     let search_y = margin + btn_h + scale(8);
     // 放大镜放在搜索框**外**的左侧:叠在框内会挡住占位文字。
@@ -1145,9 +1201,21 @@ fn layout_inner(hwnd: HWND) {
 }
 
 /// 表单形态的排版:一个限宽的竖直列。
-fn layout_form(s: &FormControls, x: i32, mut y: i32, w: i32, create: bool) {
+fn layout_form(s: &FormControls, x: i32, mut y: i32, w: i32, create: bool, online_only: bool) {
     let label_h = scale(20);
     let field_h = scale(30);
+
+    if online_only {
+        ui::move_to(s.title, x, y, w, scale(32));
+        y += scale(42);
+        ui::move_to(s.hint, x, y, w, scale(56));
+        y += scale(72);
+        ui::move_to(s.online_btn, x, y, scale(150), scale(36));
+        ui::move_to(s.online_register_btn, x + scale(158), y, scale(150), scale(36));
+        y += scale(52);
+        ui::move_to(s.error, x, y, w, scale(48));
+        return;
+    }
 
     if !create {
         ui::move_to(s.title, x, y, w, scale(32));
@@ -1224,6 +1292,9 @@ fn vault_path() -> String {
 }
 
 fn has_quick_unlock_cache() -> bool {
+    if super::ONLINE_CLIENT {
+        return false;
+    }
     let path = vault_path();
     let Ok(header) = VaultService::peek_header(Path::new(&path)) else {
         return false;
@@ -1816,7 +1887,13 @@ fn is_unlocked_mode() -> bool {
 pub(crate) fn restore_focus_after_modal(owner: HWND) {
     let state = app::state();
     if owner == state.main && state.mode == Mode::Unlock && !state.vault.is_unlocked() {
-        ui::set_focus(st(owner).unlock_pw);
+        if super::ONLINE_CLIENT {
+            if !crate::win::online::session::login_busy() && !state.online_state.active {
+                ui::set_focus(st(owner).online_btn);
+            }
+        } else {
+            ui::set_focus(st(owner).unlock_pw);
+        }
     }
 }
 
@@ -1825,14 +1902,17 @@ pub(crate) fn restore_focus_after_modal(owner: HWND) {
 pub fn on_command(hwnd: HWND, id: usize, code: u16) {
     match id {
         // --- 解锁 ---
-        ID_UNLOCK_SHOW if code == BN_CLICKED => {
+        ID_UNLOCK_SHOW if code == BN_CLICKED && !super::ONLINE_CLIENT => {
             let s = st(hwnd);
             let reveal = ui::is_checked(s.unlock_show);
             ui::set_password_char(s.unlock_pw, if reveal { None } else { Some(MASK_CHAR) });
         }
-        ID_UNLOCK_BTN if code == BN_CLICKED => unlock_with_password(hwnd),
-        ID_HELLO_BTN if code == BN_CLICKED => unlock_with_hello(hwnd),
+        ID_UNLOCK_BTN if code == BN_CLICKED && !super::ONLINE_CLIENT => unlock_with_password(hwnd),
+        ID_HELLO_BTN if code == BN_CLICKED && !super::ONLINE_CLIENT => unlock_with_hello(hwnd),
         ID_FORGOT_BTN if code == BN_CLICKED => {
+            if super::ONLINE_CLIENT {
+                return;
+            }
             if crate::win::online::session::login_busy() {
                 set_unlock_error(hwnd, "在线操作正在进行，请稍候…");
                 return;
@@ -1845,6 +1925,9 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
         ID_ONLINE_BTN if code == BN_CLICKED => online_login(hwnd),
         ID_ONLINE_REGISTER_BTN if code == BN_CLICKED => online_register(hwnd),
         ID_GOTO_CREATE_BTN if code == BN_CLICKED => {
+            if super::ONLINE_CLIENT {
+                return;
+            }
             if crate::win::online::session::login_busy() {
                 set_unlock_error(hwnd, "在线操作正在进行，请稍候…");
                 return;
@@ -1862,15 +1945,15 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             ui::set_focus(st(hwnd).create_pw);
         }
 
-        // --- 创建 ---
-        ID_CREATE_SHOW if code == BN_CLICKED => {
+        // --- 创建(本地版专属)---
+        ID_CREATE_SHOW if code == BN_CLICKED && !super::ONLINE_CLIENT => {
             let s = st(hwnd);
             let reveal = ui::is_checked(s.create_show);
             let ch = if reveal { None } else { Some(MASK_CHAR) };
             ui::set_password_char(s.create_pw, ch);
             ui::set_password_char(s.create_pw2, ch);
         }
-        ID_CREATE_PW if code == EN_CHANGE => {
+        ID_CREATE_PW if code == EN_CHANGE && !super::ONLINE_CLIENT => {
             let s = st(hwnd);
             let value = ui::get_secret(s.create_pw);
             let (hint, score) =
@@ -1879,7 +1962,7 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             s.create_strength_score = score;
             ui::invalidate(s.create_strength);
         }
-        ID_CREATE_BTN if code == BN_CLICKED => create_vault(hwnd),
+        ID_CREATE_BTN if code == BN_CLICKED && !super::ONLINE_CLIENT => create_vault(hwnd),
 
         // --- 列表 ---
         ID_NEW_BTN if code == BN_CLICKED => new_entry(hwnd),
@@ -1904,7 +1987,7 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             apply_mode(hwnd);
         }
         ID_TAXONOMY_BTN if code == BN_CLICKED => {
-            if block_online_write(hwnd) {
+            if super::ONLINE_CLIENT || block_online_write(hwnd) {
                 return;
             }
             dlg_taxonomy::show(hwnd);
@@ -1915,6 +1998,9 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_TRANSFER_BTN if code == BN_CLICKED => {
+            if super::ONLINE_CLIENT {
+                return;
+            }
             // 只有真的改动过库(导入了东西)才刷新,避免一次纯导出也重排列表。
             let changed = dlg_transfer::show(hwnd);
             if is_unlocked_mode() {
@@ -1926,6 +2012,9 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             }
         }
         ID_SETTINGS_BTN if code == BN_CLICKED => {
+            if super::ONLINE_CLIENT {
+                return;
+            }
             dlg_settings::show(hwnd);
             if is_unlocked_mode() {
                 refresh_all(hwnd);
@@ -3212,8 +3301,23 @@ pub fn intercept_key(msg: &MSG) -> bool {
         return true;
     }
     match app::state().mode {
-        Mode::Unlock => unlock_with_password(hwnd),
-        Mode::Create => create_vault(hwnd),
+        Mode::Unlock => {
+            if super::ONLINE_CLIENT {
+                if !crate::win::online::session::login_busy()
+                    && !app::state().online_state.active
+                {
+                    online_login(hwnd);
+                }
+                return true;
+            }
+            unlock_with_password(hwnd);
+        }
+        Mode::Create => {
+            if super::ONLINE_CLIENT {
+                return false;
+            }
+            create_vault(hwnd);
+        }
         _ => return false,
     }
     true
@@ -3241,6 +3345,9 @@ fn reset_unlock_form(hwnd: HWND) {
 }
 
 fn unlock_with_password(hwnd: HWND) {
+    if super::ONLINE_CLIENT {
+        return;
+    }
     // 在线登录在途时不允许同时本地解锁:两边都成功时,后到的在线镜像会覆盖
     // 本地会话。等在线登录成功/失败后再操作。
     if crate::win::online::session::login_busy() {
@@ -3271,6 +3378,9 @@ fn unlock_with_password(hwnd: HWND) {
 }
 
 fn unlock_with_hello(hwnd: HWND) {
+    if super::ONLINE_CLIENT {
+        return;
+    }
     if crate::win::online::session::login_busy() {
         set_unlock_error(hwnd, "在线操作正在进行，请稍候…");
         return;
@@ -3313,6 +3423,9 @@ fn unlock_with_hello(hwnd: HWND) {
 
 /// 定时器轮询到验证结果后继续收尾。
 fn finish_hello(hwnd: HWND, verified: bool) {
+    if super::ONLINE_CLIENT {
+        return;
+    }
     let dek = st(hwnd).pending_hello_dek.take();
     if app::state().mode != Mode::Unlock || app::state().vault.is_unlocked() {
         return;
@@ -3349,6 +3462,9 @@ fn finish_hello(hwnd: HWND, verified: bool) {
 
 /// 启动时尝试静默免密解锁(仅当缓存不要求 Windows Hello)。
 pub fn try_auto_unlock(hwnd: HWND) {
+    if super::ONLINE_CLIENT {
+        return;
+    }
     if app::state().mode != Mode::Unlock {
         return;
     }
@@ -4335,6 +4451,9 @@ fn write_online_server(dir: &std::path::Path, server: &str) -> std::io::Result<(
 }
 
 fn create_vault(hwnd: HWND) {
+    if super::ONLINE_CLIENT {
+        return;
+    }
     if crate::win::online::session::login_busy() {
         ui::set_text(st(hwnd).create_error, "在线操作正在进行，请稍候…");
         return;
@@ -4429,7 +4548,9 @@ fn lock_vault(hwnd: HWND, may_prompt: bool) {
         dpapi::invalidate_on_lock();
     }
     apply_mode(hwnd);
-    ui::set_focus(st(hwnd).unlock_pw);
+    if !super::ONLINE_CLIENT {
+        ui::set_focus(st(hwnd).unlock_pw);
+    }
 }
 
 /// 统一的「退回解锁页」清场(不碰保险库/在线会话状态)。

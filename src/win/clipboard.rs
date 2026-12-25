@@ -200,8 +200,16 @@ pub enum ClearOutcome {
 fn read_text_open() -> Option<Zeroizing<String>> {
     unsafe {
         let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
-        let memory = HGLOBAL(handle.0);
+        read_text_from_hglobal(HGLOBAL(handle.0))
+    }
+}
 
+/// 按全局内存分配大小有界读取 UTF-16 文本。
+///
+/// # Safety
+/// 调用方保证 `memory` 是有效、未锁定的 CF_UNICODETEXT 全局内存句柄。
+pub(crate) unsafe fn read_text_from_hglobal(memory: HGLOBAL) -> Option<Zeroizing<String>> {
+    unsafe {
         // 这块内存是别的进程放上来的,长度由它说了算 —— 必须先按
         // 系统报告的真实大小设界,只靠"扫到 0 为止"会越过分配往外读。
         let bytes = GlobalSize(memory);

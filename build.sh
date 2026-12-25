@@ -32,10 +32,10 @@ EXE="target/x86_64-pc-windows-gnu/release/pnb-online.exe"
 DEV_EXE="target/x86_64-pc-windows-gnu/release/pnb-online-dev.exe"
 
 if [ "$MODE" = "--dev-loopback" ]; then
-  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook --features dev-loopback-http
+  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook --features online-client,dev-loopback-http
   cp -f "$EXE" "$DEV_EXE"
   # 保持 pnb-online.exe 为严格 HTTPS 版,开发版单独落到 pnb-online-dev.exe。
-  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook
+  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook --features online-client
   echo
   echo "已生成(开发版·回环 HTTP):$DEV_EXE"
   ls -la "$DEV_EXE"
@@ -45,7 +45,7 @@ if [ "$MODE" = "--dev-loopback" ]; then
   echo "真机本地联调请运行 pnb-online-dev.exe,服务器地址填 http://127.0.0.1:8080(或 localhost/[::1])。"
   echo "运行:把该 exe 拷到 Windows 盘符上的任意目录(UNC 路径下无法直接运行),双击即可。"
 else
-  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook
+  cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook --features online-client
   echo
   echo "已生成:$EXE"
   ls -la "$EXE"

@@ -9,6 +9,7 @@
 //! 只靠终端输出很容易变成「一闪就没了」,报告文件是唯一稳定的验收凭据。
 
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use zeroize::Zeroizing;
@@ -19,6 +20,24 @@ use crate::vaultfile::VaultFile;
 
 /// 本次自检的完整输出(除了打印,还留一份好落盘)。
 static REPORT: Mutex<String> = Mutex::new(String::new());
+
+/// 自检主窗口已创建并完成 `WM_CREATE`/显示。
+///
+/// 观测线程必须等它置位后再采样,否则可能在 `FindWindowW` 刚能找到顶层窗口、
+/// `on_create`/`apply_mode` 还没跑完时读到控件尚未创建或尚未显示,造成随机误报。
+static UI_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn reset_ui_ready() {
+    UI_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn mark_ui_ready() {
+    UI_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn ui_ready() -> bool {
+    UI_READY.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// 报告文件名,放在数据库所在目录(通常是 exe 同目录)。
 const REPORT_FILE: &str = "selftest-report.txt";
@@ -204,92 +223,195 @@ pub fn run() -> i32 {
 
     println!("-- 窗口生命周期 --");
 
-    // 回归:Windows Hello 按钮只应在解锁界面出现。
-    // 做法是在另一个线程里用控件 id 去问窗口(只读查询,跨线程安全),
-    // 模式切换通过向主窗口投递「点击新建密码本」完成 —— 走真实代码路径。
-    let observed = std::sync::Arc::new((
-        std::sync::atomic::AtomicI32::new(-1),
-        std::sync::atomic::AtomicI32::new(-1),
-    ));
-    let watcher = {
-        let observed = std::sync::Arc::clone(&observed);
-        std::thread::spawn(move || {
-            use std::sync::atomic::Ordering;
-            use windows::core::PCWSTR;
-            use windows::Win32::Foundation::{LPARAM, WPARAM};
-            use windows::Win32::System::Threading::GetCurrentProcessId;
-            use windows::Win32::UI::WindowsAndMessaging::{
-                FindWindowW, GetDlgItem, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-                ShowWindow, SW_SHOW, WM_COMMAND,
-            };
-
-            for _ in 0..40 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                let class = super::ui::Wz::new(super::main_window::CLASS_NAME);
-                let Ok(main) = (unsafe { FindWindowW(class.pcwstr(), PCWSTR::null()) }) else {
-                    continue;
+    let code;
+    if super::ONLINE_CLIENT {
+        // 在线版启动页只应出现在线登录/创建账号入口,本地解锁/创建/Hello 入口必须隐藏。
+        let observed = std::sync::Arc::new((
+            std::sync::atomic::AtomicI32::new(-1),
+            std::sync::atomic::AtomicI32::new(-1),
+            std::sync::atomic::AtomicI32::new(-1),
+            std::sync::atomic::AtomicI32::new(-1),
+            std::sync::atomic::AtomicI32::new(-1),
+        ));
+        let watcher = {
+            let observed = std::sync::Arc::clone(&observed);
+            std::thread::spawn(move || {
+                use std::sync::atomic::Ordering;
+                use windows::core::PCWSTR;
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::System::Threading::GetCurrentProcessId;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    FindWindowW, GetDlgItem, GetWindowThreadProcessId, IsWindowVisible,
                 };
-                // 只操作本进程的窗口:绝不能对另一个真实实例的窗口发消息。
-                let mut owner_pid = 0u32;
-                unsafe { GetWindowThreadProcessId(main, Some(&mut owner_pid as *mut u32)) };
-                if owner_pid != unsafe { GetCurrentProcessId() } {
-                    continue;
-                }
-                let Ok(hello) =
-                    (unsafe { GetDlgItem(Some(main), super::main_ui::ID_HELLO_BTN as i32) })
-                else {
-                    continue;
-                };
-                if main.is_invalid() || hello.is_invalid() {
-                    continue;
-                }
 
-                // 强制设为可见:模拟「解锁界面里这个按钮本来就显示着」
-                // (真实机器上有免密缓存时就是这样)。修复若被撤掉,
-                // 切换形态后它不会消失,本断言就会失败。
-                unsafe {
-                    let _ = ShowWindow(hello, SW_SHOW);
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // 等主窗口完成 WM_CREATE/布局并显示后再采样,避免首帧竞态误报。
+                    if !super::selftest::ui_ready() {
+                        continue;
+                    }
+                    let class = super::ui::Wz::new(super::main_window::CLASS_NAME);
+                    let Ok(main) = (unsafe { FindWindowW(class.pcwstr(), PCWSTR::null()) }) else {
+                        continue;
+                    };
+                    // 只查询本进程的窗口。
+                    let mut owner_pid = 0u32;
+                    unsafe { GetWindowThreadProcessId(main, Some(&mut owner_pid as *mut u32)) };
+                    if owner_pid != unsafe { GetCurrentProcessId() } {
+                        continue;
+                    }
+                    if !unsafe { IsWindowVisible(main) }.as_bool() {
+                        continue;
+                    }
+                    let get = |id: usize| unsafe { GetDlgItem(Some(main), id as i32) }.ok();
+                    let (
+                        Some(online_ctl),
+                        Some(register_ctl),
+                        Some(unlock_ctl),
+                        Some(create_ctl),
+                        Some(hello_ctl),
+                    ) = (
+                        get(super::main_ui::ID_ONLINE_BTN),
+                        get(super::main_ui::ID_ONLINE_REGISTER_BTN),
+                        get(super::main_ui::ID_UNLOCK_BTN),
+                        get(super::main_ui::ID_GOTO_CREATE_BTN),
+                        get(super::main_ui::ID_HELLO_BTN),
+                    )
+                    else {
+                        continue;
+                    };
+                    let visible = |control: HWND| unsafe { IsWindowVisible(control) }.as_bool();
+                    observed.0.store(i32::from(visible(online_ctl)), Ordering::SeqCst);
+                    observed.1.store(i32::from(visible(register_ctl)), Ordering::SeqCst);
+                    observed.2.store(i32::from(visible(unlock_ctl)), Ordering::SeqCst);
+                    observed.3.store(i32::from(visible(create_ctl)), Ordering::SeqCst);
+                    observed.4.store(i32::from(visible(hello_ctl)), Ordering::SeqCst);
+                    return;
                 }
-                let in_unlock = unsafe { IsWindowVisible(hello) }.as_bool();
-                // 等价于点「新建密码本」。用 PostMessage(异步)避免阻塞观测线程。
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(main),
-                        WM_COMMAND,
-                        WPARAM(super::main_ui::ID_GOTO_CREATE_BTN),
-                        LPARAM(0),
-                    );
-                }
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                let in_create = unsafe { IsWindowVisible(hello) }.as_bool();
+            })
+        };
 
-                observed.0.store(i32::from(in_unlock), Ordering::SeqCst);
-                observed.1.store(i32::from(in_create), Ordering::SeqCst);
-                return;
+        code = super::main_window::run_main_inner(Some(2500));
+        let _ = watcher.join();
+
+        use std::sync::atomic::Ordering;
+        let online = observed.0.load(Ordering::SeqCst);
+        let register = observed.1.load(Ordering::SeqCst);
+        let unlock_btn = observed.2.load(Ordering::SeqCst);
+        let create_btn = observed.3.load(Ordering::SeqCst);
+        let hello = observed.4.load(Ordering::SeqCst);
+        if online < 0 {
+            println!("  FAIL  超时未观测到在线版启动页或控件未就绪");
+            failures += 1;
+        } else {
+            let shown = |v: i32| if v == 1 { "显示" } else { "隐藏" };
+            println!(
+                "  在线版启动页:登录={} 创建账号={};本地入口:解锁={} 创建={} Hello={}",
+                shown(online),
+                shown(register),
+                shown(unlock_btn),
+                shown(create_btn),
+                shown(hello)
+            );
+            if online == 1 && register == 1 && unlock_btn == 0 && create_btn == 0 && hello == 0 {
+                println!("  PASS  在线版启动页只显示在线登录/创建账号入口");
+            } else {
+                println!("  FAIL  在线版启动页缺少在线入口或仍显示本地入口");
+                failures += 1;
             }
-        })
-    };
-
-    let code = super::main_window::run_main_inner(Some(900));
-    let _ = watcher.join();
-    // 窗口探针已结束,此时再恢复真实免密缓存路径并清理自检临时目录。
-    if let Some(cache_path) = super::dpapi::cache_path() {
-        super::dpapi::set_cache_path_override(None);
-        if let Some(parent) = cache_path.parent()
-            && parent.starts_with(std::env::temp_dir())
-        {
-            let _ = std::fs::remove_dir_all(parent);
         }
     } else {
-        super::dpapi::set_cache_path_override(None);
-    }
+        // 回归:Windows Hello 按钮只应在解锁界面出现。
+        // 做法是在另一个线程里用控件 id 去问窗口(只读查询,跨线程安全),
+        // 模式切换通过向主窗口投递「点击新建密码本」完成 —— 走真实代码路径。
+        let observed = std::sync::Arc::new((
+            std::sync::atomic::AtomicI32::new(-1),
+            std::sync::atomic::AtomicI32::new(-1),
+        ));
+        let watcher = {
+            let observed = std::sync::Arc::clone(&observed);
+            std::thread::spawn(move || {
+                use std::sync::atomic::Ordering;
+                use windows::core::PCWSTR;
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::System::Threading::GetCurrentProcessId;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    FindWindowW, GetDlgItem, GetWindowThreadProcessId, IsWindowVisible,
+                    PostMessageW, ShowWindow, SW_SHOW, WM_COMMAND,
+                };
 
-    {
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    if !super::selftest::ui_ready() {
+                        continue;
+                    }
+                    let class = super::ui::Wz::new(super::main_window::CLASS_NAME);
+                    let Ok(main) = (unsafe { FindWindowW(class.pcwstr(), PCWSTR::null()) }) else {
+                        continue;
+                    };
+                    // 只操作本进程的窗口:绝不能对另一个真实实例的窗口发消息。
+                    let mut owner_pid = 0u32;
+                    unsafe { GetWindowThreadProcessId(main, Some(&mut owner_pid as *mut u32)) };
+                    if owner_pid != unsafe { GetCurrentProcessId() } {
+                        continue;
+                    }
+                    if !unsafe { IsWindowVisible(main) }.as_bool() {
+                        continue;
+                    }
+                    let Ok(hello) =
+                        (unsafe { GetDlgItem(Some(main), super::main_ui::ID_HELLO_BTN as i32) })
+                    else {
+                        continue;
+                    };
+                    if main.is_invalid() || hello.is_invalid() {
+                        continue;
+                    }
+
+                    // 强制设为可见:模拟「解锁界面里这个按钮本来就显示着」
+                    // (真实机器上有免密缓存时就是这样)。修复若被撤掉,
+                    // 切换形态后它不会消失,本断言就会失败。
+                    unsafe {
+                        let _ = ShowWindow(hello, SW_SHOW);
+                    }
+                    let in_unlock = unsafe { IsWindowVisible(hello) }.as_bool();
+                    // 等价于点「新建密码本」。用 PostMessage(异步)避免阻塞观测线程。
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(main),
+                            WM_COMMAND,
+                            WPARAM(super::main_ui::ID_GOTO_CREATE_BTN),
+                            LPARAM(0),
+                        );
+                    }
+                    // 等模式切换真正生效;超时仍可见则保留 true,由断言判失败。
+                    let mut in_create = true;
+                    for _ in 0..25 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        if !unsafe { IsWindowVisible(main) }.as_bool() {
+                            break;
+                        }
+                        if !unsafe { IsWindowVisible(hello) }.as_bool() {
+                            in_create = false;
+                            break;
+                        }
+                    }
+
+                    observed.0.store(i32::from(in_unlock), Ordering::SeqCst);
+                    observed.1.store(i32::from(in_create), Ordering::SeqCst);
+                    return;
+                }
+            })
+        };
+
+        code = super::main_window::run_main_inner(Some(2500));
+        let _ = watcher.join();
+
         use std::sync::atomic::Ordering;
         let in_unlock = observed.0.load(Ordering::SeqCst);
         let in_create = observed.1.load(Ordering::SeqCst);
         if in_unlock < 0 || in_create < 0 {
-            println!("  SKIP  未观测到主窗口(当前不是解锁形态?)");
+            println!("  FAIL  超时未观测到主窗口或控件未就绪");
+            failures += 1;
         } else {
             let shown = |v: i32| if v == 1 { "显示" } else { "隐藏" };
             println!(
@@ -306,6 +428,18 @@ pub fn run() -> i32 {
                 println!("  PASS  Hello 按钮两种形态下都不可见(本次未走到显示路径)");
             }
         }
+    }
+
+    // 窗口探针已结束,此时再恢复真实免密缓存路径并清理自检临时目录。
+    if let Some(cache_path) = super::dpapi::cache_path() {
+        super::dpapi::set_cache_path_override(None);
+        if let Some(parent) = cache_path.parent()
+            && parent.starts_with(std::env::temp_dir())
+        {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    } else {
+        super::dpapi::set_cache_path_override(None);
     }
     if code == 0 {
         println!("  PASS  创建窗口 → 自动关闭 → 消息循环正常退出");
@@ -872,10 +1006,19 @@ fn core_checks() -> usize {
                     let size = GlobalSize(memory);
                     let ptr = GlobalLock(memory) as *mut u8;
 
+                    let mut direct_passed = false;
                     let mut placed = false;
                     if !ptr.is_null() && size >= 2 {
                         std::ptr::write_bytes(ptr, 0x41, size);
                         let _ = GlobalUnlock(memory);
+                        let cap = size / 2;
+                        // 直接在句柄上验证有界读取:不经过系统剪贴板,避免系统补 NUL
+                        // 掩盖"无 NUL 结尾"场景。
+                        direct_passed = super::clipboard::read_text_from_hglobal(memory)
+                            .is_some_and(|s| {
+                                let units: Vec<u16> = s.encode_utf16().collect();
+                                units.len() == cap && units.iter().all(|&u| u == 0x4141)
+                            });
 
                         if OpenClipboard(Some(HWND::default())).is_ok() {
                             let _ = EmptyClipboard();
@@ -883,14 +1026,17 @@ fn core_checks() -> usize {
                             let _ = CloseClipboard();
                         }
                     }
+                    check!("非 NUL 结尾的剪贴板数据按分配大小截断", direct_passed);
 
                     if placed {
                         let cap = size / 2;
                         check!(
-                            "非 NUL 结尾的剪贴板数据按分配大小截断",
+                            "经系统剪贴板读取不越界",
                             super::clipboard::get_text().is_some_and(|s| {
                                 let units: Vec<u16> = s.encode_utf16().collect();
-                                units.len() == cap && units.iter().all(|&u| u == 0x4141)
+                                // 部分 Windows 版本会把最后一个 UTF-16 单元补成 NUL。
+                                (units.len() == cap || units.len() == cap.saturating_sub(1))
+                                    && units.iter().all(|&u| u == 0x4141)
                             })
                         );
                     } else {

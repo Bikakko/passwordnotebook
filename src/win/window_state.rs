@@ -1,7 +1,8 @@
 //! 窗口位置与状态的持久化(存注册表)。
 //!
-//! 存到 `HKCU\Software\PasswordNotebook\WindowPlacement`,值是 `WINDOWPLACEMENT`
-//! 结构的原始字节 —— 位置、尺寸、最大化状态一次带走。
+//! 存到 `HKCU\Software\PasswordNotebook\WindowPlacement`(在线版使用独立的
+//! `Software\PasswordNotebookOnline` 键),值是 `WINDOWPLACEMENT` 结构的原始字节 ——
+//! 位置、尺寸、最大化状态一次带走。
 //!
 //! 为什么放注册表而不是放进加密的数据库:窗口在**解锁之前**就要创建,
 //! 那时库还读不到。放注册表才能做到"打开就是上次的样子",且**不在磁盘上产生文件**。
@@ -21,6 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::sys::{SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL};
 use super::ui::Wz;
 
+#[cfg(feature = "online-client")]
+const SUBKEY: &str = "Software\\PasswordNotebookOnline";
+#[cfg(not(feature = "online-client"))]
 const SUBKEY: &str = "Software\\PasswordNotebook";
 const VALUE_NAME: &str = "WindowPlacement";
 

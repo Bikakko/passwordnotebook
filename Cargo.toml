@@ -10,6 +10,10 @@ edition = "2024"
 description = "本地密码本 —— 原生 Win32 界面"
 
 [features]
+default = ["online-client"]
+# 在线客户端构建:启动直接进入在线登录/注册,不检测/创建本地 data.pkk,
+# 不提供本地解锁、找回、Hello、导入导出与本地设置入口。
+online-client = []
 # 仅本地开发/联调:允许客户端连接回环 HTTP(http://127.0.0.1、[::1]、localhost)。
 # 正式构建不得启用;默认关闭,保持严格 https://。
 dev-loopback-http = []

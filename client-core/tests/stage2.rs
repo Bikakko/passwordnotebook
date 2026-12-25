@@ -769,7 +769,9 @@ fn refresh_rotation_logout_and_token_expiry_errors() {
 fn migration_chunks_lease_takeover_activation_and_abort() {
     let config = ServerConfig {
         max_batch_records: 2,
-        migration_lease_seconds: 1,
+        // 服务端 unix_now() 截断到整秒:1 秒租约实际只剩 0~1 秒,CI 稍慢就会在
+        // 上传前过期。用 3 秒并配合心跳,等待接管时再留出足够余量。
+        migration_lease_seconds: 3,
         ..ServerConfig::default()
     };
     let (mut server, log_dir) = new_server("migration", config);
@@ -859,6 +861,11 @@ fn migration_chunks_lease_takeover_activation_and_abort() {
     })
     .expect("chunk 1 json");
 
+    let heartbeat = server
+        .migration_heartbeat(&access, &maintenance_token, vault_id, operation_id)
+        .expect("migration heartbeat before upload");
+    assert!(heartbeat.lease_expires_at > 0);
+
     let uploaded_0 = server
         .migration_upload_chunk(&access, &maintenance_token, vault_id, operation_id, 0, &chunk_0)
         .expect("upload chunk 0");
@@ -935,7 +942,7 @@ fn migration_chunks_lease_takeover_activation_and_abort() {
         .expect("server reauth finish");
     let second_maintenance = reauth.maintenance_token;
 
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_millis(3200));
     let taken = server
         .migration_takeover(&access, &second_maintenance, vault_id, operation_id)
         .expect("takeover after lease expiry");

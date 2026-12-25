@@ -50,6 +50,12 @@ use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use sys::SW_RESTORE;
 use ui::Wz;
 
+/// 编译期产品形态:在线客户端与本地版共享核心代码,但入口、界面与窗口身份分开。
+pub const ONLINE_CLIENT: bool = cfg!(feature = "online-client");
+
+#[cfg(feature = "online-client")]
+const SINGLE_INSTANCE_MUTEX: &str = "PasswordNotebook.Online.SingleInstance.v1";
+#[cfg(not(feature = "online-client"))]
 const SINGLE_INSTANCE_MUTEX: &str = "PasswordNotebook.SingleInstance.v1";
 
 /// 程序名。
@@ -57,9 +63,18 @@ pub const APP_NAME: &str = "PasswordNotebook";
 /// 版本号,来自 Cargo.toml。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 当前产品形态的显示名。
+pub fn app_name() -> &'static str {
+    if ONLINE_CLIENT {
+        "PasswordNotebook 在线版"
+    } else {
+        APP_NAME
+    }
+}
+
 /// 标题里带上版本号,界面上始终能看到在跑哪个版本。
 pub fn app_title() -> String {
-    format!("{APP_NAME} {APP_VERSION}")
+    format!("{} {APP_VERSION}", app_name())
 }
 
 pub fn run() -> i32 {

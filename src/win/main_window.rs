@@ -13,6 +13,9 @@ use super::app::{self, Mode};
 use super::sys::*;
 use super::{dialog, main_ui, ui};
 
+#[cfg(feature = "online-client")]
+pub const CLASS_NAME: &str = "PasswordNotebookOnlineMainWindow";
+#[cfg(not(feature = "online-client"))]
 pub const CLASS_NAME: &str = "PasswordNotebookMainWindow";
 
 const TIMER_AUTOCLOSE: usize = 1;
@@ -23,6 +26,9 @@ pub fn run_main() -> i32 {
 
 /// `auto_close_ms` 仅用于自检:窗口显示后自动关闭,用来验证退出路径。
 pub fn run_main_inner(auto_close_ms: Option<u32>) -> i32 {
+    if auto_close_ms.is_some() {
+        super::selftest::reset_ui_ready();
+    }
     // 类可能已经注册过(自检会跑两次窗口),注册失败不必中断。
     let _ = ui::register_class(CLASS_NAME, wnd_proc);
 
@@ -109,11 +115,15 @@ pub fn run_main_inner(auto_close_ms: Option<u32>) -> i32 {
 
     ui::show_window(hwnd, show_cmd);
     ui::update_window(hwnd);
+    if auto_close_ms.is_some() {
+        // 自检观测线程只在窗口创建、布局与显示都完成后才采样。
+        super::selftest::mark_ui_ready();
+    }
 
     if let Some(ms) = auto_close_ms {
         ui::set_timer(hwnd, TIMER_AUTOCLOSE, ms);
-    } else {
-        // 正常启动时尝试静默免密解锁。
+    } else if !super::ONLINE_CLIENT {
+        // 正常启动时尝试静默免密解锁(仅本地版;在线版不读取本地 data.pkk)。
         main_ui::try_auto_unlock(hwnd);
     }
 
@@ -155,9 +165,9 @@ fn initial_geometry() -> (i32, i32, i32, i32) {
 
 /// 载入设置,并决定进入哪种形态。
 ///
-/// 只有一个固定文件名的数据库:存在就进入解锁,不存在就走初始化创建。
+/// 本地版按 data.pkk 是否存在选择解锁或创建;在线版固定从在线登录/注册页启动。
 fn setup_state() {
-    let mode = if crate::paths::vault_exists() {
+    let mode = if super::ONLINE_CLIENT || crate::paths::vault_exists() {
         Mode::Unlock
     } else {
         Mode::Create

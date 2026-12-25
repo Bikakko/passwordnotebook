@@ -24,6 +24,9 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use super::ui::Wz;
 use crate::logging;
 
+#[cfg(feature = "online-client")]
+const SUBKEY: &str = "Software\\PasswordNotebookOnline";
+#[cfg(not(feature = "online-client"))]
 const SUBKEY: &str = "Software\\PasswordNotebook";
 const VALUE_NAME: &str = "LoggingEnabled";
 const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
@@ -93,7 +96,8 @@ pub fn apply_enabled(enabled: bool) {
 
 fn log_session_header(trigger: &str) {
     logging::info(format!(
-        "==== PasswordNotebook {} {trigger} ====",
+        "==== {} {} {trigger} ====",
+        super::app_name(),
         super::APP_VERSION
     ));
     logging::info(format!(
