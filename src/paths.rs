@@ -1,8 +1,10 @@
 //! 路径与设置读写。
 //!
-//! 设计:**只有一个数据库,文件名固定**,放在程序所在目录。
-//! 打开程序时只要判断这个文件在不在 —— 在就进入解锁流程,不在就走初始化创建。
-//! 程序目录不可写时(例如装进 Program Files)回退到「我的文档」。
+//! 本分支的在线版与单机版是两个独立产品:
+//!
+//! - 单机版 `.pkk` 数据库仍在 exe 所在目录(不可写时回退「文档」);
+//! - 在线版的数据、配置与运行日志统一放在 `%LOCALAPPDATA%\PasswordNotebook`,
+//!   不读取也不写入单机版的 `data.pkk`、`quickunlock.dat` 或同目录 `pnb.log`。
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -60,9 +62,46 @@ pub fn vault_path() -> PathBuf {
     data_dir().join(VAULT_FILE_NAME)
 }
 
-/// 运行日志文件的唯一路径(与数据库同目录,单个文件)。
-pub fn log_path() -> PathBuf {
-    data_dir().join(crate::logging::FILE_NAME)
+/// 在线版数据目录:`%LOCALAPPDATA%\PasswordNotebook`。
+///
+/// 与本地单机版按 exe/文档目录定位的 `data.pkk` 彻底分离,避免两个产品
+/// 共用同一份 `pnb.log` 或客户端设置。
+///
+/// 从 `LOCALAPPDATA` 解析在线目录（纯函数，供单测独立覆盖）。
+pub(crate) fn online_data_dir_from(base: Option<&str>) -> Option<PathBuf> {
+    let value = base?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value).join("PasswordNotebook"))
+}
+
+/// 取不到或为空白时返回 `None`，绝不回退到单机版 `data_dir()`。
+pub fn online_data_dir() -> Option<PathBuf> {
+    online_data_dir_from(std::env::var("LOCALAPPDATA").ok().as_deref())
+}
+
+/// 当前产品形态使用的数据目录。
+///
+/// 在线版固定使用 [`online_data_dir`],单机版使用 [`data_dir`]。取不到
+/// `%LOCALAPPDATA%` 时在线版返回 `None`(不写日志、不碰单机版目录)。
+pub fn product_data_dir() -> Option<PathBuf> {
+    #[cfg(feature = "online-client")]
+    {
+        online_data_dir()
+    }
+    #[cfg(not(feature = "online-client"))]
+    {
+        Some(data_dir().to_path_buf())
+    }
+}
+
+/// 运行日志文件的唯一路径。
+///
+/// 在线版固定落在 `%LOCALAPPDATA%\PasswordNotebook\pnb.log`;单机版仍与
+/// `.pkk` 数据库同目录(程序目录不可写时回退文档目录)。
+pub fn log_path() -> Option<PathBuf> {
+    product_data_dir().map(|dir| dir.join(crate::logging::FILE_NAME))
 }
 
 /// 界面上显示的数据库路径。
@@ -109,11 +148,42 @@ mod tests {
     }
 
     #[test]
-    fn log_path_is_single_file_beside_the_vault() {
-        let log = log_path();
+    fn log_path_is_single_file_in_the_expected_directory() {
+        let Some(log) = log_path() else {
+            // 非 Windows 测试环境通常没有 LOCALAPPDATA；在线版按设计不写日志，
+            // 也不得回退到单机版目录。
+            #[cfg(feature = "online-client")]
+            {
+                assert!(online_data_dir().is_none());
+                return;
+            }
+            #[cfg(not(feature = "online-client"))]
+            panic!("单机版日志路径必须始终可用");
+        };
+        assert_eq!(
+            log.parent(),
+            product_data_dir().as_deref(),
+            "日志必须落在当前产品的数据目录"
+        );
+        #[cfg(feature = "online-client")]
+        assert!(
+            log.starts_with(online_data_dir().expect("测试环境应设置 LOCALAPPDATA"))
+        );
+        #[cfg(not(feature = "online-client"))]
         assert!(log.starts_with(data_dir()));
         assert_eq!(log.file_name().unwrap(), crate::logging::FILE_NAME);
         assert_eq!(log.extension().unwrap(), "log");
-        assert_eq!(log, log_path());
+        assert_eq!(Some(log), log_path());
+    }
+
+    #[test]
+    fn online_data_dir_requires_non_empty_base_and_trims_whitespace() {
+        assert_eq!(online_data_dir_from(None), None);
+        assert_eq!(online_data_dir_from(Some("")), None);
+        assert_eq!(online_data_dir_from(Some("   ")), None);
+        assert_eq!(
+            online_data_dir_from(Some("  C:\\Users\\a\\AppData\\Local  ")),
+            Some(PathBuf::from("C:\\Users\\a\\AppData\\Local").join("PasswordNotebook"))
+        );
     }
 }

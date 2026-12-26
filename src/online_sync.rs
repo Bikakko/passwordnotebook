@@ -44,6 +44,58 @@ pub enum OnlineEventKind {
 }
 
 impl OnlineEventKind {
+    /// 写入运行日志时使用的固定事件名(不含账号、路径、令牌或服务器地址)。
+    #[must_use]
+    pub fn log_name(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::OpenFailed => "open_failed",
+            Self::CachedUnlockFailed => "cached_unlock_failed",
+            Self::Synced => "synced",
+            Self::SyncFailed => "sync_failed",
+            Self::StatusChanged => "status_changed",
+            Self::Locked => "locked",
+            Self::LoggedOut => "logged_out",
+            Self::LogoutFailed => "logout_failed",
+            Self::RestoreRequired => "restore_required",
+            Self::RestoreAccepted => "restore_accepted",
+            Self::RealtimeStarted => "realtime_started",
+            Self::RealtimeStopped => "realtime_stopped",
+            Self::WriteApplied => "write_applied",
+            Self::WriteFailed => "write_failed",
+            Self::WriteConflict => "write_conflict",
+            Self::Registered => "registered",
+            Self::RegistrationFailed => "registration_failed",
+            Self::AccountOpened => "account_opened",
+            Self::AccountOpenFailed => "account_open_failed",
+            Self::VaultLocked => "vault_locked",
+            Self::VaultUnlockFailed => "vault_unlock_failed",
+            Self::RecoveryResetDone => "recovery_reset_done",
+            Self::RecoveryResetFailed => "recovery_reset_failed",
+        }
+    }
+
+    /// 事件日志的固定安全类别:成功事件为 `info`,失败/冲突为 `warn`。
+    #[must_use]
+    pub fn is_warning(self) -> bool {
+        matches!(
+            self,
+            Self::OpenFailed
+            | Self::CachedUnlockFailed
+            | Self::SyncFailed
+            | Self::LogoutFailed
+            | Self::RestoreRequired
+            | Self::WriteFailed
+            | Self::WriteConflict
+            | Self::RegistrationFailed
+            | Self::AccountOpenFailed
+            | Self::VaultUnlockFailed
+            | Self::RecoveryResetFailed
+        )
+    }
+}
+
+impl OnlineEventKind {
     /// 该事件是否意味着「当前会话的文档不再可用」,必须清掉只读镜像。
     ///
     /// - `Locked` / `LoggedOut` / `LogoutFailed`:会话结束;
@@ -202,6 +254,42 @@ pub fn resolve_vault_setup_state(
     }
 }
 
+/// 本机内嵌 vault-key 探测的三态结果:读取失败(`Unreadable`)既不是确认可用,也不是确认缺失。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalKeyProbe {
+    Usable,
+    Missing,
+    Unreadable,
+}
+
+/// 按三态探测结果决定设置页收口,避免容器 I/O 读取失败被误判成「key 已保存到本机」。
+#[must_use]
+pub fn resolve_probe_setup_resolution(
+    probe: LocalKeyProbe,
+    export_key_available: bool,
+) -> VaultSetupResolution {
+    match probe {
+        LocalKeyProbe::Usable => VaultSetupResolution::SwitchToUnlock,
+        LocalKeyProbe::Missing => resolve_vault_setup_state(false, export_key_available),
+        LocalKeyProbe::Unreadable => {
+            if export_key_available {
+                VaultSetupResolution::KeepSetup
+            } else {
+                VaultSetupResolution::Unavailable
+            }
+        }
+    }
+}
+
+/// 切回普通解锁页时保留的失败原因:密钥代次变更/绑定不符不能被误报成「已保存到本机」。
+#[must_use]
+pub fn switch_to_unlock_failure(failure: VaultFailureKind) -> VaultFailureKind {
+    match failure {
+        VaultFailureKind::KeyVersionChanged | VaultFailureKind::BindingMismatch => failure,
+        _ => VaultFailureKind::SetupSavedSyncFailed,
+    }
+}
+
 /// 把 VaultSetup 收口结果应用到 UI 状态标志。
 pub fn apply_vault_setup_resolution(
     resolution: VaultSetupResolution,
@@ -311,6 +399,65 @@ pub enum OnlineStatusKind {
     Error,
 }
 
+impl OnlineStatusKind {
+    /// 写入运行日志时使用的固定状态名(不打印恢复元数据等结构细节)。
+    #[must_use]
+    pub fn log_name(self) -> &'static str {
+        match self {
+            Self::SignedOut => "signed_out",
+            Self::Locked => "locked",
+            Self::VaultLocked => "vault_locked",
+            Self::FullSync => "full_sync",
+            Self::Ready => "ready",
+            Self::Reconnecting => "reconnecting",
+            Self::SnapshotRequired => "snapshot_required",
+            Self::RestoreRequired => "restore_required",
+            Self::Inactive => "inactive",
+            Self::Error => "error",
+        }
+    }
+
+    /// 状态日志是否需要 `WARN`:可恢复断网/需要恢复/错误态才升级级别。
+    #[must_use]
+    pub fn is_warning(self) -> bool {
+        matches!(
+            self,
+            Self::Reconnecting | Self::SnapshotRequired | Self::RestoreRequired | Self::Error
+        )
+    }
+}
+
+/// 判断一条 `StatusChanged` 快照是否需要写入日志。
+///
+/// 门面在每条命令结束后都会补一条状态快照;只有分类真正变化时才记录,
+/// 避免大量重复的 `ready` 把 100 KiB 日志冲掉。
+#[must_use]
+pub fn status_change_should_log(
+    previous: OnlineStatusKind,
+    current: OnlineStatusKind,
+) -> bool {
+    previous != current
+}
+
+/// 判断一条已落盘状态日志的基线是否需要再写一行。
+///
+/// 基线包含上次真实写日志的分类与代次；首次记录、换代会话或分类变化
+/// 都必须记录，同一代会话的重复 `ready` 则跳过。
+#[must_use]
+pub fn status_log_should_emit(
+    previous_generation: u64,
+    previous: Option<OnlineStatusKind>,
+    generation: u64,
+    current: OnlineStatusKind,
+) -> bool {
+    match previous {
+        None => true,
+        Some(previous) => {
+            previous_generation != generation || status_change_should_log(previous, current)
+        }
+    }
+}
+
 /// 在线状态文案;`active == false` 时返回空串。
 #[must_use]
 pub fn status_label(active: bool, status: OnlineStatusKind) -> &'static str {
@@ -398,6 +545,183 @@ mod tests {
         assert_eq!(
             status_label(true, OnlineStatusKind::Reconnecting),
             "在线：重连中（只读）"
+        );
+    }
+
+    /// 日志事件名/状态名必须固定、唯一、适合单行键值日志;不能带空格或敏感字段。
+    #[test]
+    fn log_names_are_fixed_and_unique() {
+        let kinds = [
+            OnlineEventKind::Opened,
+            OnlineEventKind::OpenFailed,
+            OnlineEventKind::CachedUnlockFailed,
+            OnlineEventKind::Synced,
+            OnlineEventKind::SyncFailed,
+            OnlineEventKind::StatusChanged,
+            OnlineEventKind::Locked,
+            OnlineEventKind::LoggedOut,
+            OnlineEventKind::LogoutFailed,
+            OnlineEventKind::RestoreRequired,
+            OnlineEventKind::RestoreAccepted,
+            OnlineEventKind::RealtimeStarted,
+            OnlineEventKind::RealtimeStopped,
+            OnlineEventKind::WriteApplied,
+            OnlineEventKind::WriteFailed,
+            OnlineEventKind::WriteConflict,
+            OnlineEventKind::Registered,
+            OnlineEventKind::RegistrationFailed,
+            OnlineEventKind::AccountOpened,
+            OnlineEventKind::AccountOpenFailed,
+            OnlineEventKind::VaultLocked,
+            OnlineEventKind::VaultUnlockFailed,
+            OnlineEventKind::RecoveryResetDone,
+            OnlineEventKind::RecoveryResetFailed,
+        ];
+        let mut names = std::collections::BTreeSet::new();
+        for kind in kinds {
+            let name = kind.log_name();
+            assert!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
+                "{kind:?} 的日志名不合法: {name:?}"
+            );
+            assert!(names.insert(name), "日志事件名重复: {name}");
+        }
+        for kind in [
+            OnlineEventKind::OpenFailed,
+            OnlineEventKind::CachedUnlockFailed,
+            OnlineEventKind::SyncFailed,
+            OnlineEventKind::LogoutFailed,
+            OnlineEventKind::RestoreRequired,
+            OnlineEventKind::WriteFailed,
+            OnlineEventKind::WriteConflict,
+            OnlineEventKind::RegistrationFailed,
+            OnlineEventKind::AccountOpenFailed,
+            OnlineEventKind::VaultUnlockFailed,
+            OnlineEventKind::RecoveryResetFailed,
+        ] {
+            assert!(kind.is_warning(), "{kind:?} 应为 WARN");
+        }
+        assert!(!OnlineEventKind::StatusChanged.is_warning());
+        assert!(!OnlineEventKind::Synced.is_warning());
+
+        let statuses = [
+            OnlineStatusKind::SignedOut,
+            OnlineStatusKind::Locked,
+            OnlineStatusKind::VaultLocked,
+            OnlineStatusKind::FullSync,
+            OnlineStatusKind::Ready,
+            OnlineStatusKind::Reconnecting,
+            OnlineStatusKind::SnapshotRequired,
+            OnlineStatusKind::RestoreRequired,
+            OnlineStatusKind::Inactive,
+            OnlineStatusKind::Error,
+        ];
+        let mut status_names = std::collections::BTreeSet::new();
+        for status in statuses {
+            let name = status.log_name();
+            assert!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
+                "{status:?} 的日志名不合法: {name:?}"
+            );
+            assert!(status_names.insert(name), "状态日志名重复: {name}");
+        }
+        assert!(OnlineStatusKind::Reconnecting.is_warning());
+        assert!(OnlineStatusKind::Error.is_warning());
+        assert!(!OnlineStatusKind::Ready.is_warning());
+        assert!(status_change_should_log(
+            OnlineStatusKind::FullSync,
+            OnlineStatusKind::Ready
+        ));
+        assert!(!status_change_should_log(
+            OnlineStatusKind::Ready,
+            OnlineStatusKind::Ready
+        ));
+    }
+
+    /// 状态日志去重必须同时看代次与上次真实落盘的分类，换桥重置后不能吞首条。
+    #[test]
+    fn status_log_baseline_handles_generation_and_reset() {
+        assert!(status_log_should_emit(
+            0,
+            None,
+            0,
+            OnlineStatusKind::Locked
+        ));
+        assert!(!status_log_should_emit(
+            4,
+            Some(OnlineStatusKind::Ready),
+            4,
+            OnlineStatusKind::Ready
+        ));
+        assert!(status_log_should_emit(
+            4,
+            Some(OnlineStatusKind::Ready),
+            4,
+            OnlineStatusKind::Reconnecting
+        ));
+        assert!(status_log_should_emit(
+            4,
+            Some(OnlineStatusKind::Locked),
+            5,
+            OnlineStatusKind::Locked
+        ));
+
+        let reset_previous = None;
+        assert!(status_log_should_emit(
+            0,
+            reset_previous,
+            0,
+            OnlineStatusKind::Ready
+        ));
+    }
+
+    #[test]
+    fn local_key_probe_never_confuses_unreadable_with_saved_or_missing() {
+        assert_eq!(
+            resolve_probe_setup_resolution(LocalKeyProbe::Usable, true),
+            VaultSetupResolution::SwitchToUnlock
+        );
+        assert_eq!(
+            resolve_probe_setup_resolution(LocalKeyProbe::Usable, false),
+            VaultSetupResolution::SwitchToUnlock
+        );
+        assert_eq!(
+            resolve_probe_setup_resolution(LocalKeyProbe::Missing, true),
+            VaultSetupResolution::KeepSetup
+        );
+        assert_eq!(
+            resolve_probe_setup_resolution(LocalKeyProbe::Missing, false),
+            VaultSetupResolution::Unavailable
+        );
+        assert_eq!(
+            resolve_probe_setup_resolution(LocalKeyProbe::Unreadable, true),
+            VaultSetupResolution::KeepSetup
+        );
+        assert_eq!(
+            resolve_probe_setup_resolution(LocalKeyProbe::Unreadable, false),
+            VaultSetupResolution::Unavailable
+        );
+        assert_eq!(
+            switch_to_unlock_failure(VaultFailureKind::KeyVersionChanged),
+            VaultFailureKind::KeyVersionChanged
+        );
+        assert_eq!(
+            switch_to_unlock_failure(VaultFailureKind::BindingMismatch),
+            VaultFailureKind::BindingMismatch
+        );
+        assert_eq!(
+            switch_to_unlock_failure(VaultFailureKind::KeyFileMissing),
+            VaultFailureKind::SetupSavedSyncFailed
+        );
+        assert_eq!(
+            switch_to_unlock_failure(VaultFailureKind::Other),
+            VaultFailureKind::SetupSavedSyncFailed
         );
     }
 

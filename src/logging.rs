@@ -1,10 +1,17 @@
 //! 运行日志:单个固定大小(100 KiB)的日志文件,用于记录异常与故障诊断信息。
 //!
-//! 业务层默认开启(见 `Settings::default().logging_enabled`,在设置里取消勾选
-//! 「记录运行日志」后关闭),Windows 正常启动时由 `diag::boot()` 按注册表引导值同步。
-//! 底层开关初始为 `false`,避免未引导的单元测试/自检误写日志。
-//! 写入失败一律静默忽略 —— 日志不能反过来影响主程序运行。
-//! 日志中**不得写入密码、恢复码、条目明文**。
+//! 在线版与单机版是两个独立产品,默认路径和开关都不共享:
+//!
+//! - 单机版默认开启(见 `Settings::default().logging_enabled`,可在设置关闭),
+//!   写数据库同目录 `pnb.log`,启动引导在 `HKCU\Software\PasswordNotebook`;
+//! - 在线版固定写 `%LOCALAPPDATA%\PasswordNotebook\pnb.log`（`LOCALAPPDATA`
+//!   缺失或纯空白时停用文件日志，不回退单机目录）,启动引导在
+//!   `HKCU\Software\PasswordNotebookOnline`,默认开启且不读取 `.pkk` 设置。
+//!
+//! Windows 正常启动时由 `diag::boot()` 按对应产品的注册表引导值同步。底层
+//! 开关初始为 `false`,避免未引导的单元测试/自检误写日志。写入失败一律静默
+//! 忽略 —— 日志不能反过来影响主程序运行。日志中**不得写入密码、恢复码、
+//! 令牌、条目明文或完整密文**。
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -14,7 +21,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// 日志文件名(放在数据库/程序所在目录)。
+/// 日志文件名(单机版放数据库所在目录;在线版放 `%LOCALAPPDATA%\PasswordNotebook`)。
 pub const FILE_NAME: &str = "pnb.log";
 /// 单个日志文件的最大字节数。
 pub const MAX_BYTES: usize = 100 * 1024;
@@ -84,7 +91,7 @@ fn current_path(try_only: bool) -> Option<PathBuf> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     };
-    Some(override_path.unwrap_or_else(crate::paths::log_path))
+    override_path.or_else(crate::paths::log_path)
 }
 
 pub fn info(message: impl AsRef<str>) {

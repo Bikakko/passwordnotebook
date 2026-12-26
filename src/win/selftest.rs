@@ -39,7 +39,7 @@ pub fn ui_ready() -> bool {
     UI_READY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// 报告文件名,放在数据库所在目录(通常是 exe 同目录)。
+/// 报告文件名(单机版放数据库所在目录;在线版放临时目录，避免污染单机版目录)。
 const REPORT_FILE: &str = "selftest-report.txt";
 
 /// 记录一行输出:先进报告缓冲,再尽力打印到控制台。
@@ -74,10 +74,16 @@ macro_rules! println {
     ($($arg:tt)*) => { $crate::win::selftest::report_line(&::std::format!($($arg)*)) };
 }
 
-/// 把报告写到程序目录旁边,返回路径。
+/// 写自检报告：单机版写到程序/数据目录，在线版只写临时目录。
 fn write_report() -> Option<std::path::PathBuf> {
-    let path = crate::paths::data_dir().join(REPORT_FILE);
+    let dir = if super::ONLINE_CLIENT {
+        std::env::temp_dir()
+    } else {
+        crate::paths::data_dir().to_path_buf()
+    };
+    let path = dir.join(REPORT_FILE);
     let text = REPORT.lock().ok()?.clone();
+    let _ = std::fs::create_dir_all(&dir);
     std::fs::write(&path, text).ok()?;
     Some(path)
 }
@@ -127,16 +133,33 @@ pub fn run() -> i32 {
     }
 
     println!("=== Password Notebook 自检 ===");
-    println!("(完整报告同时写入程序目录下的 {REPORT_FILE})");
+    if super::ONLINE_CLIENT {
+        println!("(完整报告同时写入临时目录下的 {REPORT_FILE})");
+    } else {
+        println!("(完整报告同时写入程序目录下的 {REPORT_FILE})");
+    }
 
-    println!("-- 路径(全部由 exe 位置推导,无硬编码)--");
+    println!("-- 路径 --");
     println!("  程序所在目录:{}", crate::paths::exe_dir().display());
-    println!("  数据目录    :{}", crate::paths::data_dir().display());
-    println!("  数据库文件  :{}", crate::paths::vault_path().display());
-    println!(
-        "  数据库已存在:{}",
-        if crate::paths::vault_exists() { "是" } else { "否" }
-    );
+    if super::ONLINE_CLIENT {
+        match (
+            crate::paths::product_data_dir(),
+            crate::paths::log_path(),
+        ) {
+            (Some(dir), Some(log)) => {
+                println!("  在线数据目录:{}", dir.display());
+                println!("  在线日志文件:{}", log.display());
+            }
+            _ => println!("  在线数据目录:(LOCALAPPDATA 未设置，日志停用)"),
+        }
+    } else {
+        println!("  数据目录    :{}", crate::paths::data_dir().display());
+        println!("  数据库文件  :{}", crate::paths::vault_path().display());
+        println!(
+            "  数据库已存在:{}",
+            if crate::paths::vault_exists() { "是" } else { "否" }
+        );
+    }
 
     println!("-- 运行环境(环境变量异常会让下面的检查整片失败)--");
     println!("  当前目录 = {}", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
@@ -150,12 +173,23 @@ pub fn run() -> i32 {
 
     // 直接往三个关键目录各写一次。免密缓存与临时文件都要落在这些地方,
     // 「写不进去」是最容易被误判成代码 bug 的一类环境问题。
-    write_probe("程序目录", crate::paths::data_dir());
-    write_probe("TEMP", &std::env::temp_dir());
-    if let Some(path) = super::dpapi::cache_path()
-        && let Some(dir) = path.parent()
-    {
-        write_probe("免密缓存目录", dir);
+    let temp_dir = std::env::temp_dir();
+    if temp_dir.is_dir() {
+        write_probe("TEMP", &temp_dir);
+    } else {
+        println!("  TEMP         = 不可用:{}", temp_dir.display());
+    }
+    if super::ONLINE_CLIENT {
+        if let Some(dir) = crate::paths::product_data_dir() {
+            write_probe("在线数据目录", &dir);
+        }
+    } else {
+        write_probe("程序目录", crate::paths::data_dir());
+        if let Some(path) = super::dpapi::cache_path()
+            && let Some(dir) = path.parent()
+        {
+            write_probe("免密缓存目录", dir);
+        }
     }
 
     println!("-- 控制台诊断(中文乱码时看这里)--");
@@ -495,13 +529,18 @@ pub fn run() -> i32 {
 /// 可能是 Unix 风格路径或 UNC 路径,`create_dir_all` 直接失败,于是后面几十项
 /// 检查全部跟着「失败」,真正的结论被淹掉(第一次真机自检就踩了这个坑)。
 ///
-/// 因此优先用程序目录下的子目录 —— 它由 exe 位置推导,并且
-/// [`crate::paths::data_dir`] 已经探测过可写性;`%TEMP%` 只作为备选。
+/// 单机版优先用程序目录下的子目录（由 exe 位置推导且 `data_dir` 已探测可写），
+/// `%TEMP%` 作为备选；在线版临时目录只用 `%TEMP%`，不碰单机版数据目录；
+/// 启动环境检查另会探测一次在线数据目录可写性。
 fn scratch_dir() -> Option<std::path::PathBuf> {
-    let candidates = [
-        crate::paths::data_dir().join("selftest-tmp"),
-        std::env::temp_dir().join(format!("pnb-selftest-{}", std::process::id())),
-    ];
+    let candidates = if super::ONLINE_CLIENT {
+        vec![std::env::temp_dir().join(format!("pnb-selftest-{}", std::process::id()))]
+    } else {
+        vec![
+            crate::paths::data_dir().join("selftest-tmp"),
+            std::env::temp_dir().join(format!("pnb-selftest-{}", std::process::id())),
+        ]
+    };
 
     for dir in candidates {
         if std::fs::create_dir_all(&dir).is_err() {
@@ -523,13 +562,27 @@ fn scratch_dir() -> Option<std::path::PathBuf> {
 /// 「写不进去」这类环境问题,**测量**永远比猜测快:真机自检里
 /// 「免密缓存写不进去」查了好几轮,靠的就是这一行输出。
 fn write_probe(name: &str, dir: &std::path::Path) {
-    let probe = dir.join("pnb-write-probe.tmp");
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        println!("  {name:<12} = 不可写:{e}");
+        return;
+    }
+    let probe = dir.join(format!(
+        "pnb-write-probe-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_nanos())
+            .unwrap_or(0)
+    ));
     match std::fs::write(&probe, b"ok") {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);
             println!("  {name:<12} = 可写");
         }
-        Err(e) => println!("  {name:<12} = 不可写:{e}"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&probe);
+            println!("  {name:<12} = 不可写:{e}");
+        }
     }
 }
 

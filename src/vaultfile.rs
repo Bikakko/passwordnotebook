@@ -228,11 +228,35 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(
 
     if let Err(e) = result {
         // 失败就把临时文件清掉,别在数据目录里留垃圾。
-        crate::logging::error(format!("原子写失败（{}）：{e}", path.display()));
+        log_atomic_write_failure(path, &e);
         let _ = std::fs::remove_file(tmp);
         return Err(e);
     }
     Ok(())
+}
+
+fn log_atomic_write_failure(path: &Path, error: &std::io::Error) {
+    #[cfg(all(feature = "online-client", windows))]
+    {
+        let _ = path;
+        crate::logging::error(format!(
+            "atomic_write_failed kind={}",
+            match error.kind() {
+                std::io::ErrorKind::NotFound => "not_found",
+                std::io::ErrorKind::PermissionDenied => "permission_denied",
+                std::io::ErrorKind::AlreadyExists => "already_exists",
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+                    "invalid_data"
+                }
+                std::io::ErrorKind::OutOfMemory => "out_of_memory",
+                _ => "io",
+            }
+        ));
+    }
+    #[cfg(not(all(feature = "online-client", windows)))]
+    {
+        crate::logging::error(format!("原子写失败（{}）：{error}", path.display()));
+    }
 }
 
 /// 同 [`write_atomic_bytes`],但目标文件已存在时失败而不是覆盖。

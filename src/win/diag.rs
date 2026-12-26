@@ -1,8 +1,11 @@
 //! 运行日志开关的启动期持久化与崩溃捕获。
 //!
-//! 日志开关存在加密库里,但程序在解锁前就需要知道上次是否开启了日志(这样才能
-//! 记录启动/解锁阶段的故障与崩溃)。因此在 `HKCU\Software\PasswordNotebook` 下
-//! 保存一个 `LoggingEnabled` DWORD,只用于启动期引导;解锁后以库内设置为准重新同步。
+//! 两个产品各自维护独立开关,互不读取、互不覆盖:
+//!
+//! - 单机版:开关在加密库里,启动期引导值在 `HKCU\Software\PasswordNotebook`;
+//! - 在线版:没有本地 `.pkk` 设置,只读 `HKCU\Software\PasswordNotebookOnline`。
+//!
+//! 缺键、值类型不对或读取失败一律按默认开启处理;只有显式写入 DWORD 0 才关闭。
 //! 日志开关本身不是秘密,这里也不保存任何敏感信息。
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -50,7 +53,9 @@ pub fn boot() {
         return;
     }
     logging::set_timestamp_formatter(super::timefmt::local_timestamp);
-    logging::cache_default_path(crate::paths::log_path());
+    if let Some(path) = crate::paths::log_path() {
+        logging::cache_default_path(path);
+    }
     if let Some((base, size)) = main_module() {
         EXE_BASE.store(base, Ordering::Relaxed);
         EXE_SIZE.store(size, Ordering::Relaxed);
@@ -81,7 +86,9 @@ pub fn apply_enabled(enabled: bool) {
     }
     let was_enabled = logging::enabled();
     if enabled && !was_enabled {
-        logging::cache_default_path(crate::paths::log_path());
+        if let Some(path) = crate::paths::log_path() {
+            logging::cache_default_path(path);
+        }
         if let Some((base, size)) = main_module() {
             EXE_BASE.store(base, Ordering::Relaxed);
             EXE_SIZE.store(size, Ordering::Relaxed);
@@ -95,6 +102,12 @@ pub fn apply_enabled(enabled: bool) {
 }
 
 fn log_session_header(trigger: &str) {
+    let Some(data_dir) = crate::paths::product_data_dir() else {
+        return;
+    };
+    let Some(log_path) = crate::paths::log_path() else {
+        return;
+    };
     logging::info(format!(
         "==== {} {} {trigger} ====",
         super::app_name(),
@@ -103,8 +116,8 @@ fn log_session_header(trigger: &str) {
     logging::info(format!(
         "exe={} data_dir={} log={} os={} arch={}",
         crate::paths::exe_dir().display(),
-        crate::paths::data_dir().display(),
-        crate::paths::log_path().display(),
+        data_dir.display(),
+        log_path.display(),
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
