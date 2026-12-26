@@ -86,7 +86,12 @@ pub fn show(
         error: HWND::default(),
         result: None,
     });
-    let mut state = dialog::open(CLASS, "使用恢复码重置密码", owner, wnd_proc, state, 620, 640);
+    let height = if super::online::DEV_LOOPBACK_HTTP {
+        640
+    } else {
+        582
+    };
+    let mut state = dialog::open(CLASS, "使用恢复码重置密码", owner, wnd_proc, state, 620, height);
     state.take_result()
 }
 
@@ -140,8 +145,14 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         ID_HINT,
         (20, 12, 580, 40),
     );
-    ui::label(hwnd, "服务器地址", ID_SERVER_LABEL, (20, 58, 200, 20));
-    let default_server = s.server_text.clone();
+    let off = if super::online::DEV_LOOPBACK_HTTP { 0 } else { 58 };
+    let server_label = ui::label(hwnd, "服务器地址", ID_SERVER_LABEL, (20, 58, 200, 20));
+    ui::set_visible(server_label, super::online::DEV_LOOPBACK_HTTP);
+    let default_server = if super::online::DEV_LOOPBACK_HTTP {
+        s.server_text.clone()
+    } else {
+        String::new()
+    };
     s.server = ui::ctl(
         "EDIT",
         &default_server,
@@ -151,7 +162,9 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         ID_SERVER,
         (20, 80, 580, 28),
     );
-    ui::label(hwnd, "用户名", ID_USER_LABEL, (20, 116, 200, 20));
+    ui::set_visible(s.server, super::online::DEV_LOOPBACK_HTTP);
+    ui::enable(s.server, super::online::DEV_LOOPBACK_HTTP);
+    ui::label(hwnd, "用户名", ID_USER_LABEL, (20, 116 - off, 200, 20));
     let default_user = s.user_text.clone();
     s.user = ui::ctl(
         "EDIT",
@@ -160,18 +173,18 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         WS_EX_CLIENTEDGE,
         hwnd,
         ID_USER,
-        (20, 138, 580, 28),
+        (20, 138 - off, 580, 28),
     );
-    ui::label(hwnd, "恢复码", ID_CODE_LABEL, (20, 174, 200, 20));
-    s.code = masked_edit(hwnd, ID_CODE, 196);
-    ui::label(hwnd, "新登录密码", ID_LOGIN_LABEL, (20, 232, 200, 20));
-    s.login_pw = masked_edit(hwnd, ID_LOGIN, 254);
-    ui::label(hwnd, "确认新登录密码", ID_LOGIN2_LABEL, (20, 290, 200, 20));
-    s.login_pw2 = masked_edit(hwnd, ID_LOGIN2, 312);
-    ui::label(hwnd, "新密码库解锁密码", ID_VAULT_LABEL, (20, 348, 260, 20));
-    s.vault_pw = masked_edit(hwnd, ID_VAULT, 370);
-    ui::label(hwnd, "确认新密码库解锁密码", ID_VAULT2_LABEL, (20, 406, 260, 20));
-    s.vault_pw2 = masked_edit(hwnd, ID_VAULT2, 428);
+    ui::label(hwnd, "恢复码", ID_CODE_LABEL, (20, 174 - off, 200, 20));
+    s.code = masked_edit(hwnd, ID_CODE, 196 - off);
+    ui::label(hwnd, "新登录密码", ID_LOGIN_LABEL, (20, 232 - off, 200, 20));
+    s.login_pw = masked_edit(hwnd, ID_LOGIN, 254 - off);
+    ui::label(hwnd, "确认新登录密码", ID_LOGIN2_LABEL, (20, 290 - off, 200, 20));
+    s.login_pw2 = masked_edit(hwnd, ID_LOGIN2, 312 - off);
+    ui::label(hwnd, "新密码库解锁密码", ID_VAULT_LABEL, (20, 348 - off, 260, 20));
+    s.vault_pw = masked_edit(hwnd, ID_VAULT, 370 - off);
+    ui::label(hwnd, "确认新密码库解锁密码", ID_VAULT2_LABEL, (20, 406 - off, 260, 20));
+    s.vault_pw2 = masked_edit(hwnd, ID_VAULT2, 428 - off);
     s.show = ui::ctl(
         "BUTTON",
         "显示恢复码与密码",
@@ -179,15 +192,15 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         0,
         hwnd,
         ID_SHOW,
-        (20, 466, 180, 24),
+        (20, 466 - off, 180, 24),
     );
-    s.error = ui::label(hwnd, "", ID_ERROR, (20, 496, 580, 48));
+    s.error = ui::label(hwnd, "", ID_ERROR, (20, 496 - off, 580, 48));
     ui::accent_button(
         hwnd,
         "重置登录密码与解锁密码",
         BS_DEFPUSHBUTTON,
         ID_SUBMIT,
-        (20, 566, 240, 36),
+        (20, 566 - off, 240, 36),
     );
     ui::ctl(
         "BUTTON",
@@ -196,7 +209,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         0,
         hwnd,
         ID_CANCEL,
-        (276, 566, 150, 36),
+        (276, 566 - off, 150, 36),
     );
 
     let font = app::state().font;
@@ -248,7 +261,7 @@ fn accept(hwnd: HWND) {
     let (server, username, code, login_pw, login_pw2, vault_pw, vault_pw2) = {
         let s = st(hwnd);
         (
-            ui::get_text(s.server).trim().to_string(),
+            if super::online::DEV_LOOPBACK_HTTP { ui::get_text(s.server).trim().to_string() } else { s.server_text.clone() },
             ui::get_text(s.user).trim().to_string(),
             ui::get_secret(s.code),
             ui::get_secret(s.login_pw),

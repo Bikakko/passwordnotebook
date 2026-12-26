@@ -15,17 +15,16 @@ use pnb_client_core::{LockReason, ServiceStatus, SessionStatus};
 use pnb_protocol::keyslot::SlotType;
 use zeroize::Zeroizing;
 
-use crate::online_settings::OnlineClientSettings;
 use crate::online_sync::{
-    RecoveryResetFailureKind, RegistrationFailureKind, VaultFailureKind, VaultSetupResolution,
-    apply_vault_setup_resolution, event_matches_generation, resolve_vault_setup_state,
+    LocalKeyProbe, RecoveryResetFailureKind, RegistrationFailureKind, VaultFailureKind,
+    VaultSetupResolution, apply_vault_setup_resolution, event_matches_generation,
+    resolve_probe_setup_resolution, status_change_should_log, status_log_should_emit,
 };
-use crate::online_vault_key;
 use crate::recovery;
 use crate::win::app;
-use crate::win::online::events::{OnlineCommand, OnlineEvent, OnlineWrite};
+use crate::win::online::events::{OnlineCommand, OnlineEvent, OnlineWrite, write_label_name};
 use crate::win::online::mirror::document_from_synced;
-use crate::win::online::state::OnlineUiState;
+use crate::win::online::state::{OnlineUiState, status_kind};
 use crate::win::online::{BridgeError, OnlineBridge, store};
 
 /// 一次登录所需的非敏感输入 + 凭据(凭据 Drop 时清零)。
@@ -48,7 +47,6 @@ struct PendingLogin {
 }
 
 struct PendingRecovery {
-    server: String,
     username: String,
 }
 
@@ -126,8 +124,158 @@ fn clear_pending_recovery() {
     RECOVERY_NOTICES.with(|queue| queue.borrow_mut().clear());
 }
 
+/// 在线事件日志统一在事件收口处写:只记录固定事件名、代次和脱敏后的安全
+/// 结果摘要,绝不写账号、服务器地址、条目内容或凭据。
+fn log_online_event(event: &OnlineEvent) {
+    let kind = event.kind();
+    // 每条命令结束都会补一条 StatusChanged 快照;只有状态真的变了才写日志,
+    // 否则 1 秒一次的命令/轮询会把 100 KiB 日志迅速冲成重复的 ready。
+    if let OnlineEvent::StatusChanged { status, .. } = event {
+        log_status_transition(event.generation(), status_kind(status));
+        return;
+    }
+    let detail = match event {
+        OnlineEvent::Opened { summary, .. } => format!(
+            "vault_id={} revision={} entries={} tombstones={} password_generation={} recovery_generation={} pages={} full_sync={}",
+            summary.vault_id,
+            summary.revision,
+            summary.entry_count,
+            summary.tombstone_count,
+            summary.password_generation,
+            summary.recovery_generation,
+            summary.pages,
+            summary.full_sync
+        ),
+        OnlineEvent::OpenFailed { error, .. }
+        | OnlineEvent::CachedUnlockFailed { error, .. }
+        | OnlineEvent::LogoutFailed { error, .. }
+        | OnlineEvent::SyncFailed { error, .. }
+        | OnlineEvent::AccountOpenFailed { error, .. } => format!(
+            "kind={:?} retryable={} session_lost={}",
+            error.kind, error.retryable, error.session_lost
+        ),
+        OnlineEvent::AccountOpened {
+            vault_id,
+            key_version,
+            ..
+        } => format!("vault_id={vault_id} key_version={key_version}"),
+        OnlineEvent::VaultUnlockFailed { kind, setup, .. } => {
+            format!("kind={kind:?} setup={setup}")
+        }
+        OnlineEvent::RecoveryResetFailed {
+            kind,
+            account_password_changed,
+            ..
+        } => format!("kind={kind:?} account_password_changed={account_password_changed}"),
+        OnlineEvent::RegistrationFailed {
+            kind,
+            account_may_exist,
+            ..
+        } => format!("kind={kind:?} account_may_exist={account_may_exist}"),
+        OnlineEvent::Synced {
+            full_sync,
+            revision,
+            entries,
+            ..
+        } => format!("full_sync={full_sync} revision={revision} entries={entries}"),
+        OnlineEvent::StatusChanged { .. } => String::new(),
+        OnlineEvent::Locked { reason, .. } => format!("reason={}", lock_reason_name(*reason)),
+        OnlineEvent::RestoreRequired { requirement, .. } => format!(
+            "reason={:?} revision={}->{} key_version={}->{} password_generation={}->{} recovery_generation={}->{}",
+            requirement.reason,
+            requirement.stored_applied_revision,
+            requirement.observed_revision,
+            requirement.stored_key_version,
+            requirement.observed_key_version,
+            requirement.stored_password_generation,
+            requirement.observed_password_generation,
+            requirement.stored_recovery_generation,
+            requirement.observed_recovery_generation
+        ),
+        OnlineEvent::RestoreAccepted { revision, .. } => format!("revision={revision}"),
+        OnlineEvent::WriteApplied { op, label, revision, .. } => {
+            format!(
+                "write_op={op} label={} revision={revision}",
+                write_label_name(label)
+            )
+        }
+        OnlineEvent::WriteConflict {
+            op,
+            kind,
+            is_create,
+            retry_staged,
+            refreshed,
+            ..
+        } => format!(
+            "write_op={op} kind={kind:?} is_create={is_create} retry_staged={retry_staged} refreshed={refreshed}"
+        ),
+        OnlineEvent::WriteFailed { op, label, error, .. } => format!(
+            "write_op={op} label={} kind={:?} retryable={} session_lost={}",
+            write_label_name(label),
+            error.kind, error.retryable, error.session_lost
+        ),
+        OnlineEvent::Registered { registration_id, .. } => {
+            format!("registration_id={registration_id}")
+        }
+        OnlineEvent::RealtimeStarted { .. }
+        | OnlineEvent::RealtimeStopped { .. }
+        | OnlineEvent::RecoveryResetDone { .. }
+        | OnlineEvent::LoggedOut { .. }
+        | OnlineEvent::VaultLocked { .. } => String::new(),
+    };
+    let event_name = if matches!(kind, crate::online_sync::OnlineEventKind::RestoreRequired) {
+        "restore_required"
+    } else {
+        kind.log_name()
+    };
+    let line = if detail.is_empty() {
+        format!(
+            "event={} generation={}",
+            event_name,
+            event.generation()
+        )
+    } else {
+        format!(
+            "event={} generation={} {detail}",
+            event_name,
+            event.generation()
+        )
+    };
+    if kind.is_warning() {
+        crate::logging::warn(line);
+    } else {
+        crate::logging::info(line);
+    }
+}
+
+fn lock_reason_name(reason: LockReason) -> &'static str {
+    match reason {
+        LockReason::Manual => "manual",
+        LockReason::Idle => "idle",
+        LockReason::ScreenLock => "screen_lock",
+        LockReason::Logout => "logout",
+        LockReason::DeviceRemoved => "device_removed",
+        LockReason::AccountDeleted => "account_deleted",
+        LockReason::SessionRevoked => "session_revoked",
+        LockReason::CredentialGenerationChanged => "credential_generation_changed",
+        LockReason::RefreshFailure => "refresh_failure",
+        LockReason::InvalidCache => "invalid_cache",
+    }
+}
+
 fn data_dir() -> Option<PathBuf> {
     store::default_data_dir().ok()
+}
+
+pub(crate) fn io_error_code(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "not_found",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::AlreadyExists => "already_exists",
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => "invalid_data",
+        std::io::ErrorKind::OutOfMemory => "out_of_memory",
+        _ => "io",
+    }
 }
 
 fn account_origin() -> String {
@@ -152,35 +300,41 @@ fn parse_hex_16(hex: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn local_vault_key_usable(
+fn local_key_probe(
     origin: &str,
     username: &str,
     vault_id_hex: &str,
     key_version: u64,
-) -> bool {
+) -> LocalKeyProbe {
     let Some(vault_id) = parse_hex_16(vault_id_hex) else {
-        return false;
+        return LocalKeyProbe::Missing;
     };
     let Some(dir) = data_dir() else {
-        return false;
+        return LocalKeyProbe::Missing;
     };
-    matches!(
-        online_vault_key::peek_header(&dir, &vault_id),
+    match store::peek_account_vault_key_header(&dir, origin, username) {
         Ok(Some(header))
             if header.origin == origin
                 && header.username == username
                 && header.vault_id == vault_id
-                && header.key_version == key_version
-    )
+                && header.key_version == key_version =>
+        {
+            LocalKeyProbe::Usable
+        }
+        Ok(Some(_)) | Ok(None) => LocalKeyProbe::Missing,
+        Err(error) => {
+            // 容器读取失败既不是确认可用也不是确认缺失:交由三态收口分别处理。
+            warn_account_store("local_key_peek", error);
+            LocalKeyProbe::Unreadable
+        }
+    }
 }
 
-fn update_settings<F: FnOnce(&mut OnlineClientSettings)>(f: F) {
-    let Some(dir) = data_dir() else { return };
-    let mut settings = OnlineClientSettings::load(&dir);
-    f(&mut settings);
-    if settings.save(&dir).is_err() {
-        crate::logging::warn("保存在线客户端本地设置失败");
-    }
+fn warn_account_store(context: &str, error: store::StoreError) {
+    crate::logging::warn(format!(
+        "online_account_store_failed context={context} kind={}",
+        error.log_code()
+    ));
 }
 
 /// 开始创建在线账号:生成恢复码并提交后台 OPAQUE setup 注册命令。
@@ -200,7 +354,13 @@ pub fn begin_registration(
         recovery::generate().map_err(|_| "无法生成恢复码，请重试。".to_string())?;
     let normalized = recovery::normalize(&display_code)
         .ok_or_else(|| "无法生成恢复码，请重试。".to_string())?;
-    ensure_bridge(hwnd, &server).map_err(|error| format!("无法连接在线服务：{error}"))?;
+    ensure_bridge(hwnd, &server).map_err(|error| {
+        crate::logging::warn(format!(
+            "online_registration_bridge_failed code={}",
+            error.log_code()
+        ));
+        format!("无法连接在线服务：{error}")
+    })?;
     let (registration_id, cancel, start_generation) = {
         let Some(bridge) = app::state().online.as_ref() else {
             return Err("在线后台未启动。".to_string());
@@ -211,6 +371,9 @@ pub fn begin_registration(
             bridge.generation(),
         )
     };
+    crate::logging::info(format!(
+        "online_registration_requested registration_id={registration_id}"
+    ));
     let command = OnlineCommand::Register {
         registration_id,
         start_generation,
@@ -230,6 +393,10 @@ pub fn begin_registration(
         if let Some(bridge) = app::state().online.as_ref() {
             bridge.cancel_registration();
         }
+        crate::logging::warn(format!(
+            "online_registration_start_failed code={}",
+            error.log_code()
+        ));
         return Err(format!("无法开始创建在线账号：{error}"));
     }
     PENDING_REGISTRATION.with(|slot| {
@@ -269,7 +436,12 @@ pub fn begin_registration(
 
 /// 起一个后台桥(若尚未创建/或地址变了)并提交账号登录命令(第一阶段)。
 pub fn start_login(hwnd: windows::Win32::Foundation::HWND, input: LoginInput) -> Result<(), BridgeError> {
-    ensure_bridge(hwnd, &input.server)?;
+    ensure_bridge(hwnd, &input.server).inspect_err(|error| {
+        crate::logging::warn(format!(
+            "online_login_bridge_failed code={}",
+            error.log_code()
+        ));
+    })?;
     let mut login = input;
     if login.recovery
         && let Some(normalized) = recovery::normalize(&login.secret)
@@ -341,7 +513,12 @@ pub fn start_auto_login(
     server: &str,
     username: &str,
 ) -> Result<(), BridgeError> {
-    ensure_bridge(hwnd, server)?;
+    ensure_bridge(hwnd, server).inspect_err(|error| {
+        crate::logging::warn(format!(
+            "online_auto_login_bridge_failed code={}",
+            error.log_code()
+        ));
+    })?;
     let origin = account_origin();
     let send_result = {
         let Some(bridge) = app::state().online.as_ref() else {
@@ -451,7 +628,13 @@ pub fn start_recovery_reset(
     }
     let normalized = recovery::normalize(&recovery_code)
         .ok_or_else(|| "恢复码格式不正确，应为 32 位字符（可含连字符）。".to_string())?;
-    ensure_bridge(hwnd, &server).map_err(|error| format!("无法连接在线服务：{error}"))?;
+    ensure_bridge(hwnd, &server).map_err(|error| {
+        crate::logging::warn(format!(
+            "online_recovery_bridge_failed code={}",
+            error.log_code()
+        ));
+        format!("无法连接在线服务：{error}")
+    })?;
     let origin = account_origin();
     let send_result = {
         let Some(bridge) = app::state().online.as_ref() else {
@@ -469,11 +652,14 @@ pub fn start_recovery_reset(
         })
     };
     if let Err(error) = send_result {
+        crate::logging::warn(format!(
+            "online_recovery_start_failed code={}",
+            error.log_code()
+        ));
         return Err(format!("无法开始重置：{error}"));
     }
     PENDING_RECOVERY.with(|slot| {
         *slot.borrow_mut() = Some(PendingRecovery {
-            server: server.clone(),
             username: username.clone(),
         });
     });
@@ -552,6 +738,7 @@ fn default_device_name() -> String {
 
 /// 关闭并丢弃当前桥(锁定/登出/退出用)。幂等。
 pub fn shutdown_bridge() {
+    reset_status_log_baseline();
     if let Some(bridge) = app::state().online.take() {
         bridge.shutdown();
     }
@@ -561,6 +748,11 @@ pub fn shutdown_bridge() {
     app::state().vault.clear_online_mirror();
     app::state().online_state = OnlineUiState::default();
     clear_write_notices();
+}
+
+fn reset_status_log_baseline() {
+    LAST_LOGGED_STATUS.with(|cell| cell.set(None));
+    LAST_LOGGED_STATUS_GENERATION.with(|cell| cell.set(0));
 }
 
 /// 主动锁定在线会话(完全锁回登录页,清账号会话),并停实时驱动。
@@ -576,6 +768,11 @@ pub fn lock() {
         service.lock(LockReason::Manual);
         bridge.clear_pending_writes();
     }
+    let generation = app::state()
+        .online
+        .as_ref()
+        .map(|bridge| bridge.generation())
+        .unwrap_or(0);
     clear_registration_thread_state();
     clear_pending_login();
     clear_pending_recovery();
@@ -584,6 +781,7 @@ pub fn lock() {
     state.online_state = OnlineUiState::default();
     state.online_state.status = ServiceStatus::Locked;
     state.online_state.auto_unlock_blocked = true;
+    log_status_transition(generation, crate::online_sync::OnlineStatusKind::Locked);
     clear_write_notices();
 }
 
@@ -600,6 +798,11 @@ pub fn lock_vault() {
     } else {
         false
     };
+    let lock_generation = app::state()
+        .online
+        .as_ref()
+        .map(|bridge| bridge.generation())
+        .unwrap_or(0);
     clear_registration_thread_state();
     clear_pending_login();
     app::state().vault.clear_online_mirror();
@@ -620,8 +823,8 @@ pub fn lock_vault() {
     let setup_resolution = setup_binding
         .as_ref()
         .map(|(origin, username, vault_id, key_version)| {
-            let key_usable = local_vault_key_usable(origin, username, vault_id, *key_version);
-            resolve_vault_setup_state(key_usable, has_pending_export_key())
+            let probe = local_key_probe(origin, username, vault_id, *key_version);
+            resolve_probe_setup_resolution(probe, has_pending_export_key())
         });
     let state = app::state();
     if backend_kept {
@@ -651,9 +854,14 @@ pub fn lock_vault() {
         st.post_registration_login = false;
         st.auto_unlock_blocked = false;
         st.auto_hello_pending = false;
+        log_status_transition(
+            lock_generation,
+            crate::online_sync::OnlineStatusKind::VaultLocked,
+        );
     } else {
         state.online_state = OnlineUiState::default();
         state.online_state.status = ServiceStatus::Locked;
+        log_status_transition(lock_generation, crate::online_sync::OnlineStatusKind::Locked);
     }
 }
 
@@ -667,8 +875,13 @@ pub fn logout() -> Result<(), BridgeError> {
             let service = bridge.service();
             service.stop_realtime();
             service.lock(LockReason::Logout);
-            if let Ok(dir) = store::default_data_dir() {
-                store::clear_session_cache(&dir);
+            if let Ok(dir) = store::default_data_dir()
+                && let Err(error) = store::clear_session_cache(&dir)
+            {
+                crate::logging::warn(format!(
+                    "online_session_cache_clear_failed kind={}",
+                    error.log_code()
+                ));
             }
             result = Err(error);
         }
@@ -680,7 +893,11 @@ pub fn logout() -> Result<(), BridgeError> {
     app::state().vault.clear_online_mirror();
     app::state().online_state = OnlineUiState::default();
     clear_write_notices();
-    update_settings(|settings| settings.clear_auto_login());
+    if let Some(dir) = data_dir()
+        && let Err(error) = store::clear_all_auto_login(&dir)
+    {
+        warn_account_store("logout_clear_auto_login", error);
+    }
     result
 }
 
@@ -762,6 +979,7 @@ pub fn pump_events() -> bool {
                 None => break,
             }
         };
+        log_online_event(&event);
         if apply_event(&event) {
             changed = true;
         }
@@ -796,29 +1014,29 @@ fn apply_account_opened(vault_id: &str, key_version: u64) -> bool {
         (post_registration, fields)
     };
     let origin = account_origin();
-    if let Some(dir) = data_dir() {
-        let mut settings = OnlineClientSettings::load(&dir);
-        settings.record_login(&server, &username);
-        if !auto_restore {
-            settings.clear_auto_login();
-        }
-        if settings.save(&dir).is_err() {
-            crate::logging::warn("保存在线账号历史失败");
-        }
-        if remember_password && !password.is_empty() {
-            if store::remember_password(&dir, &origin, &username, password.as_str()).is_err() {
-                crate::logging::warn("保存记住密码失败");
+    if let Some(dir) = data_dir()
+        && let Err(error) = store::record_login(&dir, &origin, &username, |rec| {
+            if remember_password && !password.is_empty() {
+                rec.remembered_password = Some(Zeroizing::new(password.to_string()));
+            } else if !auto_restore {
+                rec.remembered_password = None;
             }
-        } else if !auto_restore {
-            let _ = store::forget_password(&dir, &origin, &username);
-        }
+            if !auto_restore {
+                rec.auto_login = false;
+            }
+        })
+    {
+        warn_account_store("account_opened_record_login", error);
     }
     drop(password);
-    let vault_usable = local_vault_key_usable(&origin, &username, vault_id, key_version);
+    let key_probe = local_key_probe(&origin, &username, vault_id, key_version);
     let has_export_key = app::state()
         .online
         .as_ref()
         .is_some_and(|bridge| bridge.service().session().has_pending_export_key());
+    // 确认缺失才进新设备设置页;读取未知(`Unreadable`)留在普通解锁页,但不自动弹 Hello。
+    let vault_missing = matches!(key_probe, LocalKeyProbe::Missing);
+    let vault_usable = matches!(key_probe, LocalKeyProbe::Usable);
     let state = app::state();
     let st = &mut state.online_state;
     st.active = false;
@@ -827,8 +1045,8 @@ fn apply_account_opened(vault_id: &str, key_version: u64) -> bool {
     st.login_pending = false;
     st.login_failed = false;
     st.account_authenticated = true;
-    st.vault_setup = !vault_usable;
-    st.vault_setup_unavailable = !vault_usable && !has_export_key;
+    st.vault_setup = vault_missing;
+    st.vault_setup_unavailable = vault_missing && !has_export_key;
     st.vault_in_progress = false;
     st.vault_pending = false;
     st.vault_failure = None;
@@ -879,8 +1097,24 @@ fn apply_event(event: &OnlineEvent) -> bool {
             }
             clear_write_notices();
             let auto_login = app::state().online_state.auto_login_requested;
-            if install_opened() {
-                update_settings(|settings| settings.auto_login = auto_login);
+            if install_opened()
+                && let Some(dir) = data_dir()
+            {
+                let (origin, username) = {
+                    let state = app::state();
+                    (
+                        state.online_state.account_origin.clone(),
+                        state.online_state.account_username.clone(),
+                    )
+                };
+                let result = if auto_login {
+                    store::set_account_auto_login(&dir, &origin, &username, true)
+                } else {
+                    store::clear_all_auto_login(&dir)
+                };
+                if let Err(error) = result {
+                    warn_account_store("vault_opened_auto_login", error);
+                }
             }
             return true;
         }
@@ -916,13 +1150,20 @@ fn apply_event(event: &OnlineEvent) -> bool {
             state.online_state.vault_failure = None;
             state.online_state.auto_login_requested = false;
             state.online_state.auto_hello_pending = false;
-            if auto_restore {
-                update_settings(|settings| settings.clear_auto_login());
+            if auto_restore
+                && let Some(dir) = data_dir()
+                && let Err(error) = store::clear_all_auto_login(&dir)
+            {
+                warn_account_store("account_open_failed_clear_auto_login", error);
             }
         }
         OnlineEvent::CachedUnlockFailed { .. } => {
             clear_pending_login();
-            update_settings(|settings| settings.clear_auto_login());
+            if let Some(dir) = data_dir()
+                && let Err(error) = store::clear_all_auto_login(&dir)
+            {
+                warn_account_store("cached_unlock_failed_clear_auto_login", error);
+            }
             let state = app::state();
             state.online_state.active = false;
             state.online_state.login_in_progress = false;
@@ -958,6 +1199,10 @@ fn apply_event(event: &OnlineEvent) -> bool {
             let state = app::state();
             state.online_state.active = false;
             state.online_state.status = ServiceStatus::VaultLocked;
+            log_status_transition(
+                event.generation(),
+                crate::online_sync::OnlineStatusKind::VaultLocked,
+            );
             state.online_state.account_authenticated = true;
             state.online_state.vault_setup = false;
             state.online_state.vault_setup_unavailable = false;
@@ -985,14 +1230,14 @@ fn apply_event(event: &OnlineEvent) -> bool {
                         state.online_state.account_key_version,
                     )
                 };
-                let key_usable = local_vault_key_usable(
+                let probe = local_key_probe(
                     &binding.0,
                     &binding.1,
                     &binding.2,
                     binding.3,
                 );
-                Some(resolve_vault_setup_state(
-                    key_usable,
+                Some(resolve_probe_setup_resolution(
+                    probe,
                     has_pending_export_key(),
                 ))
             } else {
@@ -1013,8 +1258,9 @@ fn apply_event(event: &OnlineEvent) -> bool {
                 match resolution {
                     VaultSetupResolution::KeepSetup => {}
                     VaultSetupResolution::SwitchToUnlock => {
-                        state.online_state.vault_failure =
-                            Some(VaultFailureKind::SetupSavedSyncFailed);
+                        state.online_state.vault_failure = Some(
+                            crate::online_sync::switch_to_unlock_failure(*failure),
+                        );
                         state.online_state.vault_failure_setup = false;
                     }
                     VaultSetupResolution::Unavailable => {
@@ -1029,18 +1275,26 @@ fn apply_event(event: &OnlineEvent) -> bool {
             let pending = PENDING_RECOVERY.with(|slot| slot.borrow_mut().take());
             if let (Some(dir), Some(pending)) = (data_dir(), pending.as_ref()) {
                 let origin = account_origin();
-                let _ = store::forget_password(&dir, &origin, &pending.username);
-                let mut settings = OnlineClientSettings::load(&dir);
-                settings.record_login(&pending.server, &pending.username);
-                settings.clear_auto_login();
-                if settings.save(&dir).is_err() {
-                    crate::logging::warn("保存重置后的在线设置失败");
+                if let Err(error) = store::record_login(
+                    &dir,
+                    &origin,
+                    &pending.username,
+                    |rec| {
+                        rec.remembered_password = None;
+                        rec.auto_login = false;
+                    },
+                ) {
+                    warn_account_store("recovery_reset_done", error);
                 }
             }
             clear_pending_login();
             let state = app::state();
             state.online_state = OnlineUiState::default();
             state.online_state.status = ServiceStatus::SignedOut;
+            log_status_transition(
+                event.generation(),
+                crate::online_sync::OnlineStatusKind::SignedOut,
+            );
             RECOVERY_NOTICES.with(|queue| {
                 let mut queue = queue.borrow_mut();
                 queue.clear();
@@ -1057,18 +1311,32 @@ fn apply_event(event: &OnlineEvent) -> bool {
                 && let (Some(dir), Some(pending)) = (data_dir(), pending.as_ref())
             {
                 let origin = account_origin();
-                let _ = store::forget_password(&dir, &origin, &pending.username);
-                let mut settings = OnlineClientSettings::load(&dir);
-                settings.record_login(&pending.server, &pending.username);
-                settings.clear_auto_login();
-                if settings.save(&dir).is_err() {
-                    crate::logging::warn("保存重置失败后的在线设置失败");
+                if let Err(error) = store::record_login(
+                    &dir,
+                    &origin,
+                    &pending.username,
+                    |rec| {
+                        rec.remembered_password = None;
+                        rec.auto_login = false;
+                        rec.quick_unlock = None;
+                    },
+                ) {
+                    warn_account_store("recovery_reset_password_changed", error);
                 }
             }
             clear_pending_login();
+            let generation = app::state()
+                .online
+                .as_ref()
+                .map(|bridge| bridge.generation())
+                .unwrap_or(event.generation());
             let state = app::state();
             state.online_state.active = false;
             state.online_state.status = ServiceStatus::SignedOut;
+            log_status_transition(
+                generation,
+                crate::online_sync::OnlineStatusKind::SignedOut,
+            );
             state.online_state.recovery_in_progress = false;
             state.online_state.recovery_pending = false;
             state.online_state.recovery_failure = Some(*failure);
@@ -1083,6 +1351,7 @@ fn apply_event(event: &OnlineEvent) -> bool {
             });
         }
         OnlineEvent::StatusChanged { status, .. } => {
+            log_status_transition(event.generation(), status_kind(status));
             if matches!(
                 status,
                 ServiceStatus::SignedOut | ServiceStatus::Locked | ServiceStatus::VaultLocked
@@ -1128,6 +1397,10 @@ fn apply_event(event: &OnlineEvent) -> bool {
             let state = app::state();
             state.online_state.active = false;
             state.online_state.status = ServiceStatus::Locked;
+            log_status_transition(
+                event.generation(),
+                crate::online_sync::OnlineStatusKind::Locked,
+            );
             state.online_state.login_in_progress = false;
             state.online_state.login_failed = false;
             state.online_state.login_pending = false;
@@ -1139,6 +1412,10 @@ fn apply_event(event: &OnlineEvent) -> bool {
             state.online_state.auto_login_requested = false;
         }
         OnlineEvent::LoggedOut { .. } | OnlineEvent::LogoutFailed { .. } => {
+            log_status_transition(
+                event.generation(),
+                crate::online_sync::OnlineStatusKind::SignedOut,
+            );
             if let Some(bridge) = app::state().online.as_ref() {
                 bridge.clear_pending_writes();
             }
@@ -1155,6 +1432,10 @@ fn apply_event(event: &OnlineEvent) -> bool {
             state.online_state.vault_pending = false;
             state.online_state.auto_hello_pending = false;
             state.online_state.active = !state.online_state.auto_unlock_blocked;
+            log_status_transition(
+                event.generation(),
+                crate::online_sync::OnlineStatusKind::RestoreRequired,
+            );
         }
         OnlineEvent::Registered { registration_id, .. } => {
             let matched = PENDING_REGISTRATION.with(|slot| {
@@ -1249,9 +1530,15 @@ fn install_opened() -> bool {
         return false;
     }
     install_mirror();
+    let generation = app::state()
+        .online
+        .as_ref()
+        .map(|bridge| bridge.generation())
+        .unwrap_or(0);
     let state = app::state();
     state.online_state.active = true;
     state.online_state.status = ServiceStatus::Ready;
+    log_status_transition(generation, crate::online_sync::OnlineStatusKind::Ready);
     state.online_state.login_in_progress = false;
     state.online_state.login_failed = false;
     state.online_state.login_pending = false;
@@ -1274,7 +1561,7 @@ fn install_opened() -> bool {
 /// 因此只把提示入队,由 `main_ui` 在 `pump_events` 之后统一弹一次。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteNotice {
-    /// 写入成功(label 是操作名)。
+    /// 写入成功(label 是稳定操作 token)。
     Applied { label: &'static str },
     /// 写入失败(未应用)。
     Failed {
@@ -1395,6 +1682,14 @@ fn realtime_running() -> bool {
 }
 
 thread_local! {
+    /// 上一次真正写入日志的在线状态分类。
+    ///
+    /// 不能拿 UI 的 `online_state.status` 当去重基准:锁定/恢复取消等路径会
+    /// 直接改写 UI 字段，之后旧事件被代次过滤时会漏掉真实状态迁移。
+    static LAST_LOGGED_STATUS: Cell<Option<crate::online_sync::OnlineStatusKind>> =
+        const { Cell::new(None) };
+    static LAST_LOGGED_STATUS_GENERATION: Cell<u64> = const { Cell::new(0) };
+
     /// 上一次映射进只读镜像的门面修订号;`None` 表示还没装过镜像。
     ///
     /// UI 定时器据此判断后台实时驱动是否已把新数据拉进引擎,从而重装镜像。
@@ -1406,6 +1701,25 @@ thread_local! {
     /// 状态刚变化时立即发一次;若命令队列忙/同步失败而状态仍是
     /// SnapshotRequired,约 10 秒后重试,避免一次 Busy 就永远卡住。
     static SNAPSHOT_RETRY_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn log_status_transition(generation: u64, status: crate::online_sync::OnlineStatusKind) {
+    let previous = LAST_LOGGED_STATUS.with(Cell::get);
+    let previous_generation = LAST_LOGGED_STATUS_GENERATION.with(Cell::get);
+    if !status_log_should_emit(previous_generation, previous, generation, status) {
+        return;
+    }
+    let line = format!(
+        "event=status_changed generation={generation} status={}",
+        status.log_name()
+    );
+    if status.is_warning() {
+        crate::logging::warn(line);
+    } else {
+        crate::logging::info(line);
+    }
+    LAST_LOGGED_STATUS.with(|cell| cell.set(Some(status)));
+    LAST_LOGGED_STATUS_GENERATION.with(|cell| cell.set(generation));
 }
 
 /// 登录/首次同步成功后调用:记住当前修订号,作为后续「是否需要重装镜像」的基线。
@@ -1612,7 +1926,12 @@ pub fn quick_unlock_available() -> bool {
     let Some(vault_id) = parse_hex_16(&state.online_state.account_vault_id) else {
         return false;
     };
-    data_dir().is_some_and(|dir| store::quick_unlock_exists(&dir, &vault_id))
+    let origin = state.online_state.account_origin.as_str();
+    let username = state.online_state.account_username.as_str();
+    let key_version = state.online_state.account_key_version;
+    data_dir().is_some_and(|dir| {
+        store::quick_unlock_exists(&dir, origin, username, &vault_id, key_version)
+    })
 }
 
 /// 当前账号是否还有可用于新设备设置密码的登录导出密钥。
@@ -1681,11 +2000,12 @@ pub fn poll_realtime() -> bool {
     // 状态回写:Reconnecting/SnapshotRequired/RestoreRequired/Error 都必须让状态栏
     // 如实反映,不能停在命令结束时留下的 Ready。先于 backend_unlocked 判断:
     // 实时驱动因会话致命错误内部锁定时,后台已未解锁,但界面必须知道并清镜像。
-    let mut changed = {
+    let status_change = {
         let state = app::state();
         if state.online_state.status == status {
-            false
+            None
         } else {
+            let previous = state.online_state.status.clone();
             state.online_state.status = status.clone();
             if matches!(
                 status,
@@ -1710,9 +2030,22 @@ pub fn poll_realtime() -> bool {
             if matches!(status, ServiceStatus::VaultLocked) {
                 state.online_state.account_authenticated = true;
             }
-            true
+            Some((previous, status.clone()))
         }
     };
+    let mut changed = status_change.is_some();
+    if let Some((previous, current)) = status_change {
+        let previous_kind = status_kind(&previous);
+        let current_kind = status_kind(&current);
+        if status_change_should_log(previous_kind, current_kind) {
+            let generation = app::state()
+                .online
+                .as_ref()
+                .map(|bridge| bridge.generation())
+                .unwrap_or(0);
+            log_status_transition(generation, current_kind);
+        }
+    }
 
     // 会话已锁/登出/等待本地解锁:镜像清掉即可,不拉实时。
     if matches!(
@@ -1774,6 +2107,7 @@ pub fn poll_realtime() -> bool {
     let last = LAST_MIRRORED_REVISION.with(std::cell::Cell::get);
     if last != Some(revision) {
         LAST_MIRRORED_REVISION.with(|c| c.set(Some(revision)));
+        crate::logging::info(format!("event=mirrored_revision revision={revision}"));
         install_mirror();
         changed = true;
     }

@@ -51,7 +51,21 @@ pub(crate) fn server_url_hint() -> &'static str {
     if DEV_LOOPBACK_HTTP {
         "服务器地址必须是 https:// 开头；开发版也允许 http://127.0.0.1[:端口]、http://[::1][:端口] 或 http://localhost[:端口]。"
     } else {
-        "服务器地址必须是 https:// 开头的完整 URL。"
+        "当前客户端未配置可用的服务端连接，请使用官方发布版本。"
+    }
+}
+
+/// 正式版编译期固化的服务端地址(`PNB_OFFICIAL_SERVER_URL`);开发版或未配置返回 None。
+/// 正式版绝不回退读取 `server.txt` 或界面输入框。
+pub(crate) fn fixed_server_url() -> Option<String> {
+    let candidate = crate::online_settings::official_server_url(
+        option_env!("PNB_OFFICIAL_SERVER_URL"),
+        DEV_LOOPBACK_HTTP,
+    )?;
+    if server_url_allowed(&candidate) {
+        Some(candidate)
+    } else {
+        None
     }
 }
 

@@ -29,7 +29,7 @@
 //!
 //! 批量操作(收藏、移动、恢复、彻底删除)按记录串行提交,不构成协议层原子
 //! 批次:中途某条冲突/失败会停止后续记录,界面按服务器真实状态刷新。分类/标签
-//! 的重命名与删除会级联改写条目,在线模式下暂不支持(见 `dlg_taxonomy`)。
+//! 的重命名与删除会级联改写条目,在线模式下暂不支持。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -158,7 +158,7 @@ pub(crate) async fn perform_write(
     if !session_alive(service, start_generation) {
         return;
     }
-    let label = write.label();
+    let label = write.stable_label();
     match write {
         OnlineWrite::Create { payload } => match service.begin_create(payload) {
             Ok(draft) if draft.generation() == start_generation => {
@@ -411,7 +411,7 @@ pub(crate) async fn retry_write(
     let _guard = state.gate.lock().await;
     let Some(pending) = state.take(op) else {
         // 没有待重试草稿:必须回传明确终态事件,绝不静默让 UI 干等。
-        emit_retry_unavailable(sink, start_generation, op, "覆盖保存");
+        emit_retry_unavailable(sink, start_generation, op, "retry_write");
         return;
     };
     let PendingDraft { label, mut draft } = pending;
@@ -595,7 +595,16 @@ async fn sync_after_change(
             });
             true
         }
-        Err(_) => false,
+        Err(error) => {
+            if error.is_stale_session_result() || !session_alive(service, start_generation) {
+                return false;
+            }
+            crate::logging::warn(format!(
+                "online_write_refresh_failed kind={:?}",
+                SafeError::from_service(&error).kind
+            ));
+            false
+        }
     }
 }
 

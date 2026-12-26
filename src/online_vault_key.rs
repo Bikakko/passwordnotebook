@@ -232,7 +232,13 @@ fn parse_file(bytes: &[u8]) -> Result<ParsedFile, VaultKeyError> {
     Ok(ParsedFile { header, m_cost_kib, t_cost, p_cost, salt, nonce, aad_len })
 }
 
-fn open_bytes(bytes: &[u8], password: &str) -> Result<OpenedVaultKey, VaultKeyError> {
+/// 从内存中的 vault-key 密封字节读取绑定头(不需要二级密码,不做 KDF)。
+pub fn peek_header_bytes(bytes: &[u8]) -> Result<VaultKeyHeader, VaultKeyError> {
+    parse_file(bytes).map(|parsed| parsed.header)
+}
+
+/// 从内存中的 vault-key 密封字节打开 DEK(供账号 `.pnb` 容器内嵌使用)。
+pub fn open_bytes(bytes: &[u8], password: &str) -> Result<OpenedVaultKey, VaultKeyError> {
     if password.is_empty() {
         return Err(VaultKeyError::WrongPassword);
     }

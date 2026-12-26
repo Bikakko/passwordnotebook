@@ -609,12 +609,12 @@ pub fn combo_set_index(hwnd: HWND, index: i32) {
     send_msg(hwnd, CB_SETCURSEL, index.max(0) as usize, 0);
 }
 
-pub fn combo_clear_selection(hwnd: HWND) {
-    send_msg(hwnd, CB_SETCURSEL, usize::MAX, 0);
-}
-
 pub fn combo_index(hwnd: HWND) -> i32 {
     send_msg(hwnd, CB_GETCURSEL, 0, 0) as i32
+}
+
+pub fn combo_dropped(hwnd: HWND) -> bool {
+    send_msg(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0
 }
 
 /// 读取组合框 / 列表框某项的文本:先问长度开缓冲,再取内容。

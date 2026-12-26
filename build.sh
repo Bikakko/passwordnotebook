@@ -39,7 +39,7 @@ if [ "$MODE" = "--dev-loopback" ]; then
   echo
   echo "已生成(开发版·回环 HTTP):$DEV_EXE"
   ls -la "$DEV_EXE"
-  echo "已生成(严格 HTTPS):$EXE"
+  echo "已生成(严格 HTTPS,正式版形态·服务器信息完全隐藏):$EXE"
   ls -la "$EXE"
   echo
   echo "真机本地联调请运行 pnb-online-dev.exe,服务器地址填 http://127.0.0.1:8080(或 localhost/[::1])。"
@@ -47,8 +47,9 @@ if [ "$MODE" = "--dev-loopback" ]; then
 else
   cargo build --locked --release --target x86_64-pc-windows-gnu -p password-notebook --features online-client
   echo
-  echo "已生成:$EXE"
+  echo "已生成(正式版形态·服务器信息完全隐藏):$EXE"
   ls -la "$EXE"
+  echo "正式版说明:正式包编译期通过环境变量 PNB_OFFICIAL_SERVER_URL 固化服务端地址;打包正式端请运行 PNB_OFFICIAL_SERVER_URL=\"https://你的域名\" bash ./build.sh(正式包不显示也不读取服务器输入或 server.txt)。"
   echo
   echo "运行:把该 exe 拷到 Windows 盘符上的任意目录(UNC 路径下无法直接运行),双击即可。"
 fi

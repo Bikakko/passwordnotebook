@@ -134,6 +134,8 @@ pub const CB_ADDSTRING: u32 = 0x0143;
 pub const CB_RESETCONTENT: u32 = 0x014B;
 pub const CB_SETCURSEL: u32 = 0x014E;
 pub const CB_GETCURSEL: u32 = 0x0147;
+/// 返回下拉列表是否处于展开态(TRUE/FALSE)。
+pub const CB_GETDROPPEDSTATE: u32 = 0x0157;
 pub const CB_GETLBTEXTLEN: u32 = 0x0149;
 pub const CB_GETLBTEXT: u32 = 0x0148;
 
@@ -226,8 +228,12 @@ pub const BN_CLICKED: u16 = 0;
 pub const BN_SETFOCUS: u16 = 6;
 pub const EN_CHANGE: u16 = 0x0300;
 pub const LBN_SELCHANGE: u16 = 1;
+pub const CBN_DROPDOWN: u16 = 7;
 pub const CBN_SELCHANGE: u16 = 1;
+pub const CBN_SELENDOK: u16 = 9;
+pub const CBN_SELENDCANCEL: u16 = 10;
 pub const CBN_EDITCHANGE: u16 = 5;
+pub const CBN_CLOSEUP: u16 = 8;
 
 // ---------- 会话通知 ----------
 pub const WTS_SESSION_LOCK: u32 = 0x7;

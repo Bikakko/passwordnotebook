@@ -1,4 +1,4 @@
-//! 创建在线账号对话框:服务器地址 + 用户名 + 登录密码(两次确认)。
+//! 创建在线账号对话框:开发版含服务器地址,正式版隐藏服务器行;收集用户名与登录密码(两次确认)。
 //!
 //! 纯输入对话框:收集并返回输入,真正的 OPAQUE setup 注册、恢复码生成与
 //! 自动登录由主窗口在后台桥上进行。密码框拦复制并解除输入法关联。
@@ -65,7 +65,12 @@ pub fn show(owner: HWND, default_server: &str) -> Option<OnlineRegistration> {
         error: HWND::default(),
         result: None,
     });
-    let mut state = dialog::open(CLASS, "创建在线账号", owner, wnd_proc, state, 620, 520);
+    let height = if super::online::DEV_LOOPBACK_HTTP {
+        520
+    } else {
+        456
+    };
+    let mut state = dialog::open(CLASS, "创建在线账号", owner, wnd_proc, state, 620, height);
     state.take_result()
 }
 
@@ -103,8 +108,14 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         ID_HINT,
         (20, 14, 580, 44),
     );
-    ui::label(hwnd, "服务器地址", ID_SERVER_LABEL, (20, 66, 200, 20));
-    let default_server = s.server_text.clone();
+    let off = if super::online::DEV_LOOPBACK_HTTP { 0 } else { 64 };
+    let server_label = ui::label(hwnd, "服务器地址", ID_SERVER_LABEL, (20, 66, 200, 20));
+    ui::set_visible(server_label, super::online::DEV_LOOPBACK_HTTP);
+    let default_server = if super::online::DEV_LOOPBACK_HTTP {
+        s.server_text.clone()
+    } else {
+        String::new()
+    };
     s.server = ui::ctl(
         "EDIT",
         &default_server,
@@ -114,7 +125,9 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         ID_SERVER,
         (20, 88, 580, 30),
     );
-    ui::label(hwnd, "用户名", ID_USER_LABEL, (20, 130, 200, 20));
+    ui::set_visible(s.server, super::online::DEV_LOOPBACK_HTTP);
+    ui::enable(s.server, super::online::DEV_LOOPBACK_HTTP);
+    ui::label(hwnd, "用户名", ID_USER_LABEL, (20, 130 - off, 200, 20));
     s.user = ui::ctl(
         "EDIT",
         "",
@@ -122,9 +135,9 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         WS_EX_CLIENTEDGE,
         hwnd,
         ID_USER,
-        (20, 152, 580, 30),
+        (20, 152 - off, 580, 30),
     );
-    ui::label(hwnd, "登录密码", ID_PW_LABEL, (20, 194, 200, 20));
+    ui::label(hwnd, "登录密码", ID_PW_LABEL, (20, 194 - off, 200, 20));
     s.pw = ui::ctl(
         "EDIT",
         "",
@@ -132,12 +145,12 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         WS_EX_CLIENTEDGE,
         hwnd,
         ID_PW,
-        (20, 216, 580, 30),
+        (20, 216 - off, 580, 30),
     );
     ui::block_sensitive_copy(s.pw);
     ui::disable_ime(s.pw);
     ui::set_password_char(s.pw, Some(MASK_CHAR));
-    ui::label(hwnd, "确认登录密码", ID_PW2_LABEL, (20, 258, 200, 20));
+    ui::label(hwnd, "确认登录密码", ID_PW2_LABEL, (20, 258 - off, 200, 20));
     s.pw2 = ui::ctl(
         "EDIT",
         "",
@@ -145,7 +158,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         WS_EX_CLIENTEDGE,
         hwnd,
         ID_PW2,
-        (20, 280, 580, 30),
+        (20, 280 - off, 580, 30),
     );
     ui::block_sensitive_copy(s.pw2);
     ui::disable_ime(s.pw2);
@@ -157,10 +170,10 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         0,
         hwnd,
         ID_SHOW,
-        (20, 322, 140, 24),
+        (20, 322 - off, 140, 24),
     );
-    s.error = ui::label(hwnd, "", ID_ERROR, (20, 354, 580, 60));
-    ui::accent_button(hwnd, "创建账号", BS_DEFPUSHBUTTON, ID_REGISTER, (20, 430, 150, 36));
+    s.error = ui::label(hwnd, "", ID_ERROR, (20, 354 - off, 580, 60));
+    ui::accent_button(hwnd, "创建账号", BS_DEFPUSHBUTTON, ID_REGISTER, (20, 430 - off, 150, 36));
     ui::ctl(
         "BUTTON",
         "取消",
@@ -168,7 +181,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) {
         0,
         hwnd,
         ID_CANCEL,
-        (186, 430, 150, 36),
+        (186, 430 - off, 150, 36),
     );
 
     let font = app::state().font;
@@ -213,7 +226,7 @@ fn accept(hwnd: HWND) {
     let (server, username, password, confirm) = {
         let s = st(hwnd);
         (
-            ui::get_text(s.server).trim().to_string(),
+            if super::online::DEV_LOOPBACK_HTTP { ui::get_text(s.server).trim().to_string() } else { s.server_text.clone() },
             ui::get_text(s.user).trim().to_string(),
             ui::get_secret(s.pw),
             ui::get_secret(s.pw2),

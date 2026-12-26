@@ -58,13 +58,13 @@ use super::events::{
     SafeErrorKind, recovery_reset_failure_kind, registration_failure_kind, vault_failure_kind,
 };
 use super::store::{
-    DpapiSecretStore, DpapiSyncStateStore, StoreError, clear_quick_unlock, default_data_dir,
+    self, DpapiSecretStore, DpapiSyncStateStore, StoreError, clear_quick_unlock, default_data_dir,
     load_quick_unlock, store_quick_unlock,
 };
 use super::write::WriteState;
 use super::WM_ONLINE_NOTIFY;
 use crate::online_sync::{RecoveryResetFailureKind, VaultFailureKind};
-use crate::online_vault_key::{self, VaultKeyError, VaultKeyHeader};
+use crate::online_vault_key::{VaultKeyError, VaultKeyHeader};
 
 /// 命令队列容量。UI 只会串行地把用户操作变成命令,16 足够且能尽早暴露滥用。
 const COMMAND_QUEUE: usize = 16;
@@ -112,6 +112,37 @@ impl std::fmt::Display for BridgeError {
 }
 
 impl std::error::Error for BridgeError {}
+
+impl BridgeError {
+    /// 运行日志用的固定安全分类(不含端点、路径或底层错误文本)。
+    #[must_use]
+    pub fn log_code(&self) -> &'static str {
+        match self {
+            Self::InvalidWindow => "invalid_window",
+            Self::Config => "config",
+            Self::Store(error) => error.log_code(),
+            Self::Service(_) => "service",
+            Self::Busy => "busy",
+            Self::Closed => "closed",
+            Self::Thread => "thread",
+        }
+    }
+}
+
+fn lock_reason_name(reason: LockReason) -> &'static str {
+    match reason {
+        LockReason::Manual => "manual",
+        LockReason::Idle => "idle",
+        LockReason::ScreenLock => "screen_lock",
+        LockReason::Logout => "logout",
+        LockReason::DeviceRemoved => "device_removed",
+        LockReason::AccountDeleted => "account_deleted",
+        LockReason::SessionRevoked => "session_revoked",
+        LockReason::CredentialGenerationChanged => "credential_generation_changed",
+        LockReason::RefreshFailure => "refresh_failure",
+        LockReason::InvalidCache => "invalid_cache",
+    }
+}
 
 /// 事件投递端:阻塞入队 + 唤醒主窗口。可跨线程克隆。
 #[derive(Clone)]
@@ -216,10 +247,21 @@ impl OnlineBridge {
             return Err(BridgeError::InvalidWindow);
         }
 
+        let parsed_endpoint = pnb_client_core::RemoteEndpoint::parse(
+            endpoint,
+            super::DEV_LOOPBACK_HTTP,
+        )
+        .map_err(|_| BridgeError::Config)?;
+        let endpoint_mode = if parsed_endpoint.is_loopback_http() {
+            "dev-loopback"
+        } else {
+            "strict-https"
+        };
         let dir = default_data_dir().map_err(BridgeError::Store)?;
         let data_dir = dir.clone();
-        let secret_store = std::sync::Arc::new(DpapiSecretStore::new(&dir));
-        let sync_store = std::sync::Arc::new(DpapiSyncStateStore::new(&dir));
+        let cache_dir = store::cache_dir(&dir);
+        let secret_store = std::sync::Arc::new(DpapiSecretStore::new(&cache_dir));
+        let sync_store = std::sync::Arc::new(DpapiSyncStateStore::new(&cache_dir));
 
         let client = RemoteClient::from_url(endpoint, super::transport_config())
             .map_err(|_| BridgeError::Config)?;
@@ -262,6 +304,9 @@ impl OnlineBridge {
                 );
             })
             .map_err(|_| BridgeError::Thread)?;
+        crate::logging::info(format!(
+            "online_bridge_started mode={endpoint_mode}"
+        ));
 
         Ok(Self {
             commands: Some(command_tx),
@@ -414,8 +459,12 @@ impl OnlineBridge {
     }
 
     fn stop(&mut self) {
+        if self.thread.is_none() {
+            return;
+        }
         // 先置关闭标记:后台循环即便还有排队命令也会立刻走收尾,不再逐条执行。
         self.closing.store(true, Ordering::SeqCst);
+        crate::logging::info("online_bridge_stopping");
         self.registration.cancel();
         self.recovery.cancel();
         // 再丢弃事件接收端:后台线程若正卡在阻塞 send(UI 没消费导致队列满),
@@ -427,6 +476,7 @@ impl OnlineBridge {
         self.service.stop_realtime();
         if self.service.session().is_unlocked() {
             self.service.lock(LockReason::Manual);
+            crate::logging::info("online_bridge_lock_on_stop");
         }
         self.write.clear();
         // 尽力投递 Shutdown;队列满也没关系 —— drop 掉 Sender 会关闭通道,
@@ -435,8 +485,10 @@ impl OnlineBridge {
             let _ = commands.try_send(OnlineCommand::Shutdown);
             drop(commands);
         }
-        if let Some(thread) = self.thread.take() {
-            join_with_timeout(thread, SHUTDOWN_JOIN_TIMEOUT);
+        if let Some(thread) = self.thread.take()
+            && join_with_timeout(thread, SHUTDOWN_JOIN_TIMEOUT)
+        {
+            crate::logging::info("online_bridge_stopped");
         }
     }
 }
@@ -451,16 +503,17 @@ impl Drop for OnlineBridge {
 ///
 /// `std::thread::JoinHandle` 没有带超时的 join;进程退出路径上多等几毫秒可以
 /// 接受,超时后直接 detach(句柄 drop 即分离,线程由系统在进程结束时回收)。
-fn join_with_timeout(thread: JoinHandle<()>, timeout: Duration) {
+fn join_with_timeout(thread: JoinHandle<()>, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while !thread.is_finished() {
         if Instant::now() >= deadline {
-            crate::logging::warn("在线后台线程未在超时内结束，已分离");
-            return;
+            crate::logging::warn("online_bridge_detached");
+            return false;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = thread.join();
+    true
 }
 
 /// 生命周期命令:在命令循环里同步执行,关闭时仍然要处理(至少要幂等收尾)。
@@ -520,6 +573,10 @@ fn run_background(
                         // 三个生命周期命令在此同步处理,先于排队命令生效。
                         OnlineCommand::Shutdown => break,
                         OnlineCommand::Lock(reason) => {
+                            crate::logging::info(format!(
+                                "online_lock_requested reason={}",
+                                lock_reason_name(reason)
+                            ));
                             registration.cancel();
                             recovery.cancel();
                             let keeps_account = reason.allows_cache_preservation()
@@ -550,6 +607,7 @@ fn run_background(
                             registration.cancel();
                             recovery.cancel();
                             write.clear();
+                            crate::logging::info("online_logout_requested");
                             let task_service = service.clone();
                             let task_sink = sink.clone();
                             tasks.spawn(async move {
@@ -574,6 +632,9 @@ fn run_background(
                             {
                                 continue;
                             }
+                            crate::logging::info(format!(
+                                "online_registration_started registration_id={registration_id} generation={start_generation}"
+                            ));
                             let task_service = service.clone();
                             let task_sink = sink.clone();
                             tasks.spawn(async move {
@@ -603,6 +664,10 @@ fn run_background(
                             ) {
                                 continue;
                             }
+                            crate::logging::info(format!(
+                                "online_write_started write_op={op} generation={start_generation} label={}",
+                                request.log_label()
+                            ));
                             let task_service = service.clone();
                             let task_sink = sink.clone();
                             let task_write = write.clone();
@@ -636,6 +701,9 @@ fn run_background(
                             ) {
                                 continue;
                             }
+                            crate::logging::info(format!(
+                                "online_write_retry write_op={op} generation={start_generation}"
+                            ));
                             let task_service = service.clone();
                             let task_sink = sink.clone();
                             let task_write = write.clone();
@@ -1026,8 +1094,19 @@ fn vault_key_failure(error: &VaultKeyError) -> VaultFailureKind {
         VaultKeyError::WrongPassword => VaultFailureKind::WrongPassword,
         VaultKeyError::NotFound => VaultFailureKind::KeyFileMissing,
         VaultKeyError::Corrupt => VaultFailureKind::Other,
-        VaultKeyError::Io => VaultFailureKind::KeyFileMissing,
+        // 读取 I/O 失败不是「未设置 key」,留在普通解锁页提示重试,不强送重新登录设置。
+        VaultKeyError::Io => VaultFailureKind::Other,
         VaultKeyError::Crypto => VaultFailureKind::Other,
+    }
+}
+
+fn vault_key_log_code(error: &VaultKeyError) -> &'static str {
+    match error {
+        VaultKeyError::NotFound => "not_found",
+        VaultKeyError::WrongPassword => "wrong_password",
+        VaultKeyError::Corrupt => "corrupt",
+        VaultKeyError::Io => "io",
+        VaultKeyError::Crypto => "crypto",
     }
 }
 
@@ -1049,10 +1128,11 @@ async fn unlock_vault_with_password(
         return;
     }
     let origin = service.session().endpoint_origin().to_owned();
-    let vault_id = summary.vault_id;
     let dir = data_dir.to_path_buf();
+    let origin_in_file = origin.clone();
+    let username_in_file = username.to_owned();
     let load_result = tokio::task::spawn_blocking(move || {
-        online_vault_key::load(&dir, &vault_id, password.as_str())
+        store::load_vault_key(&dir, &origin_in_file, &username_in_file, password.as_str())
     })
     .await;
     let opened = match load_result {
@@ -1094,14 +1174,20 @@ async fn unlock_vault_with_password(
             {
                 return;
             }
-            let _ = store_quick_unlock(
+            if let Err(error) = store_quick_unlock(
                 data_dir,
                 &origin,
                 username,
                 &summary.vault_id,
                 summary.key_version,
                 &dek_for_cache,
-            );
+            )
+            {
+                crate::logging::warn(format!(
+                    "online_quick_unlock_store_failed kind={}",
+                    error.log_code()
+                ));
+            }
             if service.session().status() != SessionStatus::Unlocked
                 || service.session().generation() != expected
             {
@@ -1164,12 +1250,29 @@ async fn setup_vault_password(
     };
     let dir = data_dir.to_path_buf();
     let write_result = tokio::task::spawn_blocking(move || {
-        online_vault_key::store(&dir, &header, password.as_str(), &dek_for_file)
+        store::store_vault_key(&dir, &header, password.as_str(), &dek_for_file)
     })
     .await;
     match write_result {
         Ok(Ok(())) => {}
-        _ => {
+        Ok(Err(error)) => {
+            if service.session().status() == SessionStatus::VaultLocked
+                && service.session().generation() == start_generation
+            {
+                crate::logging::warn(format!(
+                    "online_vault_key_store_failed kind={}",
+                    vault_key_log_code(&error)
+                ));
+            }
+            emit_vault_failure(service, sink, start_generation, VaultFailureKind::KeyFileMissing, true);
+            return;
+        }
+        Err(_) => {
+            if service.session().status() == SessionStatus::VaultLocked
+                && service.session().generation() == start_generation
+            {
+                crate::logging::warn("online_vault_key_store_failed kind=task");
+            }
             emit_vault_failure(service, sink, start_generation, VaultFailureKind::KeyFileMissing, true);
             return;
         }
@@ -1185,14 +1288,20 @@ async fn setup_vault_password(
             {
                 return;
             }
-            let _ = store_quick_unlock(
+            if let Err(error) = store_quick_unlock(
                 data_dir,
                 &origin,
                 username,
                 &vault_id,
                 key_version,
                 &dek_for_cache,
-            );
+            )
+            {
+                crate::logging::warn(format!(
+                    "online_quick_unlock_store_failed kind={}",
+                    error.log_code()
+                ));
+            }
             if service.session().status() != SessionStatus::Unlocked
                 || service.session().generation() != expected
             {
@@ -1234,14 +1343,42 @@ async fn unlock_vault_cached(
     let key_version = summary.key_version;
     let dir = data_dir.to_path_buf();
     let username_owned = username.to_owned();
+    let origin_for_load = origin.clone();
     let load_result = tokio::task::spawn_blocking(move || {
-        load_quick_unlock(&dir, &origin, &username_owned, &vault_id, key_version)
+        load_quick_unlock(&dir, &origin_for_load, &username_owned, &vault_id, key_version)
     })
     .await;
     let dek = match load_result {
         Ok(Ok(Some(dek))) => dek,
+        Ok(Ok(None)) => {
+            if service.session().status() == SessionStatus::VaultLocked
+                && service.session().generation() == start_generation
+            {
+                crate::logging::info("online_quick_unlock_missing");
+            }
+            emit_vault_failure(service, sink, start_generation, VaultFailureKind::QuickUnlockUnavailable, false);
+            return;
+        }
+        // 值域损坏的槽位已由 store::load_quick_unlock 在锁内局部清理并返回 Ok(None);
+        // 走到 Err 分支说明容器读取/写回失败,绝不二次清槽(瞬时 I/O 抖动不应抹掉健康槽位)。
+        Ok(Err(error)) => {
+            if service.session().status() == SessionStatus::VaultLocked
+                && service.session().generation() == start_generation
+            {
+                crate::logging::warn(format!(
+                    "online_quick_unlock_load_failed kind={}",
+                    error.log_code()
+                ));
+            }
+            emit_vault_failure(service, sink, start_generation, VaultFailureKind::QuickUnlockUnavailable, false);
+            return;
+        }
         _ => {
-            let _ = clear_quick_unlock(data_dir, &vault_id);
+            if service.session().status() == SessionStatus::VaultLocked
+                && service.session().generation() == start_generation
+            {
+                crate::logging::warn("online_quick_unlock_load_failed kind=task");
+            }
             emit_vault_failure(service, sink, start_generation, VaultFailureKind::QuickUnlockUnavailable, false);
             return;
         }
@@ -1318,29 +1455,51 @@ async fn reset_with_recovery(
             let key_version = outcome.key_version();
             let dek = outcome.copy_dek();
             let header = VaultKeyHeader {
-                origin,
+                origin: origin.clone(),
                 username: username.to_owned(),
                 vault_id,
                 key_version,
             };
             let dir = data_dir.to_path_buf();
             let write_result = tokio::task::spawn_blocking(move || {
-                online_vault_key::store(&dir, &header, new_vault_password.as_str(), &dek)
+                store::store_vault_key(&dir, &header, new_vault_password.as_str(), &dek)
             })
             .await;
-            let _ = clear_quick_unlock(data_dir, &vault_id);
+            // 恢复重置已轮换主凭据，旧快速解锁缓存必须无条件清掉，即使本机
+            // key 写入期间发生取消；取消只抑制迟到的日志/事件。
+            let clear_error = clear_quick_unlock(data_dir, &origin, username).err();
             if *cancel.borrow() {
                 return;
+            }
+            if let Some(error) = clear_error {
+                crate::logging::warn(format!(
+                    "online_quick_unlock_clear_failed kind={}",
+                    error.log_code()
+                ));
             }
             match write_result {
                 Ok(Ok(())) => sink.emit(OnlineEvent::RecoveryResetDone {
                     generation: service.session().generation(),
                 }),
-                _ => sink.emit(OnlineEvent::RecoveryResetFailed {
-                    generation: service.session().generation(),
-                    kind: RecoveryResetFailureKind::Other,
-                    account_password_changed: true,
-                }),
+                Ok(Err(error)) => {
+                    crate::logging::warn(format!(
+                        "online_recovery_key_store_failed kind={}",
+                        vault_key_log_code(&error)
+                    ));
+                    sink.emit(OnlineEvent::RecoveryResetFailed {
+                        generation: service.session().generation(),
+                        kind: RecoveryResetFailureKind::Other,
+                        account_password_changed: true,
+                    });
+                }
+                Err(_) => {
+                    crate::logging::warn("online_recovery_key_store_failed kind=task");
+                    sink.emit(OnlineEvent::RecoveryResetFailed {
+                        generation: service.session().generation(),
+                        kind: RecoveryResetFailureKind::Other,
+                        account_password_changed: true,
+                    });
+                }
             }
         }
         Err(error) => {

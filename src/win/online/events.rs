@@ -55,6 +55,65 @@ impl OnlineWrite {
             Self::Manifest { .. } => "分类与标签",
         }
     }
+
+    /// 运行日志用的稳定 ASCII 操作名(不随界面文案变化)。
+    #[must_use]
+    pub fn log_label(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "create_entry",
+            Self::Replace { .. } => "replace_entry",
+            Self::SetFavorite { .. } => "favorite",
+            Self::MoveToBin { .. } => "move_to_bin",
+            Self::RestoreFromBin { .. } => "restore_from_bin",
+            Self::Purge { .. } => "purge",
+            Self::Manifest { .. } => "manifest",
+        }
+    }
+
+    /// 事件与 UI 提示共用的稳定操作名。
+    #[must_use]
+    pub fn stable_label(&self) -> &'static str {
+        self.log_label()
+    }
+
+    /// 界面提示用中文操作名(事件 label 只存稳定 token，UI 在这里翻译)。
+    #[must_use]
+    pub fn display_label(token: &str) -> &'static str {
+        match token {
+            "create_entry" => "新建条目",
+            "replace_entry" => "修改条目",
+            "favorite" => "收藏",
+            "move_to_bin" => "删除",
+            "restore_from_bin" => "恢复",
+            "purge" => "彻底删除",
+            "manifest" => "分类与标签",
+            "retry_write" => "覆盖保存",
+            _ => "操作",
+        }
+    }
+}
+
+/// 把事件携带的稳定 token/旧中文展示名映射成稳定 ASCII 日志名。
+#[must_use]
+pub(crate) fn write_label_name(label: &str) -> &'static str {
+    match label {
+        "create_entry" => "create_entry",
+        "replace_entry" => "replace_entry",
+        "favorite" => "favorite",
+        "move_to_bin" => "move_to_bin",
+        "restore_from_bin" => "restore_from_bin",
+        "purge" => "purge",
+        "manifest" => "manifest",
+        "新建条目" => "create_entry",
+        "修改条目" => "replace_entry",
+        "收藏" => "favorite",
+        "删除" => "move_to_bin",
+        "恢复" => "restore_from_bin",
+        "彻底删除" => "purge",
+        "分类与标签" => "manifest",
+        "覆盖保存" | "retry_write" => "retry_write",
+        _ => "unknown",
+    }
 }
 
 impl fmt::Debug for OnlineWrite {

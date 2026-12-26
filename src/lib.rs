@@ -14,6 +14,7 @@ pub mod online_settings;
 pub mod online_sync;
 pub mod online_vault_key;
 pub mod online_write;
+pub mod official_server_url;
 pub mod paths;
 pub mod recovery;
 pub mod search;
