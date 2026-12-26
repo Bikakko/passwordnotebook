@@ -3415,6 +3415,12 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .expect("chmod 0600");
             assert_eq!(read_setup_file(&path).expect("read setup").as_slice(), b"abc");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+                .expect("chmod 0400");
+            assert_eq!(read_setup_file(&path).expect("read setup").as_slice(), b"abc");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o560))
+                .expect("chmod 0560");
+            assert!(reads_permission_denied(&path));
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
                 .expect("chmod 0644");
             assert!(reads_permission_denied(&path));
@@ -3450,6 +3456,18 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&oversized);
+    }
+
+    #[test]
+    fn generated_setup_is_128_raw_bytes_and_256_hex_chars() {
+        let setup = PostgresBackend::generate_server_setup().expect("generate setup");
+        let bytes = setup.serialize();
+        assert_eq!(bytes.len(), 128, "文档承诺当前套件序列化为 128 字节");
+        let restored = ServerSetup::<PnbOpaqueSuite>::deserialize(&bytes).expect("deserialize 128 bytes");
+        assert_eq!(restored.serialize().as_slice(), bytes.as_slice());
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex.len(), 256, "文档承诺 --generate-setup 输出 256 个 hex 字符");
+        assert_eq!(decode_hex(&hex).expect("hex decode").as_slice(), bytes.as_slice());
     }
 
     #[cfg(unix)]

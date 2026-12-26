@@ -1,5 +1,6 @@
 use std::env;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -29,6 +30,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             write!(&mut encoded, "{byte:02x}")?;
         }
         println!("{encoded}");
+        return Ok(());
+    }
+    if env::args().nth(1).as_deref() == Some("--generate-setup-raw") {
+        let setup = PostgresBackend::generate_server_setup()?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&setup.serialize())?;
+        stdout.flush()?;
         return Ok(());
     }
 
