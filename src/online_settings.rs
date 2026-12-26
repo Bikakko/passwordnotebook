@@ -277,13 +277,9 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
         _ => {}
     }
     let bytes = upper.as_bytes();
-    if bytes.len() == 4
+    bytes.len() == 4
         && (upper.starts_with("COM") || upper.starts_with("LPT"))
         && (b'1'..=b'9').contains(&bytes[3])
-    {
-        return true;
-    }
-    false
 }
 
 /// 账号文件候选路径:`[0]` 为 `<主干>.pnb` 首选;`[1]` 用于同名不同服务器或
