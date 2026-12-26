@@ -150,7 +150,7 @@ impl OnlineUiState {
 }
 
 /// 把门面的 [`ServiceStatus`] 折叠成不依赖 client-core 的分类。
-fn status_kind(status: &ServiceStatus) -> OnlineStatusKind {
+pub(crate) fn status_kind(status: &ServiceStatus) -> OnlineStatusKind {
     match status {
         ServiceStatus::SignedOut => OnlineStatusKind::SignedOut,
         ServiceStatus::Locked => OnlineStatusKind::Locked,

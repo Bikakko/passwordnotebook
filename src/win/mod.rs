@@ -26,9 +26,6 @@ mod dlg_input;
 mod dlg_online_register;
 mod dlg_online_recovery;
 mod dlg_recovery;
-mod dlg_settings;
-mod dlg_taxonomy;
-mod dlg_transfer;
 mod listview_select;
 mod main_ui;
 mod main_window;
@@ -108,6 +105,10 @@ pub fn run() -> i32 {
             return selftest::refused_running_instance();
         }
         return selftest::run();
+    }
+
+    if selftest::retired_preview_requested() {
+        return 0;
     }
 
     if let Some(exit_code) = selftest::preview_mode() {

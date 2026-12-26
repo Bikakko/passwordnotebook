@@ -26,8 +26,7 @@ use super::ui;
 use super::ui::{scale, unscale};
 use super::{
     clipboard, dialog, dlg_detail, dlg_editor, dlg_generator, dlg_input, dlg_online_register,
-    dlg_online_recovery, dlg_recovery, dlg_settings, dlg_taxonomy, dlg_transfer, dpapi, hello,
-    idle, listview_select,
+    dlg_online_recovery, dlg_recovery, dpapi, hello, idle, listview_select,
 };
 
 /// 列表列定义:(列标题, 96 DPI 基准逻辑像素宽度, 默认百分比分配)
@@ -112,7 +111,6 @@ const ID_CREATE_ERROR: usize = 2114;
 
 const ID_GEN_BTN: usize = 2204;
 const ID_BIN_BTN: usize = 2205;
-const ID_SETTINGS_BTN: usize = 2206;
 const ID_LOCK_BTN: usize = 2207;
 const ID_SEARCH: usize = 2208;
 const ID_CAT_TABS: usize = 2210;
@@ -126,9 +124,6 @@ const ID_TAG_LIST: usize = 2212;
 const ID_LIST: usize = 2213;
 const ID_SORT_COMBO: usize = 2217;
 const ID_STATUS: usize = 2218;
-const ID_TAXONOMY_BTN: usize = 2219;
-/// 导入 / 导出。
-const ID_TRANSFER_BTN: usize = 2220;
 /// 「只看收藏」开关(可叠加在分类 / 标签 / 搜索之上)。
 const ID_FAV_ONLY_BTN: usize = 2221;
 /// 工具栏「新建」按钮(与右键菜单共用 `new_entry`)。
@@ -248,11 +243,8 @@ pub struct MainUi {
     pub new_btn: HWND,
     pub gen_btn: HWND,
     pub bin_btn: HWND,
-    pub taxonomy_btn: HWND,
-    pub transfer_btn: HWND,
     /// 「只看收藏」开关:和分类 / 标签 / 搜索是叠加关系,不是页签。
     pub fav_only_btn: HWND,
-    pub settings_btn: HWND,
     pub lock_btn: HWND,
     pub logout_btn: HWND,
     pub search: HWND,
@@ -375,10 +367,7 @@ impl MainUi {
             new_btn: zero,
             gen_btn: zero,
             bin_btn: zero,
-            taxonomy_btn: zero,
-            transfer_btn: zero,
             fav_only_btn: zero,
-            settings_btn: zero,
             lock_btn: zero,
             logout_btn: zero,
             search: zero,
@@ -439,8 +428,7 @@ const ALL_CONTROL_IDS: &[usize] = &[
     ID_CREATE_TITLE, ID_CREATE_HINT, ID_CREATE_PATH_LABEL, ID_CREATE_PATH, ID_CREATE_PW_LABEL,
     ID_CREATE_PW, ID_CREATE_SHOW, ID_CREATE_PW2_LABEL, ID_CREATE_PW2, ID_CREATE_STRENGTH,
     ID_CREATE_BTN, ID_CREATE_ERROR,
-    ID_GEN_BTN, ID_BIN_BTN, ID_TAXONOMY_BTN, ID_TRANSFER_BTN, ID_FAV_ONLY_BTN, ID_NEW_BTN,
-    ID_SETTINGS_BTN, ID_LOCK_BTN, ID_LOGOUT_BTN,
+    ID_GEN_BTN, ID_BIN_BTN, ID_FAV_ONLY_BTN, ID_NEW_BTN, ID_LOCK_BTN, ID_LOGOUT_BTN,
     ID_SEARCH, ID_CAT_TABS, ID_TAG_LABEL, ID_TAG_LIST, ID_LIST, ID_SORT_COMBO,
     ID_STATUS, ID_EMPTY_HINT,
     ID_BIN_TITLE, ID_BIN_LIST, ID_BIN_RESTORE_BTN, ID_BIN_PURGE_BTN,
@@ -704,10 +692,7 @@ pub fn on_create(hwnd: HWND, lparam: LPARAM) {
     s.new_btn = button(hwnd, "新建", BS_PUSHBUTTON, ID_NEW_BTN);
     s.gen_btn = button(hwnd, "生成密码", BS_PUSHBUTTON, ID_GEN_BTN);
     s.bin_btn = button(hwnd, "回收站", BS_PUSHBUTTON, ID_BIN_BTN);
-    s.taxonomy_btn = button(hwnd, "分类与标签", BS_PUSHBUTTON, ID_TAXONOMY_BTN);
-    s.transfer_btn = button(hwnd, "导入/导出", BS_PUSHBUTTON, ID_TRANSFER_BTN);
     s.fav_only_btn = button(hwnd, FAV_ONLY_LABEL, BS_AUTOCHECKBOX, ID_FAV_ONLY_BTN);
-    s.settings_btn = button(hwnd, "设置", BS_PUSHBUTTON, ID_SETTINGS_BTN);
     s.lock_btn = button(hwnd, "锁定", BS_PUSHBUTTON, ID_LOCK_BTN);
     s.logout_btn = button(hwnd, "登出", BS_PUSHBUTTON, ID_LOGOUT_BTN);
     s.search = edit(hwnd, ES_AUTOHSCROLL, ID_SEARCH);
@@ -918,9 +903,6 @@ pub fn apply_mode(hwnd: HWND) {
         create_ctls,
         main_ctls,
         logout_btn,
-        taxonomy_btn,
-        transfer_btn,
-        settings_btn,
         search_icon,
         bin_ctls,
         empty_hint,
@@ -974,9 +956,6 @@ pub fn apply_mode(hwnd: HWND) {
                 s.fav_only_btn, s.tag_label, s.tag_list, s.list, s.sort_combo, s.status,
             ],
             s.logout_btn,
-            s.taxonomy_btn,
-            s.transfer_btn,
-            s.settings_btn,
             s.search_icon,
             [
                 s.bin_title, s.bin_list, s.bin_restore_btn, s.bin_purge_btn, s.bin_empty_btn,
@@ -1071,9 +1050,6 @@ pub fn apply_mode(hwnd: HWND) {
         ui::set_visible(c, main);
     }
     ui::set_visible(logout_btn, main && online_client);
-    ui::set_visible(taxonomy_btn, main && !online_client);
-    ui::set_visible(transfer_btn, main && !online_client);
-    ui::set_visible(settings_btn, main && !online_client);
     ui::set_visible(search_icon, main && !app::state().font_icon_sm.is_invalid());
     for c in bin_ctls {
         ui::set_visible(c, bin);
@@ -1544,11 +1520,8 @@ fn layout_inner(hwnd: HWND) {
         new_btn,
         gen_btn,
         bin_btn,
-        taxonomy_btn,
-        transfer_btn,
         lock_btn,
         logout_btn,
-        settings_btn,
         sort_combo,
         search_icon,
         search,
@@ -1566,11 +1539,8 @@ fn layout_inner(hwnd: HWND) {
             s.new_btn,
             s.gen_btn,
             s.bin_btn,
-            s.taxonomy_btn,
-            s.transfer_btn,
             s.lock_btn,
             s.logout_btn,
-            s.settings_btn,
             s.sort_combo,
             s.search_icon,
             s.search,
@@ -1595,23 +1565,16 @@ fn layout_inner(hwnd: HWND) {
         ui::move_to(b, x, margin, btn_w, btn_h);
         x += btn_w + gap;
     }
-    if !super::ONLINE_CLIENT {
-        ui::move_to(taxonomy_btn, x, margin, btn_w, btn_h);
-        x += btn_w + gap;
-        ui::move_to(transfer_btn, x, margin, btn_w, btn_h);
-    }
     let right = cw - margin - btn_w;
     ui::move_to(lock_btn, right, margin, btn_w, btn_h);
 
-    // 排序下拉移入工具栏(左下角那排操作按钮已删除);在线版没有设置按钮,
-    // 排序下拉紧贴锁定按钮左侧。
+    // 在线版排序下拉与登出/锁定同排;无登出按钮的本地回退形态贴近锁定按钮。
     let sort_w = scale(140);
     let sort_x = if super::ONLINE_CLIENT {
         ui::move_to(logout_btn, right - btn_w - gap, margin, btn_w, btn_h);
-        right - btn_w * 2 - gap * 2 - sort_w - scale(16)
-    } else {
-        ui::move_to(settings_btn, right - btn_w - gap, margin, btn_w, btn_h);
         right - btn_w - gap - sort_w - scale(16)
+    } else {
+        right - sort_w - scale(16)
     };
     ui::move_to(sort_combo, sort_x, margin, sort_w, btn_h);
 
@@ -2533,43 +2496,6 @@ pub fn on_command(hwnd: HWND, id: usize, code: u16) {
             refresh_bin(hwnd);
             apply_mode(hwnd);
         }
-        ID_TAXONOMY_BTN if code == BN_CLICKED => {
-            if super::ONLINE_CLIENT || block_online_write(hwnd) {
-                return;
-            }
-            dlg_taxonomy::show(hwnd);
-            if is_unlocked_mode() {
-                refresh_all(hwnd);
-            } else {
-                apply_mode(hwnd);
-            }
-        }
-        ID_TRANSFER_BTN if code == BN_CLICKED => {
-            if super::ONLINE_CLIENT {
-                return;
-            }
-            // 只有真的改动过库(导入了东西)才刷新,避免一次纯导出也重排列表。
-            let changed = dlg_transfer::show(hwnd);
-            if is_unlocked_mode() {
-                if changed {
-                    refresh_all(hwnd);
-                }
-            } else {
-                apply_mode(hwnd);
-            }
-        }
-        ID_SETTINGS_BTN if code == BN_CLICKED => {
-            if super::ONLINE_CLIENT {
-                return;
-            }
-            dlg_settings::show(hwnd);
-            if is_unlocked_mode() {
-                refresh_all(hwnd);
-                layout(hwnd);
-            } else {
-                apply_mode(hwnd);
-            }
-        }
         ID_LOCK_BTN if code == BN_CLICKED => lock_vault(hwnd, true),
 
         // --- 回收站 ---
@@ -3156,7 +3082,25 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         menu.add(CMD_CAT_NEW, "新建分类…");
         menu.add_item(CMD_CAT_RENAME, "重命名当前分类…", is_category);
         menu.add_item(CMD_CAT_DELETE, "删除当前分类", is_category);
+        // 页签条只有一行;分类多到溢出时被裁掉的页签无法右键。
+        // 子菜单列出全部真实分类,保证溢出项也能被选中后重命名/删除。
+        let categories = app::state().vault.known_categories();
+        if !categories.is_empty() {
+            let mut manage = menu.submenu("管理分类");
+            let max_manage_items = CMD_MOVE_BASE - CMD_CAT_MANAGE_BASE;
+            let online_readonly = app::state().vault.is_online_mirror();
+            for (index, name) in categories.iter().enumerate().take(max_manage_items) {
+                manage.add_item(
+                    CMD_CAT_MANAGE_BASE + index,
+                    name,
+                    !online_readonly,
+                );
+            }
+        }
         let choice = menu.track(hwnd);
+        if !ui::is_window_alive(hwnd) {
+            return true;
+        }
         if !is_unlocked_mode() {
             apply_mode(hwnd);
             return true;
@@ -3165,6 +3109,30 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
             Some(CMD_CAT_NEW) => category_add(hwnd),
             Some(CMD_CAT_RENAME) => category_rename(hwnd),
             Some(CMD_CAT_DELETE) => category_delete(hwnd),
+            Some(id) if id >= CMD_CAT_MANAGE_BASE => {
+                let index = id - CMD_CAT_MANAGE_BASE;
+                let target = categories.get(index).cloned();
+                if let Some(target) = target
+                    && !app::state().vault.is_online_mirror()
+                {
+                    let mut manage = ui::PopupMenu::new();
+                    manage.add(CMD_CAT_RENAME, "重命名此分类…");
+                    manage.add(CMD_CAT_DELETE, "删除此分类");
+                    let choice = manage.track(hwnd);
+                    if !ui::is_window_alive(hwnd) {
+                        return true;
+                    }
+                    if !is_unlocked_mode() {
+                        apply_mode(hwnd);
+                        return true;
+                    }
+                    match choice {
+                        Some(CMD_CAT_RENAME) => category_rename_target(hwnd, &target),
+                        Some(CMD_CAT_DELETE) => category_delete_target(hwnd, &target),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
         return true;
@@ -3190,6 +3158,9 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
         menu.add_item(CMD_TAG_RENAME, "重命名当前标签…", is_tag);
         menu.add_item(CMD_TAG_DELETE, "删除当前标签", is_tag);
         let choice = menu.track(hwnd);
+        if !ui::is_window_alive(hwnd) {
+            return true;
+        }
         if !is_unlocked_mode() {
             apply_mode(hwnd);
             return true;
@@ -3369,6 +3340,8 @@ pub fn on_context_menu(hwnd: HWND) -> bool {
 const CMD_CAT_NEW: usize = 3010;
 const CMD_CAT_RENAME: usize = 3011;
 const CMD_CAT_DELETE: usize = 3012;
+/// 「管理分类」子菜单项:3500 起是各分类。
+const CMD_CAT_MANAGE_BASE: usize = 3500;
 const CMD_TAG_NEW: usize = 3030;
 const CMD_TAG_RENAME: usize = 3031;
 const CMD_TAG_DELETE: usize = 3032;
@@ -3435,9 +3408,26 @@ fn category_rename(hwnd: HWND) {
         ui::info(hwnd, "请先选中一个分类。", "提示");
         return;
     };
+    category_rename_target(hwnd, &old);
+}
+
+fn category_rename_target(hwnd: HWND, old: &str) {
+    if !ui::is_window_alive(hwnd) || !is_unlocked_mode() {
+        if ui::is_window_alive(hwnd) {
+            apply_mode(hwnd);
+        }
+        return;
+    }
+    if block_online_write(hwnd) {
+        return;
+    }
+    let old = old.to_owned();
     let Some(new) = dlg_input::show(hwnd, "重命名分类", "新的分类名称：", &old) else {
         return;
     };
+    if !ui::is_window_alive(hwnd) {
+        return;
+    }
     if !is_unlocked_mode() {
         apply_mode(hwnd);
         return;
@@ -3461,7 +3451,20 @@ fn category_delete(hwnd: HWND) {
         ui::info(hwnd, "请先选中一个分类。", "提示");
         return;
     };
+    category_delete_target(hwnd, &name);
+}
 
+fn category_delete_target(hwnd: HWND, name: &str) {
+    if !ui::is_window_alive(hwnd) || !is_unlocked_mode() {
+        if ui::is_window_alive(hwnd) {
+            apply_mode(hwnd);
+        }
+        return;
+    }
+    if block_online_write(hwnd) {
+        return;
+    }
+    let name = name.to_owned();
     let affected = app::state()
         .vault
         .active_entries()
@@ -3474,6 +3477,9 @@ fn category_delete(hwnd: HWND) {
         format!("确定删除分类「{name}」吗？该分类下的 {affected} 个条目会移到「{}」。", UNCATEGORIZED)
     };
     if !ui::confirm(hwnd, &message, "删除分类") {
+        return;
+    }
+    if !ui::is_window_alive(hwnd) {
         return;
     }
     if !is_unlocked_mode() {

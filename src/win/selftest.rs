@@ -92,7 +92,7 @@ pub fn requested() -> bool {
     std::env::args().any(|a| a == "--selftest")
 }
 
-/// 是否需要跳过正常启动的日志/崩溃引导(自检与 UI 预览都不应读写真实日志/注册表)。
+/// 是否需要跳过正常启动的日志/崩溃引导(自检与 UI 预览、已退役预览参数都不应读写真实日志/注册表)。
 pub fn auxiliary_requested() -> bool {
     std::env::args().any(|a| {
         matches!(
@@ -1257,9 +1257,8 @@ fn tabs_probe() -> usize {
     failures
 }
 
-
 /// 自检预览共用的宿主窗口:`mode` 为 `Some` 时先装好全局状态与字体
-/// (恢复码 / 导入导出对话框要读它们),标签条预览传 `None`。
+/// (恢复码对话框要读它们),标签条预览传 `None`。
 fn preview_host(
     mode: Option<super::app::Mode>,
     style: u32,
@@ -1378,32 +1377,19 @@ pub fn preview_recovery() -> i32 {
     0
 }
 
-/// 只显示「导入 / 导出」对话框,用来肉眼检查布局(不需要打开数据库)。
-///
-/// 预览时库是锁着的,点按钮只会提示未解锁 —— 这里看的是排版与文案。
-pub fn preview_transfer() -> i32 {
-    use super::app;
-    use super::sys::*;
-    use super::ui;
-
-    let host = preview_host(Some(app::Mode::Unlocked), WS_OVERLAPPED, "", 200, 200);
-
-    super::dlg_transfer::show(host);
-
-    ui::destroy_window(host);
-    0
-}
-
-/// 识别三个预览开关并运行对应预览;没有开关返回 `None`。
+/// 识别两个预览开关并运行对应预览;没有开关返回 `None`。
 pub fn preview_mode() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--ui-preview") {
         Some(preview())
     } else if args.iter().any(|a| a == "--ui-preview-recovery") {
         Some(preview_recovery())
-    } else if args.iter().any(|a| a == "--ui-preview-transfer") {
-        Some(preview_transfer())
     } else {
         None
     }
+}
+
+/// 已退役的旧预览参数:不再进入正常启动,也不需要另建窗口。
+pub fn retired_preview_requested() -> bool {
+    std::env::args().any(|a| a == "--ui-preview-transfer")
 }
